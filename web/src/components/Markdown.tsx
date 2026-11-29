@@ -5,7 +5,7 @@ import rehypeHighlight from "rehype-highlight";
 
 const REMARK_PLUGINS = [remarkGfm];
 const REHYPE_PLUGINS: Parameters<typeof ReactMarkdown>[0]["rehypePlugins"] = [
-  [rehypeHighlight, { ignoreMissing: true, plainText: ["mermaid"] }],
+  [rehypeHighlight, { ignoreMissing: true, plainText: ["mermaid", "timo-error-detail"] }],
 ];
 
 /**
@@ -33,6 +33,9 @@ export const Markdown = memo(function Markdown(props: { content: string }): Reac
             const rawCode = extractText(codeEl ? codeEl.props.children : children).replace(/\n$/, "");
             if (lang === "mermaid") {
               return <MermaidBlock code={rawCode} />;
+            }
+            if (lang === "timo-error-detail") {
+              return <CollapsedDetailBlock text={rawCode} />;
             }
             return (
               <CodeBlock lang={lang} rawCode={rawCode}>
@@ -82,6 +85,15 @@ export const Markdown = memo(function Markdown(props: { content: string }): Reac
     </div>
   );
 });
+
+function CollapsedDetailBlock(props: { text: string }): React.JSX.Element {
+  return (
+    <details className="md-tech-detail">
+      <summary>查看技术详情</summary>
+      <pre className="md-tech-detail-pre mono">{props.text}</pre>
+    </details>
+  );
+}
 
 function CodeBlock(props: { lang: string; rawCode: string; children: ReactNode }): React.JSX.Element {
   const [copied, setCopied] = useState(false);

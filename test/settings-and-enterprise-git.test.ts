@@ -14,7 +14,9 @@ import { discoverExecutorProviders } from "../src/adapters/providers.js";
 import { inspectLocalFolder, parseGitRemote, scanWorkspaceRoot, selectFoldersForRequest } from "../src/workspace/inspect.js";
 import { RunStreamStore } from "../src/workspace/run-stream.js";
 import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
-import { MainChatRunner } from "../src/service/chat-runner.js";
+import { TaskStore } from "../src/store/tasks.js";
+import { MainChatRunner, formatCollapsedTechError, hasDeliveryActionIntent } from "../src/service/chat-runner.js";
+import { WatchdogMonitor } from "../src/watchdog/monitor.js";
 import { ExecutorRegistry, type ExecutionAdapter, type RunStreamEvent, type SpawnRequest, type SpawnResult } from "../src/adapters/execution.js";
 import { WorkspaceManager } from "../src/workspace/manager.js";
 import { VerifierRegistry } from "../src/verify/pipeline.js";
@@ -725,5 +727,168 @@ describe("Settings HTTP Routes & Human-Readable Task Titles", () => {
         service.close();
       }
     });
+  });
+
+  it("guards read-only interrogative questions from misfiring into repo_delivery tasks", () => {
+    assert.equal(hasDeliveryActionIntent("timo 里那个优化文档怎么写的？"), false);
+    assert.equal(hasDeliveryActionIntent("帮我看看重构后的架构是什么"), false);
+    assert.equal(hasDeliveryActionIntent("介绍一下这个修复方案的原理是什么"), false);
+    assert.equal(hasDeliveryActionIntent("帮我优化 timo 的登录模块"), true);
+    assert.equal(hasDeliveryActionIntent("请修复 demo-app 的超时逻辑"), true);
+  });
+
+  it("attaches human_signoff verification for repos without auto-detected checkCommand and seals on approval", async () => {
+    await withTempDir(async (dir) => {
+      const home = join(dir, "home");
+      const docRepo = join(dir, "docs-only-repo");
+      mkdirSync(docRepo, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: docRepo });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: docRepo });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: docRepo });
+      writeFileSync(join(docRepo, "README.md"), "# Docs\n");
+      execFileSync("git", ["add", "."], { cwd: docRepo });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: docRepo });
+
+      const config = defaultConfig({}, home);
+      const { service, db } = TaskService.open(config);
+      const store = new TaskStore(db);
+      try {
+        const settingsStore = new SettingsStore(home, {});
+        settingsStore.save({
+          folders: [{ id: "docs-only-repo", name: "docs-only-repo", path: docRepo, kind: "git_repo", baseRef: "main", enabled: true }],
+        });
+        const chatStore = new ChatStore(db);
+        const chatBus = new ChatStreamBus();
+        const chatRunner = new MainChatRunner({ home, chatStore, chatBus, service, settingsStore });
+
+        const res = chatRunner.send({ text: "请帮我修改 docs-only-repo 的 README.md", executorId: "qwen-code" });
+        assert.equal(res.kind, "task");
+        const created = store.get(res.taskId)!;
+        assert.equal(created.verificationPlan?.steps.length, 1);
+        assert.equal(created.verificationPlan?.steps[0]?.type, "human_signoff");
+
+        // Running the verification pipeline produces needs_human -> waiting(needs_human_decision), NOT rejected/failed.
+        const verifiers = new VerifierRegistry();
+        const outcome = await verifiers.run(created.verificationPlan!, {
+          taskId: created.taskId,
+          briefVersion: 1,
+          repos: [{ name: "docs-only-repo", sourcePath: docRepo, baseRef: "main", baseSha: "aaa", headSha: "bbb" }],
+        });
+        assert.equal(outcome.status, "needs_human");
+
+        service.recordPipelineVerification(created.taskId, "run-signoff-1", outcome, { assistantText: "已更新 README.md" });
+        assert.equal(store.get(created.taskId)?.status, "waiting");
+        assert.equal(store.get(created.taskId)?.waitingReason, "needs_human_decision");
+        const inbox = service.listInbox();
+        assert.equal(inbox.length, 1);
+        assert.equal(inbox[0]?.action, "verify.human_signoff");
+
+        // Approving human_signoff seals the task directly as completed without an extra LLM run.
+        const resolved = service.resolveAuthorization(created.taskId, { action: "verify.human_signoff", approved: true });
+        assert.equal(resolved.status, "completed");
+        assert.equal(service.listInbox().length, 0);
+      } finally {
+        service.close();
+      }
+    });
+  });
+
+  it("queues follow-up Main Chat messages instead of aborting in-flight turns and folds raw stderr cleanly", async () => {
+    await withTempDir(async (dir) => {
+      const home = join(dir, "home");
+      const config = defaultConfig({}, home);
+      const { service, db } = TaskService.open(config);
+      try {
+        const chatStore = new ChatStore(db);
+        const chatBus = new ChatStreamBus();
+        let interruptedCount = 0;
+        const callOrder: string[] = [];
+        const fakeAdapter: ExecutionAdapter = {
+          id: "qwen-code",
+          async probe() {
+            return {
+              id: "qwen-code",
+              displayName: "Qwen Code",
+              kind: "cli",
+              available: true,
+              capabilities: { streaming: true, steer: true, resume: false, mcpGateway: false },
+            };
+          },
+          async spawn(req: SpawnRequest, onEvent: (e: RunStreamEvent) => void): Promise<SpawnResult> {
+            const isSecond = req.prompt.includes("第二条追问");
+            callOrder.push(isSecond ? "second" : "first");
+            await new Promise((r) => setTimeout(r, isSecond ? 15 : 40));
+            if (req.prompt.includes("触发报错")) {
+              onEvent({ seq: 1, taskId: req.taskId, runId: req.runId, type: "error", summary: "RAW_STDERR_STACK: ECONNREFUSED 127.0.0.1", at: Date.now() });
+              return { runId: req.runId, externalId: null, status: "failed", exitCode: 1, output: "" };
+            }
+            const text = isSecond ? "第二条回答" : "第一条回答";
+            onEvent({ seq: 1, taskId: req.taskId, runId: req.runId, type: "text_delta", summary: text, at: Date.now() });
+            return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: text };
+          },
+          async resume(runId: string): Promise<SpawnResult> {
+            return { runId, externalId: null, status: "failed", exitCode: 1, output: "" };
+          },
+          async steer() {
+            return { accepted: false };
+          },
+          async interrupt() {
+            interruptedCount += 1;
+            return { interrupted: true };
+          },
+        };
+        const registry = new ExecutorRegistry();
+        registry.register(fakeAdapter);
+        await registry.probeAll();
+
+        const chatRunner = new MainChatRunner({ home, chatStore, chatBus, service, executors: registry });
+        const first = chatRunner.send({ text: "第一条问题", executorId: "qwen-code" });
+        const second = chatRunner.send({ text: "第二条追问", executorId: "qwen-code" });
+        assert.equal(first.kind, "chat");
+        assert.equal(second.kind, "chat");
+
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(interruptedCount, 0, "sending a follow-up MUST queue instead of interrupting the active turn");
+        assert.deepEqual(callOrder, ["first", "second"]);
+        assert.equal(chatStore.get(first.assistantMessage.messageId)?.content, "第一条回答");
+        assert.equal(chatStore.get(second.assistantMessage.messageId)?.content, "第二条回答");
+
+        // Error turn folds raw stderr inside ```timo-error-detail block rather than bare prose.
+        const errTurn = chatRunner.send({ text: "触发报错", executorId: "qwen-code" });
+        assert.equal(errTurn.kind, "chat");
+        await new Promise((r) => setTimeout(r, 80));
+        const errMsg = chatStore.get(errTurn.assistantMessage.messageId)!;
+        assert.equal(errMsg.status, "error");
+        assert.match(errMsg.content, /```timo-error-detail/);
+        assert.match(errMsg.content, /重新执行/);
+        assert.match(formatCollapsedTechError("boom"), /```timo-error-detail/);
+      } finally {
+        service.close();
+      }
+    });
+  });
+
+  it("enforces StandingPolicy.budget.maxRunMinutes as Watchdog softRunBudgetMs without hard-killing", () => {
+    const monitor = new WatchdogMonitor({ softRunBudgetMs: 120 * 60_000 });
+    const started = new Date("2026-11-29T00:00:00.000Z");
+    const after125m = new Date("2026-11-29T02:05:00.000Z");
+    const report = monitor.scan(
+      [
+        {
+          taskId: "t-soft-budget",
+          status: "running",
+          waitingReason: null,
+          lastActivityAt: after125m.toISOString(),
+          runStartedAt: started.toISOString(),
+          hasProgress: true,
+          failureFingerprints: [],
+          changedFiles: [],
+        },
+      ],
+      after125m,
+    );
+    assert.equal(report.signals.length, 1);
+    assert.equal(report.signals[0]?.kind, "soft_deadline");
+    assert.match(report.signals[0]?.detail ?? "", /soft budget/);
   });
 });

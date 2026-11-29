@@ -44,6 +44,12 @@ export type VerificationStep =
       name?: string;
       repo: string;
       requiredChecks?: string[];
+    }
+  | {
+      type: "human_signoff";
+      name?: string;
+      /** Human-readable prompt shown on the signoff confirmation card. */
+      prompt?: string;
     };
 
 export interface VerificationPlan {
@@ -74,6 +80,8 @@ export interface VerificationContext {
   workspaces?: WorkspaceManager;
   /** Optional root directory for isolated verification checkouts. */
   verifyTmpRoot?: string;
+  /** True once a user has explicitly approved a `human_signoff` verification step. */
+  humanSignoffApproved?: boolean;
   /** Extension slot for Step 4.2 `platform_mr` verifier. */
   platformVerifier?: (
     step: Extract<VerificationStep, { type: "platform_mr" }>,
@@ -84,7 +92,7 @@ export interface VerificationContext {
 export interface StepOutcome {
   stepName: string;
   stepType: VerificationStep["type"];
-  status: "accepted" | "rejected" | "incomplete" | "waiting_external";
+  status: "accepted" | "rejected" | "incomplete" | "waiting_external" | "needs_human";
   verifierVersion: string;
   exitCode?: number | null;
   stdout?: string;
@@ -98,7 +106,7 @@ export interface StepOutcome {
 }
 
 export interface PipelineOutcome {
-  status: "accepted" | "rejected" | "incomplete" | "waiting_external";
+  status: "accepted" | "rejected" | "incomplete" | "waiting_external" | "needs_human";
   verifierVersion: string;
   candidateDigest: string;
   boundCommits: Record<string, string>;
@@ -127,6 +135,7 @@ export class VerifierRegistry {
     this.register("log_citation", verifyLogCitation);
     this.register("command_check", verifyCommandCheck);
     this.register("platform_mr", verifyPlatformMr);
+    this.register("human_signoff", verifyHumanSignoff);
   }
 
   register<T extends VerificationStep["type"]>(
@@ -181,6 +190,8 @@ export class VerifierRegistry {
         overall = "incomplete";
       } else if (outcome.status === "waiting_external" && overall === "accepted") {
         overall = "waiting_external";
+      } else if (outcome.status === "needs_human" && overall === "accepted") {
+        overall = "needs_human";
       }
     }
 
@@ -408,6 +419,37 @@ function linkNodeModules(sourceRoot: string, targetRoot: string): string[] {
     }
   }
   return created;
+}
+
+async function verifyHumanSignoff(
+  step: Extract<VerificationStep, { type: "human_signoff" }>,
+  context: VerificationContext,
+): Promise<StepOutcome> {
+  const stepName = step.name ?? "human_signoff";
+  const boundCommits = commitsMap(context.repos);
+  if (context.humanSignoffApproved) {
+    return {
+      stepName,
+      stepType: "human_signoff",
+      status: "accepted",
+      verifierVersion: "human-signoff-v1",
+      findings: [],
+      boundCommits,
+    };
+  }
+  return {
+    stepName,
+    stepType: "human_signoff",
+    status: "needs_human",
+    verifierVersion: "human-signoff-v1",
+    findings: [
+      {
+        code: "human_signoff_required",
+        detail: step.prompt || "该仓库未检测到自动化验收命令，请核对改动摘要与 Diff 后确认交付。",
+      },
+    ],
+    boundCommits,
+  };
 }
 
 async function verifyPlatformMr(

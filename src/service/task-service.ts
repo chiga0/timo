@@ -823,12 +823,17 @@ export class TaskService {
         ? "task_completed"
         : effectiveStatus === "waiting_external"
           ? "task_waiting"
-          : options.finalFailure
-            ? "task_failed"
-            : "verification_recorded";
+          : effectiveStatus === "needs_human"
+            ? "decision_required"
+            : options.finalFailure
+              ? "task_failed"
+              : "verification_recorded";
 
     const pollRunAfter = toIso(new Date(this.now().getTime() + (options.ciPollDelayMs ?? 2_000)));
     const nonce = newId().slice(0, 8);
+    const signoffPrompt =
+      effectiveFindings.find((f) => f.code === "human_signoff_required")?.detail ||
+      "该仓库未检测到自动化验收命令，请核对改动摘要与 Diff 后确认交付。";
 
     this.writer.commit({
       taskId,
@@ -838,7 +843,14 @@ export class TaskService {
           ? { result: seal }
           : effectiveStatus === "waiting_external"
             ? { waitingReason: "waiting_external_ci", boundCommits: outcome.boundCommits, findings: effectiveFindings }
-            : { status: effectiveStatus, candidateDigest: outcome.candidateDigest, findings: effectiveFindings },
+            : effectiveStatus === "needs_human"
+              ? {
+                  action: "verify.human_signoff",
+                  reason: signoffPrompt,
+                  options: ["确认交付", "拒绝"],
+                  boundCommits: outcome.boundCommits,
+                }
+              : { status: effectiveStatus, candidateDigest: outcome.candidateDigest, findings: effectiveFindings },
       options: {
         idempotencyKey: `pipeline:${effectiveStatus}:${outcome.candidateDigest.slice(0, 12)}:${nonce}`,
         now,
@@ -880,6 +892,27 @@ export class TaskService {
         } else if (effectiveStatus === "waiting_external") {
           this.store.setStatus(taskId, "waiting", "waiting_external_ci", now);
           this.store.enqueueNotification(taskId, "waiting_external_ci", { boundCommits: outcome.boundCommits }, now);
+        } else if (effectiveStatus === "needs_human") {
+          this.store.setEvidence(
+            taskId,
+            "pendingSignoffResult",
+            {
+              verifierVersion: outcome.verifierVersion,
+              candidateDigest: outcome.candidateDigest,
+              boundCommits: outcome.boundCommits,
+              steps: outcome.steps.map((s) => ({
+                stepName: s.stepName,
+                stepType: s.stepType,
+                status: s.status === "needs_human" ? "accepted" : s.status,
+                exitCode: s.exitCode ?? null,
+                boundCommits: s.boundCommits,
+              })),
+              ...(options.assistantText?.trim() ? { assistantText: options.assistantText.trim() } : {}),
+            },
+            now,
+          );
+          this.store.setStatus(taskId, "waiting", "needs_human_decision", now);
+          this.store.enqueueNotification(taskId, "needs_human_decision", { action: "verify.human_signoff", reason: signoffPrompt }, now);
         } else if (options.finalFailure) {
           const reason = effectiveFindings.map((f) => `${f.code}: ${f.detail}`).join("; ") || "verification failed";
           this.store.setStatus(taskId, "failed", null, now);
@@ -1286,6 +1319,61 @@ export class TaskService {
       throw new InvalidInputError(`pending decision is for action ${pendingCard.action}, not ${input.action}`);
     }
     const now = toIso(this.now());
+
+    // Human signoff verification gate: approving seals delivery directly without an extra LLM run.
+    if (input.action === "verify.human_signoff") {
+      const pending = this.store.getEvidence<{
+        verifierVersion: string;
+        candidateDigest: string;
+        boundCommits: Record<string, string>;
+        steps: Array<{ stepName: string; stepType: string; status: string; exitCode?: number | null; boundCommits?: Record<string, string> }>;
+        assistantText?: string;
+      }>(taskId, "pendingSignoffResult");
+
+      if (input.approved && pending) {
+        const seal = {
+          verdict: "verified",
+          inputDigest: view.task.inputDigest,
+          verifierVersion: pending.verifierVersion,
+          candidateDigest: pending.candidateDigest,
+          boundCommits: pending.boundCommits,
+          steps: pending.steps,
+          productionDeployed: false,
+          ...(pending.assistantText ? { assistantText: pending.assistantText } : {}),
+        } as unknown as TaskResult;
+
+        this.writer.commit({
+          taskId,
+          type: "task_completed",
+          payload: { result: seal, humanSignoff: { approved: true } },
+          options: { idempotencyKey: `signoff-approved:${pending.candidateDigest.slice(0, 12)}:${now}`, now },
+          project: () => {
+            this.inboxStore.resolve(taskId, "decision_required", now);
+            this.store.setResult(taskId, seal, now);
+            this.store.setStatus(taskId, "completed", null, now);
+            this.store.setOperationStatus(`${taskId}:dispatch`, "done", { result: "completed", candidateDigest: pending.candidateDigest }, now);
+            this.store.enqueueNotification(taskId, "task_completed", seal, now);
+          },
+        });
+        this.audit(taskId, { action: input.action }, 2, "user", "user approved human_signoff delivery", now, view.authorizationVersion);
+        return { status: this.store.get(taskId)!.status };
+      }
+
+      this.writer.commit({
+        taskId,
+        type: "task_failed",
+        payload: { reason: "user_declined_signoff", action: input.action },
+        options: { idempotencyKey: `signoff-declined:${now}`, now },
+        project: () => {
+          this.inboxStore.resolve(taskId, "decision_required", now);
+          this.store.setStatus(taskId, "failed", null, now);
+          this.store.setFailure(taskId, "user declined verify.human_signoff", now);
+        },
+      });
+      this.audit(taskId, { action: input.action }, 2, "user", "user declined human_signoff delivery", now, view.authorizationVersion);
+      return { status: this.store.get(taskId)!.status };
+    }
+
     const nextGrantVersion = view.authorizationVersion + 1;
     let grantVersion = view.authorizationVersion;
     this.writer.commit({

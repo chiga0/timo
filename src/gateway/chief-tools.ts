@@ -353,6 +353,10 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
             })
           : (() => {
               const checkCmd = typeof args.checkCommand === "string" ? args.checkCommand.trim() : "";
+              const detectedSteps = matched
+                .map((m) => ({ repo: m.folder!.name, cmd: m.folder!.checkCommand || inspectLocalFolder(m.folder!.path).detectedCheckCommand }))
+                .filter((s): s is { repo: string; cmd: string } => Boolean(s.cmd))
+                .map((s) => ({ type: "command_check" as const, name: `verify-${s.repo}`, command: s.cmd, repo: s.repo }));
               const verificationPlan: VerificationPlan = checkCmd
                 ? {
                     version: "chief-check-v1",
@@ -362,10 +366,16 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
                   }
                 : {
                     version: "auto-workspace-v1",
-                    steps: matched
-                      .map((m) => ({ repo: m.folder!.name, cmd: m.folder!.checkCommand || inspectLocalFolder(m.folder!.path).detectedCheckCommand }))
-                      .filter((s): s is { repo: string; cmd: string } => Boolean(s.cmd))
-                      .map((s) => ({ type: "command_check" as const, name: `verify-${s.repo}`, command: s.cmd, repo: s.repo })),
+                    steps:
+                      detectedSteps.length > 0
+                        ? detectedSteps
+                        : [
+                            {
+                              type: "human_signoff" as const,
+                              name: "confirm-changes",
+                              prompt: "该仓库未检测到自动化验收命令，请核对改动摘要与 Diff 后确认交付。",
+                            },
+                          ],
                   };
               return deps.service.createTask({
                 requestId: `chief-task-${newId()}`,

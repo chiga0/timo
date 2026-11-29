@@ -10,6 +10,7 @@ import {
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
 import { Markdown } from "./Markdown.js";
 import { TimoLogo } from "./TimoLogo.js";
+import { describeTaskOutcome, formatTaskStatus } from "../status.js";
 import {
   ConversationMinimap,
   ScrollToBottomButton,
@@ -17,17 +18,6 @@ import {
   useAutoScroll,
   type NavTickItem,
 } from "./ScrollNav.js";
-
-const STATUS_LABEL: Record<string, string> = {
-  accepted: "已接单",
-  running: "执行中",
-  waiting: "等待中",
-  verifying: "验收中",
-  stopping: "停止中",
-  stopped: "已停止",
-  completed: "已完成",
-  failed: "失败",
-};
 
 const STARTER_PROMPTS = [
   "介绍一下我当前工作区有哪些目录，以及你能帮我做什么？",
@@ -75,10 +65,7 @@ export function Thread(props: {
   }, [props.inbox]);
 
   const lastMsg = props.messages.at(-1);
-  const isStreaming = props.messages.some((m, idx) => {
-    if (m.role !== "assistant" || m.status !== "streaming") return false;
-    return !props.messages.slice(idx + 1).some((later) => later.role === "user");
-  });
+  const isStreaming = props.messages.some((m) => m.role === "assistant" && m.status === "streaming");
 
   // Auto-snap to bottom on mount/refresh & whenever the user explicitly submits a new message.
   const firstMsgId = props.messages[0]?.messageId ?? "empty";
@@ -111,7 +98,7 @@ export function Thread(props: {
           const taskInbox = inboxByTaskId.get(next.taskId) ?? [];
           const decision = taskInbox.find((it) => it.decisionKey === "decision_required");
           const blocked = taskInbox.find((it) => it.decisionKey === "task_blocked_final");
-          badge = task ? (STATUS_LABEL[task.status] ?? task.status) : "任务";
+          badge = task ? formatTaskStatus(task.status, task.waitingReason) : "任务";
           preview =
             task?.status === "completed" && task.resultSummary?.trim()
               ? stripMarkdownPreview(task.resultSummary, 160)
@@ -119,8 +106,7 @@ export function Thread(props: {
           break;
         }
         if (next.role === "assistant") {
-          const hasLaterUser = props.messages.slice(j + 1).some((m) => m.role === "user");
-          const activelyStreaming = next.status === "streaming" && !hasLaterUser;
+          const activelyStreaming = next.status === "streaming";
           if (activelyStreaming) badge = "回复中";
           preview = next.content.trim()
             ? stripMarkdownPreview(next.content, 160)
@@ -232,9 +218,8 @@ export function Thread(props: {
               );
             }
 
-            // Never render a zombie blinking caret on an older message superseded by a newer user turn.
             const hasNewerUserTurn = props.messages.slice(msgIdx + 1).some((m) => m.role === "user");
-            const isActivelyStreaming = msg.status === "streaming" && !hasNewerUserTurn;
+            const isActivelyStreaming = msg.status === "streaming";
             const steps = props.chatSteps?.[msg.messageId] ?? [];
             const isInterrupted = !isActivelyStreaming && (msg.status === "error" || msg.content.includes("生成中断"));
             const prevUserPrompt = [...props.messages.slice(0, msgIdx)].reverse().find((m) => m.role === "user")?.content.trim() ?? "";
@@ -382,7 +367,6 @@ function InlineTaskCard(props: {
   const execId = task?.executorId || props.message.executorId;
   const conclusion = status === "completed" ? (task?.resultSummary?.trim() || "") : "";
   const liveLine = buildLiveLine(task, props.live, decision, blocked);
-  const repoLabel = task?.repoNames && task.repoNames.length > 0 ? task.repoNames.join("、") : "";
 
   useEffect(() => {
     const el = conclusionRef.current;
@@ -423,7 +407,7 @@ function InlineTaskCard(props: {
           </span>
         )}
         <span className={`status-pill status-${status}`}>
-          {STATUS_LABEL[status] ?? status}
+          {formatTaskStatus(status, task?.waitingReason)}
         </span>
       </div>
 
@@ -485,15 +469,7 @@ function InlineTaskCard(props: {
               </button>
             )}
             {status === "completed" && (
-              <span className="muted small">
-                {task?.kind === "review"
-                  ? repoLabel
-                    ? `${repoLabel} · 已完成只读评审`
-                    : "已完成评审报告"
-                  : repoLabel
-                    ? `${repoLabel} · 已通过独立验收`
-                    : "已完成交付"}
-              </span>
+              <span className="muted small">{describeTaskOutcome(task)}</span>
             )}
           </>
         )}
@@ -520,8 +496,7 @@ function buildLiveLine(
     return raw.length > 140 ? `${raw.slice(0, 139)}…` : raw;
   }
   if (task.status === "completed") {
-    const repos = task.repoNames && task.repoNames.length > 0 ? ` · ${task.repoNames.join("、")}` : "";
-    return `已完成交付并通过独立验收${repos}`;
+    return describeTaskOutcome(task);
   }
   if (task.status === "stopped") {
     return "已停止，可随时点击「重试任务」重新执行";

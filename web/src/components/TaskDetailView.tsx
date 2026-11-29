@@ -3,18 +3,8 @@ import type { ExecutorDescriptor, InboxItem, Proposal, RunStreamEvent, TaskDetai
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
 import { TaskTimeline, type LocalSteerItem } from "./TaskTimeline.js";
 import { ScrollToBottomButton, useAutoScroll } from "./ScrollNav.js";
+import { formatTaskStatus } from "../status.js";
 import { useImeGuard } from "./ime.js";
-
-const STATUS_LABEL: Record<string, string> = {
-  accepted: "已接单",
-  running: "执行中",
-  waiting: "等待中",
-  verifying: "验收中",
-  stopping: "停止中",
-  stopped: "已停止",
-  completed: "已完成",
-  failed: "失败",
-};
 
 /**
  * Full-width task-centric detail page (entered via Task Card "查看详情 →" or
@@ -224,7 +214,7 @@ export function TaskDetailView(props: {
             </div>
           )}
           <span className={`status-pill status-${detail.status}`} style={{ marginLeft: 4 }}>
-            {STATUS_LABEL[detail.status] ?? detail.status}
+            {formatTaskStatus(detail.status, detail.waitingReason)}
             {detail.archivedAt ? " · 已归档" : ""}
           </span>
           {detail.executorId && (
@@ -566,7 +556,7 @@ export function TaskDetailView(props: {
                   })()}
                   <dl className="kv">
                     <dt>状态</dt>
-                    <dd>{STATUS_LABEL[detail.status] ?? detail.status}</dd>
+                    <dd>{formatTaskStatus(detail.status, detail.waitingReason)}</dd>
                     <dt>执行器</dt>
                     <dd className="mono">{detail.executorId ?? "—"}</dd>
                     <dt>等待原因</dt>

@@ -464,7 +464,7 @@ button.list-row:hover { background: var(--muted-bg); }
       <div class="brand">
         <svg width="22" height="22" viewBox="6 6 52 52" fill="none" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" fill="var(--ink)" d="M11.7 9.6L24.4 19.8Q32 17.5 39.6 19.8L52.3 9.6V31.4H38.6C36.6 31.4 35.5 33.4 35.5 36.2V37.8C36.9 36.2 38.2 35.8 40.8 35.8C43.8 35.8 45.2 34.8 45.8 33.1H52.3V40L33 54.4V45.4L36.2 40.9H27.8L31 45.4V54.4L11.7 40V33.1H18.2C18.8 34.8 20.2 35.8 23.2 35.8C25.8 35.8 27.1 36.2 28.5 37.8V36.2C28.5 33.4 27.4 31.4 25.4 31.4H11.7ZM14.3 15.2L21.7 21.3L14.3 27.6ZM49.7 15.2L42.3 21.3L49.7 27.6Z"/></svg>
         <span>Timo</span>
-        <span class="brand-ver mono">v0.2</span>
+        <span class="brand-ver mono">v0.3</span>
       </div>
       <span class="vsep"></span>
       <div class="seg" role="tablist">
@@ -482,9 +482,6 @@ button.list-row:hover { background: var(--muted-bg); }
         <button type="button" id="theme-light" class="active">浅色</button>
         <button type="button" id="theme-dark">深色</button>
       </div>
-      <button type="button" id="toggle-right" class="icon-btn active" title="展开/收起右侧检查器 (])" aria-label="展开或收起右侧检查器">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>
-      </button>
     </div>
   </header>
 
@@ -599,25 +596,25 @@ button.list-row:hover { background: var(--muted-bg); }
   <section id="view-prd" class="prd-scroll" hidden>
     <article class="prd">
       <header class="prd-hero">
-        <div class="mono" style="font-size:11px;color:var(--muted)">TIMO PRD &amp; DESIGN SYSTEM · v0.2 MONOCHROME</div>
-        <h1>首版产品设计与极简黑白交互规范</h1>
-        <p>Timo 是本地优先的个人研发与运维交付控制面。独立 Web 工作台采用 Tailwind CSS + shadcn/ui Zinc 极简黑白体系，把注意力留给业务承诺、跨仓交付、红线审批与独立核验结果；底层绝不自研 Agent Loop，直接复用成熟外部执行器。</p>
+        <div class="mono" style="font-size:11px;color:var(--muted)">TIMO PRD &amp; DESIGN SYSTEM · v0.3 MONOCHROME</div>
+        <h1>产品设计与极简黑白交互规范</h1>
+        <p>Timo 是本地优先的个人研发与运维交付控制面。独立 Web 工作台采用极简黑白 Zinc 体系与无框几何猫标（浅色纯黑 / 深色纯白），把注意力留给业务承诺、跨仓交付、红线审批与独立核验结果；底层绝不自研 Agent Loop，直接复用成熟外部执行器。</p>
       </header>
 
       <section class="prd-sec">
         <h2>1. 核心产品机制</h2>
         <div class="prd-grid3">
           <div class="prd-card">
-            <strong>注意力防火墙（4 条硬约束）</strong>
-            <p>执行过程物理隔离在右侧检查器；只有「红线待决 / 已核验交付 / 不可收敛阻塞」3 类事件穿透进主对话与收件箱；收件箱按任务原地 Upsert，禁止子任务刷屏。</p>
+            <strong>注意力防火墙（默认静音、按需展开）</strong>
+            <p>执行过程沉淀在单任务详情页的实时时间线与折叠证据栏；只有「红线待决 / 需人工签字 / 不可收敛阻塞」进入固定置顶的「待我处理」；已完成交付直接在主对话单张任务卡内收口，绝不制造无意义确认负担。</p>
           </div>
           <div class="prd-card">
             <strong>总助理分级委派授权</strong>
-            <p>用户配置常设委派策略（Standing Policy）与红线清单。开发/预发只读与开发仓 PR 由总助理静默放行并记审计流；仅生产发布、合并主干、生产敏感查询等红线弹审批卡。</p>
+            <p>用户配置常设委派策略（Standing Policy）与红线清单。开发/预发只读与开发仓 PR 由总助理静默放行并记审计流；仅生产发布、合并主干、生产敏感查询及无自动化检查命令的改动签字（<code>human_signoff</code>）弹审批卡。</p>
           </div>
           <div class="prd-card">
-            <strong>两级 Watchdog + 实时透视</strong>
-            <p>一级 0-Token 看门狗盯心跳停滞、死循环与范围漂移；异常时唤醒总助理自动纠偏或换执行器。用户随时可在检查器切至「实时运行流」透视原生执行并人工纠偏。</p>
+            <strong>两级 Watchdog + 软预算巡检</strong>
+            <p>一级 0-Token 看门狗盯心跳停滞、死循环、范围漂移与 <code>StandingPolicy.budget.maxRunMinutes</code> 软时长预算（绝不硬杀正常推进的长任务）；异常时唤醒总助理纠偏或换执行器，用户随时可进单任务详情页透视时间线并人工纠偏。</p>
           </div>
         </div>
       </section>
@@ -653,7 +650,7 @@ button.list-row:hover { background: var(--muted-bg); }
             </thead>
             <tbody>
               <tr><td>极简二栏 + 主视图切换</td><td>整页锁定 <code>100dvh</code> 消除双滚动条，彻底移除拥挤的右侧窄抽屉；左侧导航栏支持 <code>[</code> 一键折叠，右侧宽敞主工作区在「主对话 / 单任务详情页 / 设置」三个视图间清晰切换；底部输入框采用图标+名称的代理/模型选择器与「自动匹配工作区」开关，高级覆盖项按需折叠。</td></tr>
-              <tr><td>固定主对话 + 单卡实时演进</td><td>默认进入全局唯一的「用户 ↔ Timo 总助理」流式主对话（真 SSE 逐字输出 + 成熟 GFM Markdown / 表格 / 代码高亮 / Mermaid 矢量图 + 0ms 乐观上屏）；主对话与后台执行器默认<strong>不设人为硬超时上限</strong>（由 Watchdog 静默/死循环检测与用户随时「停止」接管，不再误杀正常推进的长任务），实时折叠展示工具执行步骤明细（点击可展开），并支持将 MR/PR 深度评审自动托管给后台只读 <code>review</code> 执行器（单卡实时演进 + 完整详情页 + 不阻塞主对话）；主对话输入框支持<strong>直接粘贴截图（Cmd+V）、拖拽放入或点击 <code>+</code> 上传图片与文件</strong>（安全落盘于 <code>~/.timo/attachments/</code>，主对话与后台任务均可透传只读路径，小体积文本附件自动脱敏内联预览）；闲聊与只读查询直接回复绝不污染任务列表；派发的后台工程任务在主对话中以<strong>单张实时演进的任务卡</strong>呈现：运行中展示单行最新进度，完成后直接在卡片内渲染限高（~240px + 渐隐遮罩 + 展开/收起）的 Markdown 最终结论，不重复追加气泡。刷新、切换视图或发送新提示词均自动滚动到最新底部，向上翻阅时悬浮显示双态「回到底部」按钮（回复中为脉动三点 <code>•••</code>、完成后为向下箭头 <code>↓</code>），左侧边缘提供 Codex 风格会话时间轴刻度尺（悬停预览对应提问与回复摘要、点击平滑跳转定位）。</td></tr>
+              <tr><td>固定主对话 + 单卡实时演进</td><td>默认进入全局唯一的「用户 ↔ Timo 总助理」流式主对话（真 SSE 逐字输出 + 成熟 GFM Markdown / 表格 / 代码高亮 / Mermaid 矢量图 + 0ms 乐观上屏）；主对话回复中再发送追问时自动<strong>排队顺延执行</strong>（不再粗暴打断在途回复），清空主对话需二次确认防误触；执行器报错时主对话仅展示人话提示与重试按钮，原始 stderr/堆栈自动收纳于折叠式「查看技术详情」块，绝不污染对话正文；主对话与后台执行器默认<strong>不设人为硬超时上限</strong>（由 Watchdog 静默/死循环/软预算检测与用户随时「停止」接管），并将 MR/PR 深度评审自动托管给后台只读 <code>review</code> 执行器（单卡实时演进 + 完整详情页 + 不阻塞主对话）；只读疑问句（如「某文档怎么写的」）严格留在主对话，绝不误建改仓任务；未配置自动化检查命令的仓库交付自动挂载 <code>human_signoff</code> 人工确认卡，不再空烧修复轮。主对话输入框支持<strong>直接粘贴截图（Cmd+V）、拖拽放入或点击 <code>+</code> 上传图片与文件</strong>（安全落盘于 <code>~/.timo/attachments/</code>）；派发的后台任务以<strong>单张实时演进的任务卡</strong>呈现，完成后直接在卡片内渲染限高可展开的 Markdown 结论（统一区分「已通过独立验收 / 已完成只读评审 / 等待你批准 / 等待 CI」等清晰中文语义），并配备智能滚底、双态回底按钮与左侧 Codex 风格会话时间轴刻度尺。</td></tr>
               <tr><td>固定「待我处理」与任务管理</td><td>左侧栏依次为「主对话」「固定置顶的待我处理（仅红线审批/阻塞失败/效果未知，已完成绝不入待办）」「后台任务列表（支持重命名/归档/删除与活跃/已归档切换）」和底部「设置」。</td></tr>
               <tr><td>单任务详情页（以任务为中心）</td><td>点击主对话任务卡「查看详情 →」或左侧任务项时，主区切换为宽屏单任务详情页（顶部 <code>← 返回主对话</code> + 标题重命名 + 停止/重试/归档/删除）；左主栏展示完整不截断的 Markdown/Mermaid 最终结论、实时执行进展流与运行中纠偏（Steer）；右证据栏收纳原始需求、代码改动/MR/CI、折叠式独立验收输出与跨执行器交接（Handoff）。</td></tr>
               <tr><td>独立设置视图（工作区、Skills 与凭证隔离）</td><td>按「通用（外观）/ 开发（主助手与代理、统一工作区与受管 Worktree、Timo 统一 Skills 仓库与本机 Agent 一键导入、平台与本地/独立凭证）/ 系统（安全护栏与状态）」分组收纳；主对话自动装配知识库、服务目录、已启用 Skills 及受控 Chief-of-Staff MCP 控制面工具（支持 <code>/skill-name</code> 显式调用），密钥独立存于 <code>0600</code> 保险箱，绝不进知识库或执行器。</td></tr>
@@ -680,7 +677,7 @@ button.list-row:hover { background: var(--muted-bg); }
           </table>
         </div>
         <p style="font-size:12px;color:var(--muted)">
-          设计稿 v0.2 · 2026-11-26 · 关联文档：<a href="architecture.md">架构与运行机制</a> · <a href="domain-model.md">领域模型</a> · <a href="technical-design.md">技术设计</a> · <a href="milestones.md">实施里程碑</a> · <a href="acceptance.md">验收剧本</a>
+          设计稿 v0.3 · 2026-11-29 · 关联文档：<a href="architecture.md">架构与运行机制</a> · <a href="domain-model.md">领域模型</a> · <a href="technical-design.md">技术设计</a> · <a href="milestones.md">实施里程碑</a> · <a href="acceptance.md">验收剧本</a>
         </p>
       </section>
     </article>
@@ -1363,9 +1360,12 @@ function renderChrome() {
   $('left-sidebar').hidden = !state.leftOpen;
   $('inspector').hidden = !state.rightOpen;
   $('toggle-left').hidden = state.topTab !== 'demo';
-  $('toggle-right').hidden = state.topTab !== 'demo';
+  const tr = $('toggle-right');
+  if (tr) {
+    tr.hidden = state.topTab !== 'demo';
+    tr.classList.toggle('active', state.rightOpen);
+  }
   $('toggle-left').classList.toggle('active', state.leftOpen);
-  $('toggle-right').classList.toggle('active', state.rightOpen);
 
   const ctx = state.contextTaskId ? tasks.get(state.contextTaskId) : null;
   $('ctx-bar').hidden = !ctx;
@@ -1448,7 +1448,7 @@ $('tab-prd').onclick = () => { state.topTab = 'prd'; render(); };
 $('theme-light').onclick = () => { state.theme = 'light'; render(); };
 $('theme-dark').onclick = () => { state.theme = 'dark'; render(); };
 $('toggle-left').onclick = () => { state.leftOpen = !state.leftOpen; render(); };
-$('toggle-right').onclick = () => { state.rightOpen = !state.rightOpen; render(); };
+if ($('toggle-right')) $('toggle-right').onclick = () => { state.rightOpen = !state.rightOpen; render(); };
 $('open-cmd').onclick = openCmd;
 $('health-footer').onclick = () => { state.nav = 'env'; render(); };
 $('ctx-clear').onclick = () => { state.contextTaskId = null; render(); $('composer-input').focus(); };

@@ -1,28 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { InboxItem, TaskSummary } from "../api.js";
+import { formatTaskStatus, isTerminalStatus, statusDot } from "../status.js";
 import { useImeGuard } from "./ime.js";
-
-const STATUS_LABEL: Record<string, string> = {
-  accepted: "已接单",
-  running: "执行中",
-  waiting: "等待中",
-  verifying: "验收中",
-  stopping: "停止中",
-  stopped: "已停止",
-  completed: "已完成",
-  failed: "失败",
-};
-
-function statusDot(status: string): string {
-  if (status === "completed") return "dot dot-success";
-  if (status === "failed") return "dot dot-error";
-  if (status === "waiting" || status === "running" || status === "verifying" || status === "accepted") return "dot dot-warning";
-  return "dot";
-}
-
-function isTerminalStatus(status: string): boolean {
-  return status === "completed" || status === "failed" || status === "stopped";
-}
 
 export function Sidebar(props: {
   tasks: TaskSummary[];
@@ -43,6 +22,7 @@ export function Sidebar(props: {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmClearChat, setConfirmClearChat] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const ime = useImeGuard();
@@ -101,12 +81,13 @@ export function Sidebar(props: {
             </svg>
             <span>主对话</span>
           </button>
-          {props.hasChatMessages && (
+          {props.hasChatMessages && !confirmClearChat && (
             <button
               type="button"
               className="icon-btn"
               title="清空主对话记录"
-              onClick={props.onClearChat}
+              aria-label="清空主对话记录"
+              onClick={() => setConfirmClearChat(true)}
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                 <path d="M3 6h18" />
@@ -116,6 +97,26 @@ export function Sidebar(props: {
             </button>
           )}
         </div>
+        {props.hasChatMessages && confirmClearChat && (
+          <div className="row" style={{ gap: 6, marginTop: 6, justifyContent: "space-between", fontSize: 11 }}>
+            <span className="muted">清空主对话？</span>
+            <div className="row" style={{ gap: 4 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={() => {
+                  setConfirmClearChat(false);
+                  props.onClearChat();
+                }}
+              >
+                确认
+              </button>
+              <button type="button" className="btn-link" onClick={() => setConfirmClearChat(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       <section className="sidebar-inbox" aria-label="待我处理">
@@ -229,7 +230,7 @@ export function Sidebar(props: {
                           <span className="t">{task.title || task.taskId.slice(0, 8)}</span>
                         </span>
                         <span className="s">
-                          {STATUS_LABEL[task.status] ?? task.status}
+                          {formatTaskStatus(task.status, task.waitingReason)}
                           {task.repoNames && task.repoNames.length === 1
                             ? ` · ${task.repoNames[0]}`
                             : task.repoNames && task.repoNames.length > 1

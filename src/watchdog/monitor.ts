@@ -16,6 +16,8 @@ export interface WatchdogThresholds {
   stallThresholdMs: number;
   /** Soft deadline for producing a candidate or progress marker. */
   softDeadlineMs: number;
+  /** Soft total run-time budget (from StandingPolicy.budget.maxRunMinutes); never hard-kills, triggers triage. */
+  softRunBudgetMs?: number;
   /** Consecutive identical failure fingerprints that count as a loop. */
   maxSameFailure: number;
   /** Re-alert cooldown for the same (task, kind) window. */
@@ -114,10 +116,15 @@ export class WatchdogMonitor {
           kinds.push({ kind: "loop", detail: `${repeated.count} consecutive failures with fingerprint ${repeated.fingerprint}` });
         }
 
-        if (observation.runStartedAt && !observation.hasProgress) {
+        if (observation.runStartedAt) {
           const elapsed = now.getTime() - Date.parse(observation.runStartedAt);
-          if (elapsed > config.softDeadlineMs) {
+          if (!observation.hasProgress && elapsed > config.softDeadlineMs) {
             kinds.push({ kind: "soft_deadline", detail: `no candidate after ${Math.round(elapsed / 60000)} min` });
+          } else if (config.softRunBudgetMs && config.softRunBudgetMs > 0 && elapsed > config.softRunBudgetMs) {
+            kinds.push({
+              kind: "soft_deadline",
+              detail: `run exceeded soft budget (${Math.round(elapsed / 60000)} min > ${Math.round(config.softRunBudgetMs / 60000)} min)`,
+            });
           }
         }
 

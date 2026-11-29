@@ -38,8 +38,18 @@ export type SendChatResult =
  *   log diagnosis) delegate a background `Task` via `TaskService` and insert a
  *   single live-updating `task_card` into Main Chat.
  */
+interface QueuedChatTurn {
+  messageId: string;
+  userText: string;
+  executorId: string;
+  model?: string;
+  readOnlyCwd?: string;
+  attachments: ChatAttachment[];
+}
+
 export class MainChatRunner {
   private readonly activeTurns = new Map<string, { executorId: string; runId: string }>();
+  private readonly pendingTurns: QueuedChatTurn[] = [];
 
   constructor(
     private readonly deps: {
@@ -56,7 +66,22 @@ export class MainChatRunner {
       chatTimeoutMs?: number;
       log?: (line: string) => void;
     },
-  ) {}
+  ) {
+    // Settle any orphaned `streaming` assistant rows left behind by an unclean process restart
+    // so the UI never displays a stale blinking caret for dead turns.
+    try {
+      for (const msg of this.deps.chatStore.list(64)) {
+        if (msg.role === "assistant" && msg.status === "streaming") {
+          this.deps.chatStore.update(msg.messageId, {
+            content: msg.content.trim() || "（服务重启，上次回复已结束）",
+            status: "done",
+          });
+        }
+      }
+    } catch {
+      // ignore if store is not yet migrated in isolated unit tests
+    }
+  }
 
   send(input: SendChatInput): SendChatResult {
     const resolvedAttachments: ChatAttachment[] = [];
@@ -75,12 +100,6 @@ export class MainChatRunner {
     const settings = this.deps.settingsStore?.load();
     const chosenExecutor = input.executorId?.trim() || settings?.assistant.defaultExecutor || "qwen-code";
     const chosenModel = input.model?.trim() || settings?.assistant.executorModels[chosenExecutor] || undefined;
-
-    // Settle any previous lingering streaming turn cleanly before starting a new user turn
-    // so an older message never stays stuck with a blinking cursor.
-    if (this.activeTurns.size > 0) {
-      void this.stop();
-    }
 
     const userMessage = this.deps.chatStore.append({
       role: "user",
@@ -134,6 +153,11 @@ export class MainChatRunner {
 
       const checkCmd = input.checkCommand?.trim() ?? "";
       let verificationPlan: VerificationPlan;
+      const humanSignoffFallback = {
+        type: "human_signoff" as const,
+        name: "confirm-changes",
+        prompt: "该仓库未检测到自动化验收命令，请核对改动摘要与 Diff 后确认交付。",
+      };
       if (checkCmd) {
         verificationPlan = {
           version: "web-check-v1",
@@ -143,14 +167,14 @@ export class MainChatRunner {
         const detected = inspectLocalFolder(explicitSource).detectedCheckCommand;
         verificationPlan = {
           version: "auto-workspace-v1",
-          steps: detected ? [{ type: "command_check", name: `verify-${repos[0]!.name}`, command: detected, repo: repos[0]!.name }] : [],
+          steps: detected ? [{ type: "command_check", name: `verify-${repos[0]!.name}`, command: detected, repo: repos[0]!.name }] : [humanSignoffFallback],
         };
       } else {
         const steps = matchedFolders
           .map((f) => ({ repo: f.name, cmd: f.checkCommand || inspectLocalFolder(f.path).detectedCheckCommand }))
           .filter((s): s is { repo: string; cmd: string } => Boolean(s.cmd))
           .map((s) => ({ type: "command_check" as const, name: `verify-${s.repo}`, command: s.cmd, repo: s.repo }));
-        verificationPlan = { version: "auto-workspace-v1", steps };
+        verificationPlan = { version: "auto-workspace-v1", steps: steps.length > 0 ? steps : [humanSignoffFallback] };
       }
 
       const attachmentSection = this.formatAttachmentsSection(resolvedAttachments);
@@ -221,22 +245,55 @@ export class MainChatRunner {
       status: "streaming",
     });
     this.deps.chatBus.publish({ event: "chat_message", data: assistantMessage });
-    void this.runStreamingTurn(
-      assistantMessage.messageId,
-      text,
-      chosenExecutor,
-      chosenModel,
-      readOnlyFolder?.path,
-      resolvedAttachments,
-    );
+    const turn: QueuedChatTurn = {
+      messageId: assistantMessage.messageId,
+      userText: text,
+      executorId: chosenExecutor,
+      model: chosenModel,
+      readOnlyCwd: readOnlyFolder?.path,
+      attachments: resolvedAttachments,
+    };
+    if (this.activeTurns.size > 0) {
+      // Queue follow-up messages instead of abruptly aborting an in-flight reply.
+      this.pendingTurns.push(turn);
+      this.deps.chatBus.publish({
+        event: "chat_step",
+        data: {
+          messageId: assistantMessage.messageId,
+          type: "status",
+          summary: "上一条回复仍在生成中，已排队等待紧接着处理…",
+          at: Date.now(),
+        },
+      });
+    } else {
+      void this.runStreamingTurn(turn);
+    }
     return { kind: "chat", userMessage, assistantMessage };
   }
 
   async stop(messageId?: string): Promise<{ stopped: number }> {
+    let stopped = 0;
+
+    // Cancel matching queued turns first so they never fire after an explicit stop.
+    for (let i = this.pendingTurns.length - 1; i >= 0; i -= 1) {
+      const queued = this.pendingTurns[i]!;
+      if (messageId && queued.messageId !== messageId) continue;
+      this.pendingTurns.splice(i, 1);
+      const existing = this.deps.chatStore.get(queued.messageId);
+      if (existing && existing.status === "streaming") {
+        const updated = this.deps.chatStore.update(queued.messageId, {
+          content: existing.content || "（已取消排队）",
+          status: "done",
+          now: toIso(new Date()),
+        });
+        if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
+      }
+      stopped += 1;
+    }
+
     const targets = messageId
       ? [...this.activeTurns.entries()].filter(([id]) => id === messageId)
       : [...this.activeTurns.entries()];
-    let stopped = 0;
     for (const [id, turn] of targets) {
       try {
         if (this.deps.executors?.has(turn.executorId)) {
@@ -260,14 +317,16 @@ export class MainChatRunner {
     return { stopped };
   }
 
-  private async runStreamingTurn(
-    messageId: string,
-    userText: string,
-    executorId: string,
-    model?: string,
-    readOnlyCwd?: string,
-    attachments: ChatAttachment[] = [],
-  ): Promise<void> {
+  private drainQueue(): void {
+    if (this.activeTurns.size > 0) return;
+    const next = this.pendingTurns.shift();
+    if (next) {
+      void this.runStreamingTurn(next);
+    }
+  }
+
+  private async runStreamingTurn(turn: QueuedChatTurn): Promise<void> {
+    const { messageId, userText, executorId, model, readOnlyCwd, attachments } = turn;
     if (!this.deps.executors || !this.deps.executors.has(executorId)) {
       const updated = this.deps.chatStore.update(messageId, {
         content: `执行器 \`${executorId}\` 不可用，请在设置中检查代理状态或切换其他代理。`,
@@ -419,17 +478,15 @@ export class MainChatRunner {
       const friendlyErr =
         result.status === "timed_out"
           ? `执行器触发耗时上限${chatTimeoutMs ? `（${Math.round(chatTimeoutMs / 1000)}s）` : ""}，可点击下方「接着继续完成」延续上下文。`
-          : errDetail;
+          : formatCollapsedTechError(errDetail);
       const finalContent =
         result.status === "succeeded"
           ? (autoResumed ? accumulated.trim() || result.output?.trim() : result.output?.trim() || accumulated.trim()) || "已完成处理。"
           : result.status === "interrupted"
             ? (accumulated.trim() || "（已停止生成）")
             : accumulated.trim()
-              ? `${accumulated.trim()}\n\n> 生成中断（${result.status}${friendlyErr ? `：${friendlyErr}` : ""}）`
-              : friendlyErr
-                ? `执行器 \`${adapter.id}\` 调用失败（${result.status}）：\n\n> ${friendlyErr}\n\n可点击下方「重新执行」或切换其他模型或执行器后重试。`
-                : `执行器 \`${adapter.id}\` 返回异常状态：${result.status}`;
+              ? `${accumulated.trim()}\n\n> 生成中断，可点击下方「接着继续完成」或「重新执行」。${friendlyErr ? `\n\n${friendlyErr}` : ""}`
+              : `执行器 \`${adapter.id}\` 暂时未能完成本次回复，可点击下方「重新执行」或切换其他模型或执行器后重试。${friendlyErr ? `\n\n${friendlyErr}` : ""}`;
       const updated = this.deps.chatStore.update(messageId, {
         content: finalContent,
         status: result.status === "succeeded" || result.status === "interrupted" ? "done" : "error",
@@ -437,14 +494,18 @@ export class MainChatRunner {
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
     } catch (error) {
       this.deps.log?.(`chat turn error (${messageId}): ${error instanceof Error ? error.message : String(error)}`);
+      const rawMsg = error instanceof Error ? error.message : String(error);
       const updated = this.deps.chatStore.update(messageId, {
-        content: accumulated.trim() || `调用 \`${adapter.id}\` 失败：${error instanceof Error ? error.message : String(error)}`,
+        content:
+          accumulated.trim() ||
+          `调用 \`${adapter.id}\` 失败，可点击下方「重新执行」或切换其他模型或执行器后重试。\n\n${formatCollapsedTechError(rawMsg)}`,
         status: "error",
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
     } finally {
       if (chiefToken) this.deps.mcpGateway?.revokeChief(chiefToken.nonce);
       this.activeTurns.delete(messageId);
+      this.drainQueue();
     }
   }
 
@@ -568,19 +629,24 @@ export class MainChatRunner {
       );
     }
 
-    // Recent multi-turn Main Chat memory: preserve the latest 2 turns generously
-    // (up to 2,400 chars each) so Timo never forgets options/plans it just proposed!
+    // Recent multi-turn Main Chat memory: preserve the latest 3 turns generously
+    // (up to 2,400 chars each), earlier turns compactly (up to 600 chars), plus
+    // a 1-line marker for delegated Task Cards so Timo retains full conversational continuity.
     const history = this.deps.chatStore
-      .list(24)
-      .filter((m) => m.messageId !== currentAssistantMsgId && m.role !== "task_card" && m.content.trim() !== "")
-      .slice(-9, -1);
+      .list(32)
+      .filter((m) => m.messageId !== currentAssistantMsgId && m.content.trim() !== "")
+      .slice(-15, -1);
     if (history.length > 0) {
       const total = history.length;
       sections.push(
         "## 最近主对话上下文\n" +
           history
             .map((m, idx) => {
-              const limit = idx >= total - 2 ? 2400 : 800;
+              if (m.role === "task_card") {
+                const snippet = m.content.replace(/\s+/g, " ").trim().slice(0, 140);
+                return `Timo [已派发后台任务 ${m.taskId?.slice(0, 8) ?? ""}]: ${snippet}`;
+              }
+              const limit = idx >= total - 3 ? 2400 : 600;
               const clipped = m.content.length > limit ? `${m.content.slice(0, limit)}…（已截断）` : m.content;
               return `${m.role === "user" ? "用户" : "Timo"}: ${clipped}`;
             })
@@ -643,12 +709,40 @@ export function hasHeavyReviewIntent(text: string): boolean {
 }
 
 /**
+ * Wraps raw executor stderr/exit errors inside a collapsible `<details>` block
+ * so Main Chat prose never gets flooded with raw CLI warnings or stack traces.
+ */
+export function formatCollapsedTechError(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return "";
+  const clipped = cleaned.length > 1200 ? `${cleaned.slice(0, 1200)}…` : cleaned;
+  const escaped = clipped.replace(/```/g, "'''");
+  return `\`\`\`timo-error-detail\n${escaped}\n\`\`\``;
+}
+
+/**
  * Distinguishes actionable engineering delivery requests (modify/fix/implement/PR)
- * from read-only repository questions ("帮我看看 timo 最新进展").
+ * from read-only repository questions ("帮我看看 timo 最新进展", "timo 里那个优化文档怎么写的？").
  */
 export function hasDeliveryActionIntent(text: string): boolean {
   const lowered = text.toLowerCase();
-  return /(修复|修改|改动|改一下|改下|改掉|实现|开发|新增|添加|加上|补充|补齐|重构|优化|重写|删除|移除|去掉|清理|升级|迁移|接入|集成|提交|发\s*pr|提\s*pr|提\s*mr|写一个|写个|写单测|补单测|修一下|修个|\b(fix|implement|refactor|modify|edit|patch|rewrite|migrate|upgrade|add|create|write|remove|delete|open\s+pr|create\s+mr|commit)\b)/i.test(
-    lowered,
-  );
+  const hasActionVerb =
+    /(修复|修改|改动|改一下|改下|改掉|实现|开发|新增|添加|加上|补充|补齐|重构|优化|重写|删除|移除|去掉|清理|升级|迁移|接入|集成|提交|发\s*pr|提\s*pr|提\s*mr|写一个|写个|写单测|补单测|修一下|修个|\b(fix|implement|refactor|modify|edit|patch|rewrite|migrate|upgrade|add|create|write|remove|delete|open\s+pr|create\s+mr|commit)\b)/i.test(
+      lowered,
+    );
+  if (!hasActionVerb) return false;
+
+  // Read-only / interrogative questions mentioning words like "优化" or "重构"
+  // (e.g. "timo 里那个优化文档怎么写的？") must stay in Main Chat unless they also
+  // carry an explicit imperative execution trigger.
+  const isReadOnlyQuestion =
+    /(怎么写|是什么|有哪些|为什么|介绍一下|讲解|解释|看一下|看看|查一下|查看|汇总|总结|列出|啥意思|怎么用|怎么实现|原理是什么|\b(how does|what is|why does|explain|describe|show me|list)\b)/i.test(
+      lowered,
+    );
+  const hasExplicitImperative =
+    /(帮我(修|改|重构|优化|实现|写|加|删|清理|迁移|升级|补)|请(修|改|重构|优化|实现|写|加|删|清理|迁移|升级|补)|直接(改|修|做|实现|重构|优化)|提\s*(pr|mr)|发\s*pr|\bplease\s+(fix|implement|refactor|modify|edit|patch|add|create|write|remove|delete)\b)/i.test(
+      lowered,
+    );
+  if (isReadOnlyQuestion && !hasExplicitImperative) return false;
+  return true;
 }

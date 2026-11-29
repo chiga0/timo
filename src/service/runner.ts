@@ -109,7 +109,14 @@ export class TaskRunner {
 
   constructor(private readonly options: RunnerOptions) {
     this.leaseMs = Math.max(options.pollIntervalMs * 10, 30_000);
-    this.watchdog = options.watchdog === null ? null : new WatchdogMonitor(options.watchdog ?? {});
+    const policySoftBudgetMs =
+      options.service.standingPolicy.budget.maxRunMinutes > 0
+        ? options.service.standingPolicy.budget.maxRunMinutes * 60_000
+        : undefined;
+    this.watchdog =
+      options.watchdog === null
+        ? null
+        : new WatchdogMonitor({ ...(policySoftBudgetMs ? { softRunBudgetMs: policySoftBudgetMs } : {}), ...(options.watchdog ?? {}) });
     this.triage =
       options.enableWatchdogTriage === true
         ? new WatchdogTriageEngine({
@@ -1017,7 +1024,7 @@ export class TaskRunner {
         platformVerifier: this.options.platformVerifier,
       });
 
-      if (outcome.status === "accepted" || outcome.status === "waiting_external") {
+      if (outcome.status === "accepted" || outcome.status === "waiting_external" || outcome.status === "needs_human") {
         service.recordPipelineVerification(taskId, runId, outcome, {
           ciPollDelayMs: this.options.ciPollIntervalMs ?? 2_000,
           expectedGeneration: generation,
@@ -1025,6 +1032,8 @@ export class TaskRunner {
         });
         if (outcome.status === "waiting_external") {
           store.setOperationStatus(operation.operationId, "done", { waiting: "waiting_external_ci", runId }, now());
+        } else if (outcome.status === "needs_human") {
+          store.setOperationStatus(operation.operationId, "done", { waiting: "needs_human_decision", runId }, now());
         }
         return;
       }
