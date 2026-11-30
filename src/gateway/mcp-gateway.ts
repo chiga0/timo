@@ -47,6 +47,7 @@ export interface GatewayToolDefinition {
 }
 
 interface ChiefSession {
+  sessionId?: string;
   executorId?: string;
   model?: string;
 }

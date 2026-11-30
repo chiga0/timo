@@ -105,6 +105,8 @@ export interface ChatAttachment {
 
 export interface ChatMessage {
   messageId: string;
+  sessionId: string;
+  sequence?: number;
   role: "user" | "assistant" | "task_card";
   content: string;
   taskId: string | null;
@@ -114,6 +116,25 @@ export interface ChatMessage {
   attachments?: ChatAttachment[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ChatSessionSummary {
+  sessionId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  lastMessageAt: string | null;
+}
+
+export interface ChatPage {
+  messages: ChatMessage[];
+  sessionId: string | null;
+  sessionTitle: string;
+  /** Opaque cursor for the previous (older) page; null when the start of history was reached. */
+  nextBefore: string | null;
+  hasMore: boolean;
+  contextSummary?: ChatContextSummary;
 }
 
 export interface TaskProgressFrame {
@@ -480,8 +501,33 @@ export class Api {
     });
   }
 
-  getChat(limit = 200): Promise<{ messages: ChatMessage[]; contextSummary?: ChatContextSummary }> {
-    return this.call(`/api/chat?limit=${limit}`);
+  getChat(limit = 200, opts: { sessionId?: string | null; before?: string | null } = {}): Promise<ChatPage> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (opts.sessionId) params.set("sessionId", opts.sessionId);
+    if (opts.before) params.set("before", opts.before);
+    return this.call(`/api/chat?${params.toString()}`);
+  }
+
+  listChatSessions(): Promise<{ sessions: ChatSessionSummary[]; defaultSessionId: string | null }> {
+    return this.call("/api/chat/sessions");
+  }
+
+  createChatSession(title?: string): Promise<{ session: ChatSessionSummary }> {
+    return this.call("/api/chat/sessions", {
+      method: "POST",
+      body: JSON.stringify(title ? { title } : {}),
+    });
+  }
+
+  renameChatSession(sessionId: string, title: string): Promise<{ session: ChatSessionSummary }> {
+    return this.call(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    });
+  }
+
+  deleteChatSession(sessionId: string): Promise<{ deleted: true; sessionId: string; removedMessages: number; defaultSessionId: string | null }> {
+    return this.call(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   }
 
   getSkills(): Promise<SkillsPayload> {
@@ -533,6 +579,7 @@ export class Api {
 
   sendChat(input: {
     text: string;
+    sessionId?: string;
     mode?: "auto" | "repo_delivery" | "sse_log";
     executorId?: string;
     model?: string;
@@ -558,8 +605,9 @@ export class Api {
     });
   }
 
-  clearChat(): Promise<{ cleared: boolean }> {
-    return this.call("/api/chat", { method: "DELETE" });
+  /** Deletes the whole session and its messages (the former "clear chat" semantics). */
+  deleteChat(sessionId: string): Promise<{ cleared: boolean; deleted: boolean; sessionId: string; removedMessages: number }> {
+    return this.call(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   }
 
   listTasks(archived: "exclude" | "only" | "all" = "exclude"): Promise<{ tasks: TaskSummary[] }> {
@@ -856,6 +904,7 @@ export function subscribeChatStream(
   token: string | null,
   handlers: {
     onMessage?: (msg: ChatMessage) => void;
+    onReconnect?: () => void;
     onDelta?: (delta: { messageId: string; delta: string; content: string }) => void;
     onStep?: (step: ChatStepFrame) => void;
     onDone?: (msg: ChatMessage) => void;
@@ -865,11 +914,16 @@ export function subscribeChatStream(
   let closed = false;
   let socket: EventSource | null = null;
   let retryTimer: number | null = null;
+  let connectedBefore = false;
 
   const connect = () => {
     if (closed) return;
     const query = token ? `?token=${encodeURIComponent(token)}` : "";
     socket = new EventSource(`/api/chat/stream${query}`);
+    socket.onopen = () => {
+      if (connectedBefore) handlers.onReconnect?.();
+      connectedBefore = true;
+    };
     socket.addEventListener("chat_message", (ev) => {
       try {
         handlers.onMessage?.(JSON.parse((ev as MessageEvent<string>).data) as ChatMessage);

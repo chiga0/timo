@@ -315,6 +315,9 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       required: ["requestText"],
     },
     handler: async (args, { session }) => {
+      if (session.sessionId && !deps.chatStore?.getSession(session.sessionId)) {
+        return { isError: true, data: { code: "SESSION_NOT_FOUND", message: "发起会话已删除。" } };
+      }
       const requestText = typeof args.requestText === "string" ? args.requestText.trim() : "";
       const mode = args.mode === undefined ? "repo_delivery" : args.mode;
       if (mode !== "repo_delivery" && mode !== "review") {
@@ -444,6 +447,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
 
       if (deps.chatStore && deps.chatBus) {
         const card = deps.chatStore.append({
+          sessionId: session.sessionId,
           role: "task_card",
           content: requestText,
           taskId: created.taskId,

@@ -17,5 +17,8 @@
     "declaration": false,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  // `web/src/chatMerge.ts` is a dependency-free module shared with the browser
+  // (union-merge semantics of the Main Chat refresh) so it can be unit-tested here;
+  // other web modules have DOM deps and are typechecked only by web/tsconfig.json.
+  "include": ["src/**/*.ts", "test/**/*.ts", "web/src/chatMerge.ts"]
 }

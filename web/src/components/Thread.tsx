@@ -42,6 +42,10 @@ export function Thread(props: {
   liveProgress: Record<string, TaskProgressFrame>;
   chatSteps?: Record<string, ChatStepFrame[]>;
   scrollTrigger?: number;
+  /** Whether the active session has older messages reachable via the `before` cursor. */
+  hasOlderMessages?: boolean;
+  loadingOlder?: boolean;
+  onLoadOlder?: () => void;
   onQuickPrompt: (text: string) => void;
   onOpenCapabilities: () => void;
   onOpenTask: (taskId: string) => void;
@@ -76,6 +80,44 @@ export function Thread(props: {
     contentVersion: `${props.messages.length}:${lastMsg?.messageId ?? ""}:${lastMsg?.content.length ?? 0}:${lastMsg?.status ?? ""}`,
     forceScrollTrigger: props.scrollTrigger,
   });
+
+  // Paging older history must keep the viewport anchored on the message the user
+  // is reading, not jump to the top of the freshly prepended page.
+  const loadOlderRef = useRef<(() => void) | null>(null);
+  loadOlderRef.current = props.onLoadOlder ?? null;
+  const prependAnchorRef = useRef<{ firstId: string; height: number } | null>(null);
+  const lastLengthRef = useRef(props.messages.length);
+  const lastFirstRef = useRef(firstMsgId);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && lastFirstRef.current !== firstMsgId) {
+      const anchor = prependAnchorRef.current;
+      const prevLength = lastLengthRef.current;
+      if (anchor && anchor.firstId !== firstMsgId && props.messages.length > prevLength) {
+        el.scrollTop += el.scrollHeight - anchor.height;
+      }
+      prependAnchorRef.current = null;
+    }
+    lastLengthRef.current = props.messages.length;
+    lastFirstRef.current = firstMsgId;
+  }, [firstMsgId, props.messages.length]);
+
+  const requestOlder = () => {
+    const el = scrollRef.current;
+    if (!loadOlderRef.current || props.loadingOlder) return;
+    if (el) prependAnchorRef.current = { firstId: firstMsgId, height: el.scrollHeight };
+    loadOlderRef.current();
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      if (el.scrollTop <= 80 && props.hasOlderMessages) requestOlder();
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, [props.hasOlderMessages, props.loadingOlder, firstMsgId, props.messages.length]);
 
   // Build Codex-style left prompt navigation ticks (one tick per user prompt turn).
   const navItems = useMemo<NavTickItem[]>(() => {
@@ -130,6 +172,13 @@ export function Thread(props: {
       />
       <div className={navItems.length >= 2 ? "thread has-minimap" : "thread"} ref={scrollRef}>
         <div className="thread-inner" ref={innerRef}>
+        {props.messages.length > 0 && props.hasOlderMessages && (
+          <div className="thread-older">
+            <button type="button" className="btn-link" disabled={props.loadingOlder} onClick={requestOlder}>
+              {props.loadingOlder ? "正在载入更早消息…" : "↑ 加载更早消息"}
+            </button>
+          </div>
+        )}
         {props.messages.length === 0 ? (
           <div className="welcome">
             <TimoLogo size={60} className="welcome-logo" />

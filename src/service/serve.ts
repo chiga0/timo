@@ -175,6 +175,8 @@ export async function serve(): Promise<void> {
   registerChiefTools(mcpGateway, {
     capabilities,
     service,
+    // Task cards delegated by a session's Chief-of-Staff turn land in that same
+    // session; the nonce is bound to the session when the turn starts.
     settingsStore,
     skillRegistry,
     chatStore,

@@ -7,7 +7,7 @@ import { assembleTaskContext } from "../knowledge/context.js";
 import type { SettingsStore } from "../settings.js";
 import { parseSlashSkillInvocation, type SkillRegistry } from "../skills/registry.js";
 import { MAX_ATTACHMENTS_PER_MESSAGE, type AttachmentStore, type ChatAttachment } from "../store/attachments.js";
-import type { ChatMessage, ChatStore, ChatStreamBus } from "../store/chat.js";
+import { ChatSessionNotFoundError, type ChatMessage, type ChatStore, type ChatStreamBus } from "../store/chat.js";
 import type { TaskService } from "./task-service.js";
 import type { VerificationPlan } from "../verify/pipeline.js";
 import { inspectLocalFolder, resolveValidBaseRef, selectFoldersForRequest } from "../workspace/inspect.js";
@@ -15,6 +15,8 @@ import { newId, toIso } from "../util.js";
 
 export interface SendChatInput {
   text: string;
+  /** Target Main Chat session; omitted means the default (most recently updated) session. */
+  sessionId?: string;
   executorId?: string;
   model?: string;
   mode?: "auto" | "repo_delivery" | "sse_log";
@@ -41,6 +43,8 @@ export type SendChatResult =
  */
 interface QueuedChatTurn {
   messageId: string;
+  sessionId: string;
+  userMessageId: string;
   userText: string;
   executorId: string;
   model?: string;
@@ -49,7 +53,13 @@ interface QueuedChatTurn {
 }
 
 export class MainChatRunner {
-  private readonly activeTurns = new Map<string, { executorId: string; runId: string }>();
+  private readonly activeTurns = new Map<string, {
+    executorId: string;
+    runId: string;
+    sessionId: string;
+    nonce?: string;
+    cancelled: boolean;
+  }>();
   private readonly pendingTurns: QueuedChatTurn[] = [];
 
   constructor(
@@ -106,13 +116,18 @@ export class MainChatRunner {
     const settings = this.deps.settingsStore?.load();
     const chosenExecutor = input.executorId?.trim() || settings?.assistant.defaultExecutor || "qwen-code";
     const chosenModel = input.model?.trim() || settings?.assistant.executorModels[chosenExecutor] || undefined;
-
     const explicitSource = input.sourcePath?.trim() ?? "";
     const kind = input.mode === "sse_log" ? "sse_log" : explicitSource ? "repo_delivery" : "chat";
     const issue = this.deps.capabilities?.dispatchIssue(kind, chosenExecutor, explicitSource ? [explicitSource] : []);
     if (issue) throw new CapabilityDispatchError(issue);
+    const requestedSession = input.sessionId?.trim();
+    if (requestedSession && !this.deps.chatStore.getSession(requestedSession)) {
+      throw new ChatSessionNotFoundError("会话已不存在，请切换或新建会话。");
+    }
+    const sessionId = requestedSession || this.deps.chatStore.defaultSessionId();
 
     const userMessage = this.deps.chatStore.append({
+      sessionId,
       role: "user",
       content: rawText,
       executorId: chosenExecutor,
@@ -132,6 +147,7 @@ export class MainChatRunner {
         executorId: chosenExecutor,
       });
       const taskCardMessage = this.deps.chatStore.append({
+        sessionId,
         role: "task_card",
         content: text,
         taskId: created.taskId,
@@ -187,6 +203,7 @@ export class MainChatRunner {
         maxRepairRounds: input.maxRepairRounds ?? settings?.assistant.defaultMaxRepairRounds ?? 2,
       });
       const taskCardMessage = this.deps.chatStore.append({
+        sessionId,
         role: "task_card",
         content: text,
         taskId: created.taskId,
@@ -206,6 +223,7 @@ export class MainChatRunner {
     const matchedFolders = selectFoldersForRequest(text, settings?.folders ?? []);
     const readOnlyFolder = matchedFolders.length === 1 ? matchedFolders[0] : undefined;
     const assistantMessage = this.deps.chatStore.append({
+      sessionId,
       role: "assistant",
       content: "",
       executorId: chosenExecutor,
@@ -215,6 +233,8 @@ export class MainChatRunner {
     this.deps.chatBus.publish({ event: "chat_message", data: assistantMessage });
     const turn: QueuedChatTurn = {
       messageId: assistantMessage.messageId,
+      sessionId,
+      userMessageId: userMessage.messageId,
       userText: text,
       executorId: chosenExecutor,
       model: chosenModel,
@@ -239,13 +259,22 @@ export class MainChatRunner {
     return { kind: "chat", userMessage, assistantMessage };
   }
 
-  async stop(messageId?: string): Promise<{ stopped: number }> {
+  /**
+   * Stops in-flight turns. A bare call (or `{ messageId }` / `{ sessionId }`) scopes
+   * the stop; with neither, every active and queued turn is cancelled.
+   */
+  async stop(
+    input: string | { messageId?: string; sessionId?: string } = {},
+  ): Promise<{ stopped: number }> {
+    const messageId = typeof input === "string" ? input : input.messageId;
+    const sessionId = typeof input === "string" ? undefined : input.sessionId;
     let stopped = 0;
 
     // Cancel matching queued turns first so they never fire after an explicit stop.
     for (let i = this.pendingTurns.length - 1; i >= 0; i -= 1) {
       const queued = this.pendingTurns[i]!;
       if (messageId && queued.messageId !== messageId) continue;
+      if (sessionId && queued.sessionId !== sessionId) continue;
       this.pendingTurns.splice(i, 1);
       const existing = this.deps.chatStore.get(queued.messageId);
       if (existing && existing.status === "streaming") {
@@ -259,10 +288,12 @@ export class MainChatRunner {
       stopped += 1;
     }
 
-    const targets = messageId
-      ? [...this.activeTurns.entries()].filter(([id]) => id === messageId)
-      : [...this.activeTurns.entries()];
+    const targets = [...this.activeTurns.entries()].filter(
+      ([id, turn]) => (!messageId || id === messageId) && (!sessionId || turn.sessionId === sessionId),
+    );
     for (const [id, turn] of targets) {
+      turn.cancelled = true;
+      if (turn.nonce) this.deps.mcpGateway?.revokeChief(turn.nonce);
       try {
         if (this.deps.executors?.has(turn.executorId)) {
           await this.deps.executors.require(turn.executorId).interrupt(turn.runId);
@@ -282,6 +313,7 @@ export class MainChatRunner {
       }
       this.activeTurns.delete(id);
     }
+    this.drainQueue();
     return { stopped };
   }
 
@@ -294,13 +326,18 @@ export class MainChatRunner {
   }
 
   private async runStreamingTurn(turn: QueuedChatTurn): Promise<void> {
-    const { messageId, userText, executorId, model, readOnlyCwd, attachments } = turn;
+    const { messageId, sessionId, executorId, model, readOnlyCwd } = turn;
+    if (!this.deps.chatStore.getSession(sessionId)) {
+      this.drainQueue();
+      return;
+    }
     if (!this.deps.executors || !this.deps.executors.has(executorId)) {
       const updated = this.deps.chatStore.update(messageId, {
         content: `执行器 \`${executorId}\` 不可用，请在设置中检查代理状态或切换其他代理。`,
         status: "error",
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
+      this.drainQueue();
       return;
     }
 
@@ -313,19 +350,21 @@ export class MainChatRunner {
         status: "error",
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
+      this.drainQueue();
       return;
     }
 
     const runId = `chat-${messageId.slice(0, 8)}-${newId().slice(0, 6)}`;
     const chatCwd = readOnlyCwd || join(this.deps.home, "chat-cwd");
     mkdirSync(chatCwd, { recursive: true, mode: 0o700 });
-    const chiefToken = this.deps.mcpGateway?.issueChiefToken({ executorId, model });
+    const chiefToken = this.deps.mcpGateway?.issueChiefToken({ sessionId, executorId, model });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
     const hasNativeMcp = Boolean(chiefToken && adapterDesc?.capabilities?.mcpGateway);
     const hasHttpBridge = Boolean(chiefToken && !hasNativeMcp);
-    const prompt = this.buildChatPrompt(userText, messageId, executorId, readOnlyCwd, { hasNativeMcp, hasHttpBridge }, attachments);
+    const prompt = this.buildChatPrompt(turn, { hasNativeMcp, hasHttpBridge });
 
-    this.activeTurns.set(messageId, { executorId: adapter.id, runId });
+    const activeTurn = { executorId: adapter.id, runId, sessionId, nonce: chiefToken?.nonce, cancelled: false };
+    this.activeTurns.set(messageId, activeTurn);
     let activeRunId = runId;
     let accumulated = "";
     let firstStructuredError = "";
@@ -363,7 +402,8 @@ export class MainChatRunner {
     stallTimer?.unref?.();
 
     const handleEvent = (event: RunStreamEvent) => {
-      if (!this.activeTurns.has(messageId)) return;
+      if (activeTurn.cancelled) return;
+      if (activeTurn.cancelled) return;
       if (event.type === "error" && event.summary.trim() !== "") {
         const msg = event.summary
           .replace(/Warning:\s*running headless with --yolo[\s\S]*?silence this notice\.?/gi, "")
@@ -466,7 +506,7 @@ export class MainChatRunner {
         const resumeRunId = `${runId}-resume`;
         activeRunId = resumeRunId;
         lastActivityAt = Date.now();
-        this.activeTurns.set(messageId, { executorId: adapter.id, runId: resumeRunId });
+        activeTurn.runId = resumeRunId;
         const beforeResumeLen = accumulated.length;
         if (accumulated.trim() !== "") {
           accumulated = `${accumulated.trimEnd()}\n\n`;
@@ -480,7 +520,7 @@ export class MainChatRunner {
         } catch (resumeErr) {
           lastError = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
         }
-        if (!this.activeTurns.has(messageId)) return;
+        if (activeTurn.cancelled) return;
       }
 
       const errDetail = firstStructuredError || lastError;
@@ -514,6 +554,7 @@ export class MainChatRunner {
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
     } catch (error) {
+      if (activeTurn.cancelled) return;
       this.deps.log?.(`chat turn error (${messageId}): ${error instanceof Error ? error.message : String(error)}`);
       const rawMsg = error instanceof Error ? error.message : String(error);
       const updated = this.deps.chatStore.update(messageId, {
@@ -532,13 +573,10 @@ export class MainChatRunner {
   }
 
   private buildChatPrompt(
-    userText: string,
-    currentAssistantMsgId: string,
-    executorId: string,
-    readOnlyCwd?: string,
-    chiefAccess: { hasNativeMcp: boolean; hasHttpBridge: boolean } = { hasNativeMcp: false, hasHttpBridge: false },
-    attachments: ChatAttachment[] = [],
+    turn: QueuedChatTurn,
+    chiefAccess: { hasNativeMcp: boolean; hasHttpBridge: boolean },
   ): string {
+    const { userText, sessionId, userMessageId, executorId, readOnlyCwd, attachments } = turn;
     const settings = this.deps.settingsStore?.load();
     const allSkills = this.deps.skillRegistry ? this.deps.skillRegistry.list(settings) : undefined;
     const slashMatch = allSkills ? parseSlashSkillInvocation(userText, allSkills) : null;
@@ -667,10 +705,7 @@ export class MainChatRunner {
     // Recent multi-turn Main Chat memory: preserve the latest 3 turns generously
     // (up to 2,400 chars each), earlier turns compactly (up to 600 chars), plus
     // a 1-line marker for delegated Task Cards so Timo retains full conversational continuity.
-    const history = this.deps.chatStore
-      .list(32)
-      .filter((m) => m.messageId !== currentAssistantMsgId && m.content.trim() !== "")
-      .slice(-15, -1);
+    const history = this.deps.chatStore.contextBefore(sessionId, userMessageId);
     if (history.length > 0) {
       const total = history.length;
       sections.push(

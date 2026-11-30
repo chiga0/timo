@@ -8,6 +8,7 @@ import {
   subscribeRunStream,
   type ChatContextSummary,
   type ChatMessage,
+  type ChatSessionSummary,
   type ChatStepFrame,
   type EfficiencyMetricsSnapshot,
   type ExecutorDescriptor,
@@ -23,6 +24,7 @@ import {
   type TaskProgressFrame,
   type TaskSummary,
 } from "./api.js";
+import { mergeMessages } from "./chatMerge.js";
 import { Composer, type ComposerSubmission } from "./components/Composer.js";
 import { Palette } from "./components/Palette.js";
 import { SettingsView, type SettingsSection, type ThemePreference } from "./components/SettingsView.js";
@@ -60,6 +62,14 @@ function isNetworkError(error: unknown): boolean {
 
 export interface WorkbenchState {
   messages: ChatMessage[];
+  /** Main Chat sessions shown in the left rail; every session is a separate message stream. */
+  chatSessions: ChatSessionSummary[];
+  activeSessionId: string | null;
+  activeSessionTitle: string;
+  /** Cursor for the next (older) history page of the active session; null = reached the start. */
+  olderCursor: string | null;
+  loadedHistorySessionId: string | null;
+  loadingOlder: boolean;
   contextSummary: ChatContextSummary | null;
   skillsPayload: SkillsPayload | null;
   tasks: TaskSummary[];
@@ -99,6 +109,12 @@ export function App(): React.JSX.Element {
   const lastSettingsDefaultRef = useRef<string | null>(null);
   const [state, setState] = useState<WorkbenchState>({
     messages: [],
+    chatSessions: [],
+    activeSessionId: null,
+    activeSessionTitle: "",
+    olderCursor: null,
+    loadedHistorySessionId: null,
+    loadingOlder: false,
     contextSummary: null,
     skillsPayload: null,
     tasks: [],
@@ -123,12 +139,21 @@ export function App(): React.JSX.Element {
   });
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = state.selectedId;
+  // The session is pinned once resolved so a background refresh never swaps the
+  // user's view when another session (e.g. the Chief-of-Staff delegating) becomes newest.
+  const activeSessionRef = useRef<string | null>(null);
+  const sessionViewVersion = useRef(0);
+  const pendingHistory = useRef<{ sessionId: string; version: number } | null>(null);
   const prevConnRef = useRef<WorkbenchState["connection"]>("connecting");
 
   const refresh = async (selectId?: string | null) => {
+    const requestedSession = activeSessionRef.current;
+    const requestedVersion = sessionViewVersion.current;
     try {
-      const [chatRes, tasks, inbox, policy, health, metrics, settingsPayload, skillsPayload] = await Promise.all([
-        api.getChat(200).catch(() => ({ messages: [] as ChatMessage[], contextSummary: undefined })),
+      const [chatRes, tasks, inbox, policy, health, metrics, settingsPayload, skillsPayload, sessionsRes] = await Promise.all([
+        api
+          .getChat(200, { sessionId: requestedSession })
+          .catch(() => null),
         api.listTasks("all"),
         api.inbox(),
         api.policy(),
@@ -136,6 +161,7 @@ export function App(): React.JSX.Element {
         api.metrics(),
         api.getSettings().catch(() => null),
         api.getSkills().catch(() => null),
+        api.listChatSessions().catch(() => ({ sessions: [] as ChatSessionSummary[], defaultSessionId: null })),
       ]);
       const requestedId = selectId === null ? null : (selectId ?? selectedRef.current);
       const nextId = requestedId && tasks.tasks.some((t) => t.taskId === requestedId) ? requestedId : null;
@@ -143,10 +169,20 @@ export function App(): React.JSX.Element {
         ? await Promise.all([api.getTask(nextId), api.taskEvents(nextId, 0), api.listProposals(nextId), api.taskRuns(nextId)])
         : [null, [], { proposals: [] }, { runs: [] as string[] }];
       const nextRunId = runsRes.runs[0] ?? null;
+      const currentPage = requestedVersion === sessionViewVersion.current &&
+        requestedSession === activeSessionRef.current && chatRes?.sessionId ? chatRes : null;
+      if (currentPage) activeSessionRef.current = currentPage.sessionId;
       setState((previous) => ({
         ...previous,
-        messages: mergeMessages(previous.messages, chatRes.messages),
-        contextSummary: chatRes.contextSummary ?? previous.contextSummary,
+        ...(currentPage ? {
+          messages: mergeMessages(previous.messages.filter((message) => message.sessionId === currentPage.sessionId), currentPage.messages),
+          activeSessionId: currentPage.sessionId,
+          activeSessionTitle: currentPage.sessionTitle ?? "",
+          olderCursor: previous.loadedHistorySessionId === currentPage.sessionId ? previous.olderCursor : currentPage.nextBefore,
+          loadedHistorySessionId: currentPage.sessionId,
+        } : {}),
+        chatSessions: sessionsRes.sessions,
+        contextSummary: chatRes?.contextSummary ?? previous.contextSummary,
         skillsPayload: skillsPayload ?? previous.skillsPayload,
         tasks: tasks.tasks,
         inbox: inbox.items,
@@ -237,22 +273,23 @@ export function App(): React.JSX.Element {
   // Global Main Chat SSE stream (real-time token deltas + compact live task progress).
   useEffect(() => {
     const unsubscribe = subscribeChatStream(readSessionToken(), {
+      onReconnect: () => void refresh(),
       onMessage: (msg) => {
-        setState((previous) => ({
-          ...previous,
-          messages: upsertChatMessage(previous.messages, msg),
-        }));
+        setState((previous) => previous.activeSessionId === msg.sessionId
+          ? { ...previous, messages: mergeMessages(previous.messages, [msg]) }
+          : previous);
       },
       onDelta: ({ messageId, content }) => {
         setState((previous) => ({
           ...previous,
           messages: previous.messages.map((m) =>
-            m.messageId === messageId ? { ...m, content, status: "streaming" } : m,
+            m.messageId === messageId && m.status === "streaming" ? { ...m, content } : m,
           ),
         }));
       },
       onStep: (step) => {
         setState((previous) => {
+          if (!previous.messages.some((message) => message.messageId === step.messageId)) return previous;
           const prev = previous.chatSteps[step.messageId] ?? [];
           return {
             ...previous,
@@ -264,10 +301,9 @@ export function App(): React.JSX.Element {
         });
       },
       onDone: (msg) => {
-        setState((previous) => ({
-          ...previous,
-          messages: upsertChatMessage(previous.messages, msg),
-        }));
+        setState((previous) => previous.activeSessionId === msg.sessionId
+          ? { ...previous, messages: mergeMessages(previous.messages, [msg]) }
+          : previous);
       },
       onTaskProgress: (frame) => {
         setState((previous) => ({
@@ -390,8 +426,11 @@ export function App(): React.JSX.Element {
     const tempUserId = `optimistic-user-${Date.now()}`;
     const nowIso = new Date().toISOString();
     const attachments = submission.kind === "repo_delivery" ? submission.attachments : undefined;
+    const activeSessionId = activeSessionRef.current ?? undefined;
+    const sentVersion = sessionViewVersion.current;
     const optimisticUser: ChatMessage = {
       messageId: tempUserId,
+      sessionId: activeSessionId ?? "",
       role: "user",
       content: submission.text,
       taskId: null,
@@ -412,10 +451,11 @@ export function App(): React.JSX.Element {
     try {
       const res = await api.sendChat(
         submission.kind === "sse_log"
-          ? { text: submission.text, mode: "sse_log", executorId: submission.executorId }
+          ? { text: submission.text, mode: "sse_log", sessionId: activeSessionId, executorId: submission.executorId }
           : {
               text: submission.text,
               mode: "auto",
+              sessionId: activeSessionId,
               executorId: submission.executorId,
               model: submission.model,
               sourcePath: submission.sourcePath,
@@ -425,18 +465,26 @@ export function App(): React.JSX.Element {
               ...(attachments && attachments.length > 0 ? { attachmentIds: attachments.map((a) => a.id) } : {}),
             },
       );
+      if (sessionViewVersion.current === sentVersion && !activeSessionRef.current) {
+        activeSessionRef.current = res.userMessage.sessionId;
+      }
       setState((previous) => {
         const withoutTemp = previous.messages.filter((m) => m.messageId !== tempUserId);
-        let next = upsertChatMessage(withoutTemp, res.userMessage);
-        if (res.kind === "chat") {
-          next = upsertChatMessage(next, res.assistantMessage);
-        } else {
-          next = upsertChatMessage(next, res.taskCardMessage);
+        if (sessionViewVersion.current !== sentVersion || activeSessionRef.current !== res.userMessage.sessionId) {
+          return { ...previous, messages: withoutTemp };
         }
-        return { ...previous, messages: next };
+        const reply = res.kind === "chat" ? res.assistantMessage : res.taskCardMessage;
+        return {
+          ...previous,
+          activeSessionId: res.userMessage.sessionId,
+          messages: mergeMessages(withoutTemp, [res.userMessage, reply]),
+        };
       });
+      const sentSessionId = res.userMessage.sessionId;
       if (res.kind === "task") {
-        void refresh(res.taskId);
+        void refresh();
+      } else if (sentSessionId) {
+        void refreshSessionMeta(sentSessionId);
       }
     } catch (error) {
       setState((previous) => ({
@@ -536,11 +584,118 @@ export function App(): React.JSX.Element {
     });
   };
 
-  const handleClearChat = async () => {
+  const refreshSessionMeta = async (sessionId: string) => {
+    try {
+      const { sessions } = await api.listChatSessions();
+      setState((previous) => ({
+        ...previous,
+        chatSessions: sessions,
+        ...(previous.activeSessionId === sessionId
+          ? { activeSessionTitle: sessions.find((s) => s.sessionId === sessionId)?.title ?? previous.activeSessionTitle }
+          : {}),
+      }));
+    } catch {
+      // Session metadata is best-effort; the next full refresh reconciles it.
+    }
+  };
+
+  const loadSession = async (sessionId: string) => {
+    const version = ++sessionViewVersion.current;
+    activeSessionRef.current = sessionId;
+    setView("chat");
+    setState((previous) => ({
+      ...previous,
+      activeSessionId: sessionId,
+      activeSessionTitle: previous.chatSessions.find((session) => session.sessionId === sessionId)?.title ?? "",
+      messages: [],
+      chatSteps: {},
+      olderCursor: null,
+      loadedHistorySessionId: null,
+      loadingOlder: false,
+      error: null,
+    }));
+    try {
+      const page = await api.getChat(200, { sessionId });
+      if (sessionViewVersion.current !== version) return;
+      setState((previous) => ({
+        ...previous,
+        messages: mergeMessages(previous.messages, page.messages),
+        loadedHistorySessionId: sessionId,
+        activeSessionId: sessionId,
+        activeSessionTitle: page.sessionTitle ?? previous.chatSessions.find((s) => s.sessionId === sessionId)?.title ?? "",
+        olderCursor: page.nextBefore,
+        loadingOlder: false,
+        contextSummary: page.contextSummary ?? previous.contextSummary,
+      }));
+    } catch (error) {
+      if (sessionViewVersion.current === version) setState((previous) => ({ ...previous, error: describe(error) }));
+    }
+  };
+
+  const loadOlderMessages = async () => {
+    const sessionId = state.activeSessionId;
+    const before = state.olderCursor;
+    const version = sessionViewVersion.current;
+    if (!sessionId || !before || pendingHistory.current?.version === version) return;
+    const request = { sessionId, version };
+    pendingHistory.current = request;
+    setState((previous) => ({ ...previous, loadingOlder: true }));
+    try {
+      const page = await api.getChat(200, { sessionId, before });
+      if (sessionViewVersion.current !== version) return;
+      setState((previous) => ({
+        ...previous,
+        messages: mergeMessages(previous.messages, page.messages),
+        olderCursor: page.nextBefore,
+        loadingOlder: false,
+      }));
+    } catch (error) {
+      if (sessionViewVersion.current === version) {
+        setState((previous) => ({ ...previous, loadingOlder: false, error: describe(error) }));
+      }
+    } finally {
+      if (pendingHistory.current === request) pendingHistory.current = null;
+    }
+  };
+
+  const handleNewSession = async () => {
     await run(async () => {
-      await api.clearChat();
-      setState((previous) => ({ ...previous, messages: [] }));
+      const { session } = await api.createChatSession();
+      await loadSession(session.sessionId);
     });
+  };
+
+  const handleRenameSession = async (sessionId: string, title: string) => {
+    try {
+      const { session } = await api.renameChatSession(sessionId, title);
+      setState((previous) => ({
+        ...previous,
+        chatSessions: previous.chatSessions.map((s) => (s.sessionId === sessionId ? { ...s, title: session.title } : s)),
+        ...(previous.activeSessionId === sessionId ? { activeSessionTitle: session.title } : {}),
+      }));
+    } catch (error) {
+      setState((previous) => ({ ...previous, error: describe(error) }));
+    }
+  };
+
+  // "清空当前会话" is now "删除会话": the whole session and its messages are removed.
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      const res = await api.deleteChatSession(sessionId);
+      const { sessions } = await api.listChatSessions();
+      const fallbackId = sessions[0]?.sessionId ?? res.defaultSessionId ?? null;
+      setState((previous) => ({
+        ...previous,
+        chatSessions: sessions,
+        ...(previous.activeSessionId === sessionId ? { messages: [], olderCursor: null } : {}),
+      }));
+      if (activeSessionRef.current === sessionId) {
+        if (fallbackId) await loadSession(fallbackId);
+        else await handleNewSession();
+      }
+    } catch (error) {
+      setState((previous) => ({ ...previous, error: describe(error) }));
+    }
   };
 
   const handleRetryConnect = async () => {
@@ -565,6 +720,7 @@ export function App(): React.JSX.Element {
           view={view}
           onToggleLeft={() => setLeftOpen((open) => !open)}
           onGoHome={focusMainChat}
+          chatTitle={view === "chat" ? state.activeSessionTitle : null}
           onBackFromSettings={() => setView(state.selectedId && state.detail ? "chat" : "chat")}
           onPalette={() => setPaletteOpen(true)}
         />
@@ -680,8 +836,13 @@ export function App(): React.JSX.Element {
                 selectedTaskId={view === "task" ? state.selectedId : null}
                 chatActive={view === "chat"}
                 hasChatMessages={state.messages.length > 0}
+                chatSessions={state.chatSessions}
+                activeSessionId={state.activeSessionId}
                 onFocusMainChat={focusMainChat}
-                onClearChat={() => void handleClearChat()}
+                onSelectSession={(sessionId) => void loadSession(sessionId)}
+                onNewSession={() => void handleNewSession()}
+                onRenameSession={(sessionId, title) => void handleRenameSession(sessionId, title)}
+                onDeleteSession={(sessionId) => void handleDeleteSession(sessionId)}
                 onSelectTask={(taskId) => void openTask(taskId)}
                 onRenameTask={(taskId, title) => void handleRenameTask(taskId, title)}
                 onArchiveTask={(taskId, archived) => void handleArchiveTask(taskId, archived)}
@@ -754,12 +915,16 @@ export function App(): React.JSX.Element {
             ) : (
               <>
                 <Thread
+                  key={state.activeSessionId ?? "new"}
                   messages={state.messages}
                   tasks={state.tasks}
                   inbox={state.inbox}
                   liveProgress={state.liveProgress}
                   chatSteps={state.chatSteps}
                   scrollTrigger={sendScrollTrigger}
+                  hasOlderMessages={Boolean(state.olderCursor)}
+                  loadingOlder={state.loadingOlder}
+                  onLoadOlder={() => void loadOlderMessages()}
                   onQuickPrompt={handleQuickPrompt}
                   onOpenCapabilities={() => {
                     setSettingsSection("capabilities");
@@ -809,37 +974,6 @@ export function App(): React.JSX.Element {
       {paletteOpen && <Palette tasks={state.tasks} onSelect={(taskId) => void openTask(taskId)} onClose={() => setPaletteOpen(false)} />}
     </>
   );
-}
-
-function upsertChatMessage(list: ChatMessage[], incoming: ChatMessage): ChatMessage[] {
-  const idx = list.findIndex((m) => m.messageId === incoming.messageId);
-  if (idx === -1) return [...list, incoming];
-  const existing = list[idx]!;
-  // Preserve live streamed content if incoming is older/shorter while still streaming.
-  const content =
-    incoming.status === "streaming" && existing.content.length > incoming.content.length
-      ? existing.content
-      : incoming.content;
-  const next = [...list];
-  next[idx] = { ...incoming, content };
-  return next;
-}
-
-function mergeMessages(previous: ChatMessage[], server: ChatMessage[]): ChatMessage[] {
-  const prevById = new Map(previous.map((m) => [m.messageId, m]));
-  const merged = server.map((msg) => {
-    const local = prevById.get(msg.messageId);
-    if (local && msg.status === "streaming" && local.content.length > msg.content.length) {
-      return { ...msg, content: local.content };
-    }
-    return msg;
-  });
-  for (const local of previous) {
-    if (local.messageId.startsWith("optimistic-")) {
-      merged.push(local);
-    }
-  }
-  return merged;
 }
 
 function describe(error: unknown): string {

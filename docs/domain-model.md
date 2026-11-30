@@ -2,7 +2,7 @@
 
 Timo 的核心业务单位是 **Task**。用户在主对话或 CLI 交办工作，Timo 通过**追加式事件日志（Event Log）+ 物化当前视图（Projection）**持久保存约定、分层授权、执行代次、外部操作回执、Watchdog 信号与独立验收证据。
 
-一段对话可以关联多项 Task，一项 Task 可以跨越零个或多个仓库、多轮执行、中途切换不同原生执行器（Codex / OpenCode / Pi / T3）以及数天的外部异步等待。
+一个 `ChatSession` 保存该话题的消息和任务卡引用。删除会话不改变 Task 生命周期。一个会话可以关联多项 Task，一项 Task 可以跨越零个或多个仓库、多轮执行、中途切换不同原生执行器（Codex / OpenCode / Pi / T3）以及数天的外部异步等待。
 
 首版以同一 Task 跟进不同类型的工作。仓库及 Git 候选是 `repo_delivery` 的业务数据。`review` 支持零仓只读分析并以 Markdown 报告收口，`sse_log` 使用冻结日志和引用核验。Skills 和连接来自用户配置，任务授权仍由 `GrantRevision` 记录。普通问答属于主对话。
 
@@ -10,6 +10,8 @@ Timo 的核心业务单位是 **Task**。用户在主对话或 CLI 交办工作�
 
 ```mermaid
 erDiagram
+    CHAT_SESSION ||--o{ CHAT_MESSAGE : "保存会话内时间线"
+    TASK o|--o{ CHAT_MESSAGE : "可选任务卡引用"
     STANDING_POLICY ||--o{ GRANT_REVISION : "约束总助理自主批复范围"
     TASK ||--|{ TASK_EVENT : "追加不可变事实流"
     TASK ||--|{ BRIEF_REVISION : "保存目标与禁止项版本"

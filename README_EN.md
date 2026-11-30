@@ -37,7 +37,7 @@ What your Timo can do depends on the executors, knowledge sources, skills, works
 
 ## Core Capabilities
 
-- **Fixed Main Chat + True SSE Streaming**: One persistent `User <-> Timo` conversation with 0ms optimistic rendering, live token-by-token SSE streaming from native CLIs, and XSS-safe Markdown rendering. Casual Q&A and status inquiries stay in Main Chat without polluting your background task list.
+- **Main Chat and Topic Sessions**: One Timo assistant with independent conversation history for each topic and a shared task list and inbox. Main Chat supports 0ms optimistic rendering, live token-by-token SSE streaming from native CLIs, and XSS-safe Markdown rendering. Casual Q&A and status inquiries stay in Main Chat without polluting your background task list.
 - **Single Live-Updating Task Card**: Background tasks appear inline in Main Chat as a single compact, live-updating card showing the latest step and direct controls (`Stop`, `Retry`, `Approve / Decline`), with an on-demand task detail view for the report, evidence, and execution logs.
 - **Attention Firewall (Actionable-Only Inbox)**: A pinned "Action Needed" (`待我处理`) section surfaces **only** items requiring human intervention (red-line approvals, unrecoverable failures, unknown external effects). Completed deliveries never nag you for manual sign-off.
 - **Zero Custom Agent Loop**: Reuses mature local CLIs (`pi`, `qwen-code`, `codex`, `opencode`) via `ExecutionAdapter`, auto-discovers each CLI's configured providers and models, and supports seamless cross-executor handoff (`g1 → g2`) via immutable workspace snapshots.

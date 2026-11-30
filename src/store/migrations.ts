@@ -318,6 +318,33 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string }> = [
       ALTER TABLE chat_messages ADD COLUMN attachments_json TEXT;
     `,
   },
+  {
+    // Multi-session Main Chat: every message belongs to a session. All legacy
+    // rows are adopted by one default session (titled after the first prompt) so
+    // an upgrade never drops history. The migration ledger applies this schema
+    // change in the same transaction as its backfill.
+    id: "0011-chat-sessions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS chat_sessions (
+        session_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS chat_sessions_updated ON chat_sessions (updated_at);
+      ALTER TABLE chat_messages ADD COLUMN session_id TEXT;
+      CREATE INDEX IF NOT EXISTS chat_messages_session_created ON chat_messages (session_id, created_at);
+
+      INSERT INTO chat_sessions (session_id, title, created_at, updated_at)
+        SELECT 'default',
+               COALESCE((SELECT substr(trim(content), 1, 30) FROM chat_messages ORDER BY created_at ASC, rowid ASC LIMIT 1), ''),
+               COALESCE((SELECT MIN(created_at) FROM chat_messages), datetime('now')),
+               COALESCE((SELECT MAX(updated_at) FROM chat_messages), datetime('now'))
+        WHERE EXISTS (SELECT 1 FROM chat_messages WHERE session_id IS NULL);
+
+      UPDATE chat_messages SET session_id = 'default' WHERE session_id IS NULL;
+    `,
+  },
 ];
 
 export interface MigrationResult {
