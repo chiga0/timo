@@ -4,6 +4,8 @@ Timo 的核心业务单位是 **Task**。用户在主对话或 CLI 交办工作�
 
 一段对话可以关联多项 Task，一项 Task 可以跨越零个或多个仓库、多轮执行、中途切换不同原生执行器（Codex / OpenCode / Pi / T3）以及数天的外部异步等待。
 
+首版以同一 Task 跟进不同类型的工作。仓库及 Git 候选是 `repo_delivery` 的业务数据。`review` 支持零仓只读分析并以 Markdown 报告收口，`sse_log` 使用冻结日志和引用核验。Skills 和连接来自用户配置，任务授权仍由 `GrantRevision` 记录。普通问答属于主对话。
+
 ## 概念关系模型
 
 ```mermaid
@@ -52,7 +54,8 @@ stateDiagram-v2
     Running --> Waiting : "需红线审批 / 待 CI / 效果未知 / Watchdog 挂起"
     Waiting --> Running : "获批原地恢复 / CI 失败自愈 / 对账恢复"
     Waiting --> Verifying : "CI 与外部条件就绪"
-    Running --> Verifying : "提交候选"
+    Running --> Verifying : "提交需独立验收的候选"
+    Running --> Completed : "只读分析已生成报告"
     Verifying --> Completed : "全部必须项通过且版本匹配"
     Verifying --> Running : "预算内反馈修复"
     Verifying --> Waiting : "需人工签字或输入不完整"
@@ -73,4 +76,4 @@ stateDiagram-v2
   - `runtime_unavailable` / `auth_expired`（执行器不可达或凭据过期）
   - `input_incomplete`（输入缺失或格式不完整）
 - **暂停与原地恢复（Pause & Resume）**：执行中若因缺权或需要确认而进入 `Waiting`，系统完整保留当前 worktree 与执行上下文；获批后原地恢复，不将任务判失败，也不丢弃已有成果。
-- **Completed** 只能由 Timo 在核对当前 `BriefRevision` 对应全部必须验收项均通过后写入；任何执行器的 `run completed` 或单仓 CI 绿灯都不能单独宣告业务完成。终态保留完整历史，新需求另立任务并引用原任务。
+- **Completed** 由 Timo 按任务类型写入。仓库交付和 SSE 诊断核对当前 `BriefRevision` 的必须验收项，只读分析保存非空报告。单仓 CI 绿灯不足以宣告跨仓交付通过。终态保留完整历史，新需求另立任务并引用原任务。

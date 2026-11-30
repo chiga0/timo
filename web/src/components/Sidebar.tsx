@@ -27,11 +27,11 @@ export function Sidebar(props: {
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const ime = useImeGuard();
 
-  // Filter out legacy conversational tasks (`assistant_chat`) from the engineering
+  // Filter out legacy conversational tasks (`assistant_chat`) from the background
   // task list so casual greetings never clutter background delivery tasks.
-  const engineeringTasks = props.tasks.filter((t) => t.kind !== "assistant_chat");
-  const activeTasks = engineeringTasks.filter((t) => !t.archivedAt);
-  const archivedTasks = engineeringTasks.filter((t) => Boolean(t.archivedAt));
+  const backgroundTasks = props.tasks.filter((t) => t.kind !== "assistant_chat");
+  const activeTasks = backgroundTasks.filter((t) => !t.archivedAt);
+  const archivedTasks = backgroundTasks.filter((t) => Boolean(t.archivedAt));
   const visibleTasks = filter === "archived" ? archivedTasks : activeTasks;
   const taskById = new Map(props.tasks.map((t) => [t.taskId, t]));
 

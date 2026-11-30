@@ -176,6 +176,12 @@ export function App(): React.JSX.Element {
     }
   };
 
+  const refreshCapabilities = async () => {
+    const { contextSummary } = await api.getChat(1);
+    if (!contextSummary?.capabilities) throw new Error("能力清单暂不可用");
+    setState((previous) => ({ ...previous, contextSummary }));
+  };
+
   const refreshProviders = async (force = false) => {
     try {
       const res = await api.executorProviders(force);
@@ -406,7 +412,7 @@ export function App(): React.JSX.Element {
     try {
       const res = await api.sendChat(
         submission.kind === "sse_log"
-          ? { text: submission.text, mode: "sse_log" }
+          ? { text: submission.text, mode: "sse_log", executorId: submission.executorId }
           : {
               text: submission.text,
               mode: "auto",
@@ -570,6 +576,9 @@ export function App(): React.JSX.Element {
           initialSection={settingsSection}
           payload={state.settingsPayload}
           skillsPayload={state.skillsPayload}
+          capabilities={state.contextSummary?.capabilities}
+          loadingCapabilities={state.connection === "connecting"}
+          onRefreshCapabilities={refreshCapabilities}
           executors={state.executors}
           executorProviders={state.executorProviders}
           policy={state.policy}
@@ -643,6 +652,7 @@ export function App(): React.JSX.Element {
           onSaveSettings={async (next) => {
             const saved = await api.saveSettings(next);
             setState((previous) => ({ ...previous, settingsPayload: saved, error: null }));
+            await refreshCapabilities().catch(() => undefined);
           }}
           onSaveCredential={async (key, value) => {
             const res = await api.setCredential(key, value);
@@ -653,6 +663,7 @@ export function App(): React.JSX.Element {
                 : previous.settingsPayload,
               error: null,
             }));
+            await refreshCapabilities().catch(() => undefined);
           }}
           onTestConnection={async (connectionId) => {
             const res = await api.testConnection(connectionId);
@@ -750,6 +761,10 @@ export function App(): React.JSX.Element {
                   chatSteps={state.chatSteps}
                   scrollTrigger={sendScrollTrigger}
                   onQuickPrompt={handleQuickPrompt}
+                  onOpenCapabilities={() => {
+                    setSettingsSection("capabilities");
+                    setView("settings");
+                  }}
                   onOpenTask={(taskId) => void openTask(taskId)}
                   onStopChat={(messageId) => void api.stopChat(messageId)}
                   onStopTask={(taskId) => run(async () => { await api.stop(taskId); })}

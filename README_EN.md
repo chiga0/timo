@@ -14,10 +14,11 @@
   <a href="README.md">中文</a> · <strong>English</strong>
 </p>
 
-> **Local-first Personal Engineering & Ops Delivery Control Plane**  
-> Everything handled for you — except your privacy.
+> **Timo — Your personal agent**
 
-Timo is a local-first **Chief of Staff & asynchronous delivery control plane** running on your own machine. It **never builds a custom Agent Loop or Harness** — instead, it orchestrates mature Coding Agent CLIs you already install and authenticate locally (**Pi**, **Qwen Code**, **Codex**, **OpenCode**, and optional **T3 Code**) through a unified `ExecutionAdapter`, while owning the durable task ledger, fixed Main Chat, autonomous multi-repo Git worktrees, 3-tier authorization & local Capability MCP Gateway, 2-level Watchdog, immutable handoff (`g1 → g2`), and independent verification pipeline.
+Timo is a local-first personal agent. Use one conversation to ask questions, delegate work, and check progress. Timo follows up, asks when a decision needs you, and reports the result and its supporting evidence.
+
+What your Timo can do depends on the executors, knowledge sources, skills, workspaces, connections, and permissions you configure. The current release includes background read-only analysis, Git repository delivery, and SSE log diagnosis. Engineering and operations are the first workflows used to test the product in daily work.
 
 > *"Timo, investigate the timeout retry bug in `order-api`, fix it with unit tests, and tell me once independent verification passes. Do not deploy to production."*
 
@@ -37,10 +38,10 @@ Timo is a local-first **Chief of Staff & asynchronous delivery control plane** r
 ## Core Capabilities
 
 - **Fixed Main Chat + True SSE Streaming**: One persistent `User <-> Timo` conversation with 0ms optimistic rendering, live token-by-token SSE streaming from native CLIs, and XSS-safe Markdown rendering. Casual Q&A and status inquiries stay in Main Chat without polluting your background task list.
-- **Single Live-Updating Task Card**: Asynchronous repository deliveries embed inline in Main Chat as a single compact, live-updating card showing the latest step and direct controls (`Stop`, `Retry`, `Approve / Decline`), with detailed logs, diffs, and collapsible verification output tucked into an on-demand right-hand drawer.
+- **Single Live-Updating Task Card**: Background tasks appear inline in Main Chat as a single compact, live-updating card showing the latest step and direct controls (`Stop`, `Retry`, `Approve / Decline`), with an on-demand task detail view for the report, evidence, and execution logs.
 - **Attention Firewall (Actionable-Only Inbox)**: A pinned "Action Needed" (`待我处理`) section surfaces **only** items requiring human intervention (red-line approvals, unrecoverable failures, unknown external effects). Completed deliveries never nag you for manual sign-off.
 - **Zero Custom Agent Loop**: Reuses mature local CLIs (`pi`, `qwen-code`, `codex`, `opencode`) via `ExecutionAdapter`, auto-discovers each CLI's configured providers and models, and supports seamless cross-executor handoff (`g1 → g2`) via immutable workspace snapshots.
-- **Local-First Security & Credential Isolation**:
+- **Local-First Security & Controlled Platform Credentials**:
   - Binds strictly to a `0600` Unix domain socket (`~/.timo/timo.sock`) and `127.0.0.1` loopback with constant-time 256-bit Session Token authentication;
   - Reuses local Git / SSH / `gh` auth where available; stores enterprise Git/API tokens in an isolated `0600` vault (`~/.timo/credentials.json`) read only by the local Capability MCP Gateway — worker subprocesses have business tokens stripped from their environment;
   - Dynamically prunes MCP `tools/list` per `GrantRevision` and fences stale execution generations (`403 GENERATION_REVOKED`).

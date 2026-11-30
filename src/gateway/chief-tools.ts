@@ -1,3 +1,5 @@
+import { externalCapabilityIds, type CapabilityInventory } from "../capabilities/inventory.js";
+import type { ExternalCapabilityId } from "../capabilities/types.js";
 import type { CapabilityMcpGateway } from "./mcp-gateway.js";
 import type { TaskService } from "../service/task-service.js";
 import type { SettingsStore } from "../settings.js";
@@ -10,6 +12,7 @@ import { newId } from "../util.js";
 
 export interface ChiefToolsDeps {
   service: TaskService;
+  capabilities?: CapabilityInventory;
   settingsStore?: SettingsStore;
   skillRegistry?: SkillRegistry;
   chatStore?: ChatStore;
@@ -24,8 +27,8 @@ export interface ChiefToolsDeps {
  * Design rules (`docs/architecture.md`):
  * - Read-only queries (`timo_list_tasks`, `timo_get_task_detail`, `timo_list_inbox`,
  *   `timo_list_skills`, `timo_read_skill`) execute immediately and never mutate state.
- * - Normal task delegation (`timo_delegate_task`) creates a background `repo_delivery`
- *   task inside Standing Policy and appends ONE live `task_card` into Main Chat.
+ * - Task delegation (`timo_delegate_task`) appends one live `task_card` for a
+ *   background review or repository delivery.
  * - Sensitive mutations on existing tasks (`timo_propose_task_change`) follow
  *   two-phase Propose -> Commit, emitting a Diff confirmation card for human approval.
  * - Retry / Executor handoff (`timo_retry_or_handoff_task`) lets the Chief of Staff
@@ -34,7 +37,7 @@ export interface ChiefToolsDeps {
 export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToolsDeps): void {
   gateway.registerChiefTool({
     name: "timo_list_tasks",
-    description: "List Timo background engineering tasks with status, repos, executor, and result/failure summary.",
+    description: "List Timo background tasks with status, optional repos, executor, and result/failure summary.",
     inputSchema: {
       type: "object",
       properties: {
@@ -272,31 +275,51 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
     },
   });
 
+  if (deps.capabilities) {
+    gateway.registerChiefTool({
+      name: "timo_list_capabilities",
+      description: "Read currently available capabilities, setup blockers and conditional actions. Does not request authorization or contact external platforms.",
+      inputSchema: { type: "object", properties: {} },
+      handler: async (_args, { session }) => ({
+        data: deps.capabilities!.snapshot({ executorId: session.executorId }),
+      }),
+    });
+  }
+
   gateway.registerChiefTool({
     name: "timo_delegate_task",
     description:
-      "Delegate a background managed agent task and post a single live Task Card into Main Chat. Use mode='repo_delivery' (default) for isolated-worktree code modifications with verification, or mode='review' for long-running read-only MR/PR code reviews and deep codebase audits.",
+      "Delegate a supported background task and post one live Task Card. Use mode='review' for long-running read-only analysis or review, including work without a repository. Use mode='repo_delivery' for verified changes to registered Git repositories.",
     inputSchema: {
       type: "object",
       properties: {
-        requestText: { type: "string", description: "Clear engineering requirement, review target, or fix specification" },
+        requestText: { type: "string", description: "Goal, expected result, and constraints for this task" },
         mode: {
           type: "string",
-          description: "Optional task mode: 'repo_delivery' (default, requires repoNames) or 'review' (read-only deep review/investigation)",
+          enum: ["repo_delivery", "review"],
+          description: "Use repo_delivery with registered Git repositories, or review for read-only analysis with optional context folders. Omitted mode defaults to repo_delivery for compatibility.",
         },
         repoNames: {
           type: "array",
           items: { type: "string" },
-          description: "Registered workspace folder names to mount (required for repo_delivery, optional read-only context for review)",
+          description: "Registered folder names: Git repositories for repo_delivery, optional context folders for review",
         },
         executorId: { type: "string", description: "Optional executor id (qwen-code|pi|codex|opencode)" },
         checkCommand: { type: "string", description: "Optional custom verification command (repo_delivery only)" },
+        requiredCapabilities: {
+          type: "array",
+          items: { type: "string", enum: externalCapabilityIds },
+          description: "External actions explicitly required by the user. Listing an action does not authorize it.",
+        },
       },
       required: ["requestText"],
     },
-    handler: async (args) => {
+    handler: async (args, { session }) => {
       const requestText = typeof args.requestText === "string" ? args.requestText.trim() : "";
-      const mode = args.mode === "review" ? "review" : "repo_delivery";
+      const mode = args.mode === undefined ? "repo_delivery" : args.mode;
+      if (mode !== "repo_delivery" && mode !== "review") {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "mode must be repo_delivery or review" } };
+      }
       const repoNames = Array.isArray(args.repoNames)
         ? args.repoNames.filter((n): n is string => typeof n === "string" && n.trim() !== "").map((n) => n.trim())
         : [];
@@ -330,16 +353,46 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           },
         };
       }
-      const repos = matched.map((m) => {
-        const f = m.folder!;
-        return { sourcePath: f.path, baseRef: resolveValidBaseRef(f.path, f.baseRef), name: f.name };
-      });
+      const selectedFolders = matched.map(({ folder }) => folder!);
+      const explicitExecutor = typeof args.executorId === "string" ? args.executorId.trim() : "";
+      const executorId = explicitExecutor || session.executorId || settings?.assistant.defaultExecutor || "qwen-code";
+      const model = executorId === session.executorId && session.model
+        ? session.model
+        : settings?.assistant.executorModels[executorId];
+      const issue = deps.capabilities?.dispatchIssue(mode, executorId, selectedFolders.map((folder) => folder.path));
+      if (issue) return { isError: true, data: { code: issue.code, message: issue.message } };
+      const requirements = args.requiredCapabilities === undefined ? [] : args.requiredCapabilities;
+      if (!Array.isArray(requirements) || !requirements.every(
+        (id): id is ExternalCapabilityId => externalCapabilityIds.some((known) => known === id),
+      )) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "requiredCapabilities must list known external capabilities" } };
+      }
+      if (requirements.length > 0) {
+        if (!deps.capabilities || !settings) {
+          return { isError: true, data: { code: "capability_unavailable", message: "当前服务未配置外部能力预检。" } };
+        }
+        const externalIssue = deps.capabilities.externalIssue(requirements, mode, selectedFolders.map((folder) => folder.name), settings);
+        if (externalIssue) return { isError: true, data: { code: externalIssue.code, message: externalIssue.message } };
+      }
 
-      const executorId =
-        (typeof args.executorId === "string" && args.executorId.trim() !== "" ? args.executorId.trim() : undefined) ||
-        settings?.assistant.defaultExecutor ||
-        "qwen-code";
-      const model = settings?.assistant.executorModels[executorId] || undefined;
+      const inspectedFolders = mode === "repo_delivery"
+        ? selectedFolders.map((folder) => ({ folder, inspection: inspectLocalFolder(folder.path) }))
+        : [];
+      const nonGit = inspectedFolders.filter(({ inspection }) => inspection.kind !== "git");
+      if (nonGit.length > 0) {
+        return {
+          isError: true,
+          data: {
+            code: "INVALID_INPUT",
+            message: `repo_delivery requires Git repositories: ${nonGit.map(({ folder }) => folder.name).join(", ")}`,
+          },
+        };
+      }
+      const repos = selectedFolders.map((folder) => ({
+        sourcePath: folder.path,
+        baseRef: mode === "repo_delivery" ? resolveValidBaseRef(folder.path, folder.baseRef) : folder.baseRef || "HEAD",
+        name: folder.name,
+      }));
 
       const created =
         mode === "review"
@@ -353,8 +406,8 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
             })
           : (() => {
               const checkCmd = typeof args.checkCommand === "string" ? args.checkCommand.trim() : "";
-              const detectedSteps = matched
-                .map((m) => ({ repo: m.folder!.name, cmd: m.folder!.checkCommand || inspectLocalFolder(m.folder!.path).detectedCheckCommand }))
+              const detectedSteps = inspectedFolders
+                .map(({ folder, inspection }) => ({ repo: folder.name, cmd: folder.checkCommand || inspection.detectedCheckCommand }))
                 .filter((s): s is { repo: string; cmd: string } => Boolean(s.cmd))
                 .map((s) => ({ type: "command_check" as const, name: `verify-${s.repo}`, command: s.cmd, repo: s.repo }));
               const verificationPlan: VerificationPlan = checkCmd

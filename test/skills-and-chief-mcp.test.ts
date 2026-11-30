@@ -11,6 +11,10 @@ import { TaskService } from "../src/service/task-service.js";
 import { SettingsStore } from "../src/settings.js";
 import { SkillRegistry, parseSkillMarkdown, parseSlashSkillInvocation, selectActiveSkills } from "../src/skills/registry.js";
 import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
+import { TaskRunner } from "../src/service/runner.js";
+import { ArtifactStore } from "../src/store/artifacts.js";
+import { TaskStore } from "../src/store/tasks.js";
+import { WorkspaceManager } from "../src/workspace/manager.js";
 import { MainChatRunner } from "../src/service/chat-runner.js";
 import { resolveValidBaseRef, selectFoldersForRequest } from "../src/workspace/inspect.js";
 import { CapabilityMcpGateway } from "../src/gateway/mcp-gateway.js";
@@ -173,6 +177,8 @@ describe("Timo Unified Skills, Main Chat Context Engine & Chief-of-Staff MCP", (
         assert.match(req.prompt, /Timo 托管统一 Skill 清单/, "unified skills catalog MUST be injected");
         assert.match(req.prompt, /incident-triage/, "skill id MUST appear in catalog");
         assert.match(req.prompt, /第一步：核对时间窗/, "explicit /slash skill full body MUST be injected");
+        assert.match(req.prompt, /用户的本地个人助理/);
+        assert.match(req.prompt, /配置了连接或 Skill 不代表已经授权/);
         assert.match(req.prompt, /timo_delegate_task/, "Chief-of-Staff MCP guidance MUST be injected");
         assert.ok(req.mcpGatewayUrl && req.mcpGatewayUrl.includes("/mcp/chief/"), "Chief MCP URL MUST be mounted");
 
@@ -236,6 +242,97 @@ describe("Timo Unified Skills, Main Chat Context Engine & Chief-of-Staff MCP", (
         assert.match(saved.content, /model is not supported/);
         assert.match(saved.content, /切换其他模型或执行器/);
       } finally {
+        service.close();
+      }
+    });
+  });
+
+  it("runs a zero-repository analysis using configured knowledge and rejects an empty report", async () => {
+    await withTempDir(async (dir) => {
+      const home = join(dir, "home");
+      const docs = join(dir, "plans");
+      mkdirSync(docs);
+      writeFileSync(join(docs, "options.md"), "# 方案对比\n方案甲每周一次，方案乙每周两次。");
+      const { service, db, writer } = TaskService.open(defaultConfig({}, home));
+      const settingsStore = new SettingsStore(home, {});
+      settingsStore.save({
+        ...settingsStore.load(),
+        folders: [{ id: "plans", name: "plans", path: docs, kind: "docs" }],
+      });
+      const chatStore = new ChatStore(db);
+      const gateway = new CapabilityMcpGateway({ service, port: 0 });
+      registerChiefTools(gateway, { service, settingsStore, chatStore, chatBus: new ChatStreamBus() });
+      const executors = new ExecutorRegistry();
+      const requests: SpawnRequest[] = [];
+      let output = "## 对比结论\n依据 plans/options.md，方案乙频率更高。";
+      executors.register({
+        id: "pi",
+        async probe() { return { id: "pi", kind: "cli", available: true, capabilities: { stream: true } }; },
+        async spawn(req) {
+          requests.push(req);
+          return { runId: req.runId, externalId: req.runId, status: "succeeded", exitCode: 0, output };
+        },
+        async resume() { throw new Error("unexpected resume"); },
+        async steer() { return { accepted: false }; },
+        async interrupt() { return { interrupted: true }; },
+      });
+      await executors.probeAll();
+      const runner = new TaskRunner({
+        store: new TaskStore(db),
+        service,
+        artifacts: ArtifactStore.create(home),
+        writer,
+        t3: null,
+        executors,
+        workspaces: new WorkspaceManager({ home: join(home, "workspaces") }),
+        clientFactory: () => { throw new Error("unexpected T3 client"); },
+        pollIntervalMs: 10,
+        waitTimeoutMs: 50,
+        runDeadlineMs: 5000,
+        log: () => {},
+        settingsStore,
+      });
+      await gateway.start();
+      try {
+        const chief = gateway.issueChiefToken();
+        const delegate = (args: Record<string, unknown>) => fetch(`${chief.url}/call`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tool: "timo_delegate_task", args }),
+        });
+        const requestText = "比较两个安排的频率并汇报依据";
+        const unsupported = await delegate({ mode: "publish", requestText });
+        assert.equal(unsupported.status, 400);
+        const docDelivery = await delegate({ mode: "repo_delivery", requestText, repoNames: ["plans"] });
+        assert.equal(docDelivery.status, 400);
+        assert.equal(service.listTasks().length, 0);
+        assert.equal(chatStore.list(20).length, 0);
+
+        const dispatched = await delegate({ mode: "review", requestText, executorId: "pi" });
+        assert.equal(dispatched.status, 200);
+        const { data } = await dispatched.json() as { data: { taskId: string; repos: string[] } };
+        assert.deepEqual(data.repos, []);
+        await runner.runOnce();
+        assert.match(requests[0]!.prompt, /方案甲每周一次/);
+        assert.match(requests[0]!.prompt, /比较两个安排的频率并汇报依据/);
+        assert.doesNotMatch(requests[0]!.prompt, /目标 MR|git worktree add/);
+        const result = service.getTask(data.taskId);
+        assert.equal(result.kind, "review");
+        assert.equal(result.status, "completed");
+        assert.equal(result.verification, null);
+        assert.match(JSON.stringify(result.result), /对比结论/);
+        assert.equal(service.listInbox().length, 0);
+        assert.deepEqual(chatStore.list(20).map((m) => [m.role, m.taskId]), [["task_card", data.taskId]]);
+
+        output = " ";
+        const empty = await delegate({ mode: "review", requestText, executorId: "pi" });
+        const emptyTask = await empty.json() as { data: { taskId: string } };
+        await runner.runOnce();
+        const failed = service.getTask(emptyTask.data.taskId);
+        assert.equal(failed.status, "failed");
+        assert.match(failed.failureReason ?? "", /未返回只读分析报告/);
+      } finally {
+        await gateway.close();
         service.close();
       }
     });

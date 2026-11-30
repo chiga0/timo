@@ -23,6 +23,7 @@ import { AttachmentStore } from "../store/attachments.js";
 import { MainChatRunner } from "./chat-runner.js";
 import { SkillRegistry } from "../skills/registry.js";
 import { CapabilityMcpGateway } from "../gateway/mcp-gateway.js";
+import { CapabilityInventory } from "../capabilities/inventory.js";
 import { registerChiefTools } from "../gateway/chief-tools.js";
 import {
   createPlatformMrVerifier,
@@ -31,7 +32,7 @@ import {
   registerWorkspaceTools,
   resolveMrOperation,
 } from "../gateway/tools.js";
-import { DynamicPlatformAdapter, EnterpriseGitPlatformAdapter } from "../platform/adapter.js";
+import { DynamicPlatformAdapter, EnterpriseGitPlatformAdapter, resolveEnterpriseGitConnection } from "../platform/adapter.js";
 import { acquireServiceLock, ServiceUnavailableError } from "../ipc.js";
 import { Router, newSessionToken, startListener, type RunningListener } from "../http/server.js";
 import { registerWeb, resolveWebDir } from "../http/web.js";
@@ -99,16 +100,8 @@ export async function serve(): Promise<void> {
   // Local Capability MCP Gateway (Step 4.1 + 4.2): holds platform credentials
   // strictly inside the gateway process, never exposed to Worker subprocesses.
   const platform = new DynamicPlatformAdapter((repo) => {
-    const userSettings = settingsStore.load();
-    const matchedProject = userSettings.projects.find((p) => p.remoteRepo === repo || p.name === repo);
-    const matchedFolder = (userSettings.folders ?? []).find((f) => f.remoteRepo === repo || f.name === repo);
-    const conn =
-      (matchedProject?.platformId ? userSettings.connections.find((c) => c.id === matchedProject.platformId) : undefined) ??
-      (matchedFolder?.remoteHost
-        ? userSettings.connections.find((c) => c.baseUrl.includes(matchedFolder.remoteHost!))
-        : undefined) ??
-      userSettings.connections.find((c) => c.kind === "enterprise_git" || c.kind === "gitlab");
-    if (conn && (conn.kind === "enterprise_git" || conn.kind === "gitlab")) {
+    const conn = resolveEnterpriseGitConnection(settingsStore.load(), repo);
+    if (conn) {
       return new EnterpriseGitPlatformAdapter({
         baseUrl: conn.baseUrl,
         apiPath: conn.apiPath,
@@ -130,7 +123,9 @@ export async function serve(): Promise<void> {
   const mcpBound = await mcpGateway.start();
   log(`capability mcp gateway listening on http://${mcpBound.host}:${mcpBound.port}/mcp/:taskId/:generation/:nonce`);
 
+  const capabilities = new CapabilityInventory({ settingsStore, skillRegistry, executors, gateway: mcpGateway, policy: service.standingPolicy });
   const chatRunner = new MainChatRunner({
+    capabilities,
     home,
     chatStore,
     chatBus,
@@ -178,6 +173,7 @@ export async function serve(): Promise<void> {
     });
   };
   registerChiefTools(mcpGateway, {
+    capabilities,
     service,
     settingsStore,
     skillRegistry,
@@ -190,6 +186,7 @@ export async function serve(): Promise<void> {
 
   const startedAt = new Date().toISOString();
   const apiDeps = {
+    capabilities,
     service,
     ledger: writer.ledger,
     bus,

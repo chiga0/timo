@@ -46,8 +46,14 @@ export interface GatewayToolDefinition {
   handler: (args: Record<string, unknown>, ctx: GatewayCallContext) => Promise<GatewayToolResult>;
 }
 
+interface ChiefSession {
+  executorId?: string;
+  model?: string;
+}
+
 export interface ChiefToolContext {
   nonce: string;
+  session: ChiefSession;
   service: TaskService;
   credentials: Record<string, string | undefined>;
 }
@@ -87,7 +93,7 @@ export class CapabilityMcpGateway {
   /** Keyed by `${taskId}:${generation}` -> active fencing token. */
   private readonly tokens = new Map<string, ActiveToken>();
   /** Active short-lived nonces for Chief-of-Staff Main Chat sessions. */
-  private readonly chiefNonces = new Set<string>();
+  private readonly chiefSessions = new Map<string, ChiefSession>();
   private readonly credentials: Record<string, string | undefined>;
   private server: HttpServer | null = null;
   private boundPort: number | null = null;
@@ -104,6 +110,10 @@ export class CapabilityMcpGateway {
     this.tools.set(definition.name, definition);
   }
 
+  hasWorkerTool(name: string): boolean {
+    return this.tools.has(name);
+  }
+
   /** Registers a Chief-of-Staff control-plane tool (strictly isolated to `/mcp/chief/:nonce`). */
   registerChiefTool(definition: ChiefToolDefinition): void {
     this.chiefTools.set(definition.name, definition);
@@ -115,9 +125,9 @@ export class CapabilityMcpGateway {
   }
 
   /** Issues a short-lived Chief-of-Staff MCP URL for one Main Chat turn. */
-  issueChiefToken(): { nonce: string; path: string; url: string } {
+  issueChiefToken(session: ChiefSession = {}): { nonce: string; path: string; url: string } {
     const nonce = randomBytes(24).toString("base64url");
-    this.chiefNonces.add(nonce);
+    this.chiefSessions.set(nonce, session);
     const path = `/mcp/chief/${nonce}`;
     const port = this.boundPort ?? this.options.port ?? 0;
     return { nonce, path, url: `http://${this.host}:${port}${path}` };
@@ -125,7 +135,7 @@ export class CapabilityMcpGateway {
 
   /** Revokes a Chief-of-Staff session nonce when the Main Chat turn finishes. */
   revokeChief(nonce: string): void {
-    this.chiefNonces.delete(nonce);
+    this.chiefSessions.delete(nonce);
   }
 
   get port(): number | null {
@@ -161,6 +171,7 @@ export class CapabilityMcpGateway {
     const server = this.server;
     this.server = null;
     this.boundPort = null;
+    this.chiefSessions.clear();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections?.();
@@ -300,8 +311,15 @@ export class CapabilityMcpGateway {
         return;
       }
       try {
+        const session = this.chiefSessions.get(nonce);
+        if (!session) {
+          res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: { code: "SESSION_REVOKED", message: "chief session expired" } }));
+          return;
+        }
         const result = await tool.handler(args, {
           nonce,
+          session,
           service: this.options.service,
           credentials: this.options.credentialsProvider ? this.options.credentialsProvider() : this.credentials,
         });
@@ -364,7 +382,7 @@ export class CapabilityMcpGateway {
   }
 
   private hasChiefNonce(nonce: string): boolean {
-    for (const active of this.chiefNonces) {
+    for (const active of this.chiefSessions.keys()) {
       if (safeEquals(active, nonce)) return true;
     }
     return false;
@@ -388,7 +406,8 @@ export class CapabilityMcpGateway {
 
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: rawArgs } = request.params;
-      if (!this.hasChiefNonce(nonce)) {
+      const session = this.chiefSessions.get(nonce);
+      if (!session) {
         return {
           isError: true,
           content: [{ type: "text", text: JSON.stringify({ code: "SESSION_REVOKED", message: "chief session expired" }) }],
@@ -405,6 +424,7 @@ export class CapabilityMcpGateway {
       try {
         const result = await tool.handler(args, {
           nonce,
+          session,
           service: this.options.service,
           credentials: this.options.credentialsProvider ? this.options.credentialsProvider() : this.credentials,
         });

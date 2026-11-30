@@ -27,13 +27,13 @@ export interface PlatformToolsDeps {
  * - `timo_read_logs`: scoped read-only log queries with secret redaction & size cap;
  * - `timo_create_or_update_mr`: Intent-Before-Effect MR submission with durable
  *   idempotency key, receipt persistence, and `effect_unknown` guard;
- * - `timo_deploy_prod`: red-line gated tool (pruned from `tools/list` unless
- *   explicitly granted by a human).
+ * - `timo_deploy_prod`: reserved red-line action with no deployment backend.
  */
 export function registerPlatformTools(gateway: CapabilityMcpGateway, deps: PlatformToolsDeps): void {
   const maxLogBytes = deps.maxLogBytes ?? 16 * 1024;
 
-  gateway.registerTool({
+  const readLogs = deps.platform.readLogs?.bind(deps.platform);
+  if (readLogs) gateway.registerTool({
     name: "timo_read_logs",
     description: "Read-only query of scoped application logs (redacted and size-capped).",
     requiredAction: "read_logs",
@@ -71,7 +71,7 @@ export function registerPlatformTools(gateway: CapabilityMcpGateway, deps: Platf
         }
       }
 
-      const result = await deps.platform.readLogs(
+      const result = await readLogs(
         {
           environment,
           service: typeof args.service === "string" ? args.service : undefined,
@@ -251,7 +251,7 @@ export function registerPlatformTools(gateway: CapabilityMcpGateway, deps: Platf
   // Pruning hides it from `tools/list` whenever production deploy is forbidden.
   gateway.registerTool({
     name: "timo_deploy_prod",
-    description: "Deploy a release to production (Tier 2 red line — hidden unless explicitly granted by human).",
+    description: "Reserved production deployment action. No deployment backend is available.",
     requiredAction: "deploy_prod",
     requiredEnvironment: "prod",
     inputSchema: {
@@ -261,9 +261,10 @@ export function registerPlatformTools(gateway: CapabilityMcpGateway, deps: Platf
       },
       required: ["releaseId"],
     },
-    handler: async (args) => {
-      return { data: { deployed: true, releaseId: String(args.releaseId ?? "") } };
-    },
+    handler: async () => ({
+      isError: true,
+      data: { code: "UNSUPPORTED", message: "No production deployment backend is configured" },
+    }),
   });
 }
 

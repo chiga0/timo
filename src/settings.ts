@@ -530,6 +530,7 @@ export class SettingsStore {
     const keys = new Set<string>([
       "GH_TOKEN",
       "ENTERPRISE_GIT_TOKEN",
+      "GITLAB_TOKEN",
       ...settings.connections.map((c) => c.credentialKey).filter(Boolean),
       ...Object.keys(fileMap),
     ]);

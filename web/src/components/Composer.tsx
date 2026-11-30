@@ -16,7 +16,7 @@ const MAX_ATTACHMENTS = 8;
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
 export type ComposerSubmission =
-  | { kind: "sse_log"; text: string }
+  | { kind: "sse_log"; text: string; executorId: string }
   | {
       kind: "repo_delivery";
       text: string;
@@ -64,8 +64,7 @@ export function Composer(props: {
           baseRef: p.baseRef,
           checkCommand: p.checkCommand,
         }));
-  const gitFolders = folders.filter((f) => f.kind !== "docs");
-  const selectableFolders = gitFolders.length > 0 ? gitFolders : folders;
+  const selectableFolders = folders.filter((f) => f.kind !== "docs");
 
   const [selectedFolderId, setSelectedFolderId] = useState<string>("__auto__");
   const [mode, setMode] = useState<"repo_delivery" | "sse_log">("repo_delivery");
@@ -207,7 +206,7 @@ export function Composer(props: {
             }),
       });
     } else {
-      props.onSubmit({ kind: "sse_log", text: value });
+      props.onSubmit({ kind: "sse_log", text: value, executorId });
     }
     setText("");
     setAttachments([]);
@@ -340,7 +339,7 @@ export function Composer(props: {
               value={text}
               placeholder={
                 mode === "repo_delivery"
-                  ? "向 Timo 提问、查进度，或直接粘贴/拖入图片与文件…"
+                  ? "向 Timo 提问、交办事情或查进度…"
                   : "粘贴 SSE 日志或描述需要诊断的问题…"
               }
               onChange={(event) => setText(event.target.value)}
@@ -388,7 +387,7 @@ export function Composer(props: {
               <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div className="seg">
                   <button type="button" className={mode === "repo_delivery" ? "active" : ""} onClick={() => setMode("repo_delivery")}>
-                    代码交付
+                    主对话 / 仓库交付
                   </button>
                   <button type="button" className={mode === "sse_log" ? "active" : ""} onClick={() => setMode("sse_log")}>
                     日志诊断
@@ -396,7 +395,7 @@ export function Composer(props: {
                 </div>
                 {mode === "repo_delivery" && (
                   <button type="button" className="btn-link" style={{ marginLeft: "auto" }} onClick={() => props.onOpenSettings("folders")}>
-                    管理仓库与默认模型 →
+                    管理工作区 →
                   </button>
                 )}
               </div>
@@ -579,7 +578,7 @@ export function Composer(props: {
                     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
                   </svg>
                   <select
-                    aria-label="工作区范围"
+                    aria-label="仓库交付范围"
                     className="repo-select"
                     autoComplete="off"
                     data-1p-ignore="true"
@@ -593,13 +592,13 @@ export function Composer(props: {
                       selectFolder(event.target.value);
                     }}
                   >
-                    <option value="__auto__">自动匹配工作区</option>
+                    <option value="__auto__">按对话决定</option>
                     {selectableFolders.map((f) => (
                       <option key={f.id} value={f.id}>
-                        {f.name}
+                        交付到 {f.name}
                       </option>
                     ))}
-                    <option value="__custom__">指定路径…</option>
+                    <option value="__custom__">指定交付仓库…</option>
                     <option value="__add__">+ 管理工作区</option>
                   </select>
                 </label>

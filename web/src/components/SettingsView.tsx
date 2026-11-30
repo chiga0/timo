@@ -17,9 +17,11 @@ import type {
   TimoUserSettings,
   WorkspaceFolderConfig,
 } from "../api.js";
+import { CapabilityOverview } from "./CapabilityOverview.js";
+import type { CapabilitySnapshot } from "../../../src/capabilities/types.js";
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
 
-export type SettingsSection = "assistant" | "folders" | "skills" | "connections" | "appearance" | "system";
+export type SettingsSection = "capabilities" | "assistant" | "folders" | "skills" | "connections" | "appearance" | "system";
 export type ThemePreference = "light" | "dark" | "system";
 
 const CONNECTION_KIND_LABEL: Record<ConnectionKind, string> = {
@@ -50,6 +52,9 @@ export function SettingsView(props: {
   initialSection?: SettingsSection;
   payload: SettingsPayload | null;
   skillsPayload: SkillsPayload | null;
+  capabilities?: CapabilitySnapshot;
+  loadingCapabilities: boolean;
+  onRefreshCapabilities: () => Promise<void>;
   executors: ExecutorDescriptor[];
   executorProviders: Record<string, ExecutorProviderCatalog>;
   policy: PolicySnapshot | null;
@@ -296,8 +301,9 @@ export function SettingsView(props: {
       items: [["appearance", "外观"]],
     },
     {
-      label: "开发",
+      label: "助理与能力",
       items: [
+        ["capabilities", "当前能力"],
         ["assistant", "主助手与代理"],
         ["folders", `工作区 (${folders.length})`],
         ["skills", `Skills (${skills.filter((s) => s.enabled).length}/${skills.length})`],
@@ -340,6 +346,19 @@ export function SettingsView(props: {
         <div className="settings-inner stack">
           {errorMsg && <div className="banner banner-error" style={{ margin: 0 }}>{errorMsg}</div>}
           {notice && <div className="banner" style={{ margin: 0 }}>{notice}</div>}
+
+          {section === "capabilities" && (
+            <CapabilityOverview
+              snapshot={props.capabilities}
+              loading={props.loadingCapabilities}
+              onRefresh={props.onRefreshCapabilities}
+              onOpenSettings={(target) => {
+                setSection(target);
+                setNotice(null);
+                setErrorMsg(null);
+              }}
+            />
+          )}
 
           {section === "assistant" && (
             <>
@@ -514,11 +533,11 @@ export function SettingsView(props: {
                   </label>
 
                   <label className="field">
-                    <span className="field-label">全局自定义提示词（System Prompt / 研发规范）</span>
+                    <span className="field-label">全局助理偏好（System Prompt）</span>
                     <textarea
                       className="textarea"
                       rows={5}
-                      placeholder="例如：始终用中文汇报；修改前先阅读仓库 AGENTS.md；补齐单元测试且禁止改动无关文件。"
+                      placeholder="例如：用中文汇报；先给结论和依据；遇到需要我决定的事情时列出选项。"
                       value={draft.assistant.systemPrompt}
                       onChange={(e) =>
                         setDraft({ ...draft, assistant: { ...draft.assistant, systemPrompt: e.target.value } })
@@ -1044,7 +1063,7 @@ export function SettingsView(props: {
               <div className="settings-head">
                 <h2>Timo 统一 Skills 管理</h2>
                 <p className="muted">
-                  跨执行器共享的个人研发方法论资产（存放在{" "}
+                  跨执行器共享的个人工作方法与流程（存放在{" "}
                   <span className="mono">{props.skillsPayload?.managedDir ?? "~/.timo/skills"}</span>
                   ，兼容标准 <span className="mono">SKILL.md</span> 格式）。启用后自动装配到主对话与后台任务，支持{" "}
                   <span className="mono">/skill-name</span> 显式调用，换任何执行器（Qwen / Pi / Codex / OpenCode）均生效。

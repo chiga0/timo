@@ -1,3 +1,4 @@
+import { CapabilityDispatchError, type CapabilityInventory } from "../capabilities/inventory.js";
 import type { Router } from "../http/server.js";
 import { RouteError } from "../http/server.js";
 import type { TaskService } from "../service/task-service.js";
@@ -23,6 +24,7 @@ import type { SkillRegistry } from "../skills/registry.js";
 
 export interface ApiDeps {
   service: TaskService;
+  capabilities?: CapabilityInventory;
   ledger: EventLedger;
   bus: TypedEventBus;
   /** Heartbeat interval for SSE streams, in ms. */
@@ -332,6 +334,11 @@ export function registerApi(router: Router, deps: ApiDeps): void {
 
   // ---- Fixed Main Chat (User <-> Timo) + Live SSE Stream ----
 
+  router.add("GET", "/api/capabilities", () => {
+    if (!deps.capabilities) throw new RouteError(501, "unsupported", "capability inventory is not configured");
+    return { body: { capabilities: deps.capabilities.snapshot() } };
+  });
+
   router.add("GET", "/api/chat", (context) => {
     const limit = parsePositiveInt(context.query.get("limit"), 200);
     const messages = deps.chatStore ? deps.chatStore.list(limit) : [];
@@ -339,13 +346,15 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     const skills = deps.skillRegistry ? deps.skillRegistry.list(settings) : [];
     const docFolders = (settings?.folders ?? []).filter((f) => f.kind === "docs").length;
     const explicitKnowledge = (settings?.knowledge ?? []).filter((k) => k.enabled).length;
+    const capabilities = deps.capabilities?.snapshot({ settings, skills });
     const contextSummary = {
       folderCount: (settings?.folders ?? []).length,
-      knowledgeCount: explicitKnowledge + docFolders,
+      knowledgeCount: capabilities?.knowledgeCount ?? explicitKnowledge + docFolders,
       enabledSkillCount: skills.filter((s) => s.enabled).length,
       totalSkillCount: skills.length,
       connectionCount: (settings?.connections ?? []).length,
       chiefMcpTools: deps.mcpGateway?.listChiefToolNames?.() ?? [],
+      capabilities,
     };
     return { body: { messages, contextSummary } };
   });
@@ -1099,6 +1108,7 @@ export function toRouteError(error: unknown): RouteError {
   if (error instanceof TaskConflictError) return new RouteError(409, error.code, error.message, error.details);
   if (error instanceof ProposalConflictError) return new RouteError(409, error.code, error.message);
   if (error instanceof RequestConflictError) return new RouteError(409, "request_conflict", error.message);
+  if (error instanceof CapabilityDispatchError) return new RouteError(409, error.issue.code, error.issue.message);
   if (error instanceof InvalidInputError) return new RouteError(400, "invalid_input", error.message);
   if (error instanceof CommandError) {
     const status = error.code === "not_found" ? 404 : error.code === "request_conflict" ? 409 : error.code === "unsupported" ? 405 : 400;

@@ -2983,3 +2983,33 @@ button {
     border-bottom: 1px solid var(--border);
   }
 }
+
+@media (max-width: 640px) {
+  .settings-shell {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .settings-nav {
+    max-height: min(27dvh, 220px);
+  }
+}
+
+.capability-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.capability-list > li {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.capability-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}

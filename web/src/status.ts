@@ -50,10 +50,13 @@ export function isTerminalStatus(status: string): boolean {
 export function describeTaskOutcome(task: Pick<TaskSummary, "kind" | "repoNames"> | undefined): string {
   const repos = task?.repoNames && task.repoNames.length > 0 ? task.repoNames.join("、") : "";
   if (task?.kind === "review") {
-    return repos ? `${repos} · 已完成只读评审` : "已完成评审报告";
+    return "已完成只读分析";
   }
   if (task?.kind === "sse_log") {
     return "已完成日志诊断并核验引用";
   }
-  return repos ? `${repos} · 已通过独立验收` : "已完成交付并通过独立验收";
+  if (task?.kind === "repo_delivery") {
+    return repos ? `${repos} · 已通过独立验收` : "已完成交付并通过独立验收";
+  }
+  return "已完成";
 }

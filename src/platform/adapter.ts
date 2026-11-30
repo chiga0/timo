@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import type { TimoUserSettings } from "../settings.js";
 
 /**
  * External platform abstraction for controlled gateway tools (Step 4.2):
@@ -74,7 +75,7 @@ export class PlatformRejectedError extends Error {
 }
 
 export interface PlatformAdapter {
-  readLogs(query: LogQuery, credentials?: Record<string, string | undefined>): Promise<LogQueryResult>;
+  readLogs?(query: LogQuery, credentials?: Record<string, string | undefined>): Promise<LogQueryResult>;
   createOrUpdateMr(input: CreateMrInput, credentials?: Record<string, string | undefined>): Promise<MrReceipt>;
   /** Looks up an existing MR by stable idempotency key for `effect_unknown` reconciliation. */
   findMrByOperationKey(repo: string, clientRequestId: string, credentials?: Record<string, string | undefined>): Promise<MrReceipt | null>;
@@ -223,10 +224,6 @@ export class FakePlatformAdapter implements PlatformAdapter {
 export class GhPlatformAdapter implements PlatformAdapter {
   constructor(private readonly options: { ghCommand?: string; cwd?: string } = {}) {}
 
-  async readLogs(): Promise<LogQueryResult> {
-    throw new PlatformRejectedError("unsupported", "gh adapter does not provide staging/prod application log reads");
-  }
-
   async createOrUpdateMr(input: CreateMrInput, credentials?: Record<string, string | undefined>): Promise<MrReceipt> {
     const gh = this.options.ghCommand ?? "gh";
     const env = { ...process.env, ...(credentials ?? {}) };
@@ -368,10 +365,9 @@ export class EnterpriseGitPlatformAdapter implements PlatformAdapter {
   }
 
   private headersFor(credentials?: Record<string, string | undefined>): Record<string, string> {
-    const token =
-      credentials?.[this.credentialKey] ??
-      credentials?.ENTERPRISE_GIT_TOKEN ??
-      credentials?.GITLAB_TOKEN;
+    const token = enterpriseGitCredentialKeys(this.credentialKey)
+      .map((key) => credentials?.[key])
+      .find((value) => value !== undefined);
     const headers: Record<string, string> = {
       accept: "application/json",
       "content-type": "application/json",
@@ -419,10 +415,6 @@ export class EnterpriseGitPlatformAdapter implements PlatformAdapter {
     } finally {
       clearTimeout(timer);
     }
-  }
-
-  async readLogs(): Promise<LogQueryResult> {
-    throw new PlatformRejectedError("unsupported", "enterprise git adapter does not provide application log reads");
   }
 
   async createOrUpdateMr(input: CreateMrInput, credentials?: Record<string, string | undefined>): Promise<MrReceipt> {
@@ -564,6 +556,21 @@ export class EnterpriseGitPlatformAdapter implements PlatformAdapter {
   }
 }
 
+export function enterpriseGitCredentialKeys(configuredKey: string): string[] {
+  return [configuredKey, "ENTERPRISE_GIT_TOKEN", "GITLAB_TOKEN"];
+}
+
+export function resolveEnterpriseGitConnection(settings: TimoUserSettings, repo: string) {
+  const project = settings.projects.find((entry) => entry.remoteRepo === repo || entry.name === repo);
+  const folder = (settings.folders ?? []).find((entry) => entry.remoteRepo === repo || entry.name === repo);
+  const host = folder?.remoteHost;
+  const connection =
+    (project?.platformId ? settings.connections.find((entry) => entry.id === project.platformId) : undefined) ??
+    (host ? settings.connections.find((entry) => entry.baseUrl.includes(host)) : undefined) ??
+    settings.connections.find((entry) => entry.kind === "enterprise_git" || entry.kind === "gitlab");
+  return connection?.kind === "enterprise_git" || connection?.kind === "gitlab" ? connection : undefined;
+}
+
 /**
  * Dynamic platform router that selects the matching `EnterpriseGitPlatformAdapter`
  * or `GhPlatformAdapter` per repository according to live `TimoUserSettings`.
@@ -577,10 +584,6 @@ export class DynamicPlatformAdapter implements PlatformAdapter {
 
   private pick(repo: string): PlatformAdapter {
     return this.resolvePlatformForRepo(repo) ?? this.github;
-  }
-
-  readLogs(_query: LogQuery, _credentials?: Record<string, string | undefined>): Promise<LogQueryResult> {
-    return this.github.readLogs();
   }
 
   createOrUpdateMr(input: CreateMrInput, credentials?: Record<string, string | undefined>): Promise<MrReceipt> {

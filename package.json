@@ -2,7 +2,7 @@
   "name": "timo",
   "version": "0.1.0",
   "private": true,
-  "description": "Timo — Local-first Personal Engineering & Ops Delivery Control Plane (个人研发与运维交付控制面)",
+  "description": "Timo — Your personal agent (本地优先的个人助理)",
   "license": "MIT",
   "type": "module",
   "repository": {

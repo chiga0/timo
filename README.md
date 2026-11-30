@@ -14,10 +14,11 @@
   <strong>中文</strong> · <a href="README_EN.md">English</a>
 </p>
 
-> **Local-first Personal Engineering & Ops Delivery Control Plane**  
-> 本地优先的个人研发与运维交付控制面——**一切交给我，除了隐私。**
+> **Timo — Your personal agent**
 
-Timo 是一个运行在你本机的研发总助理（Chief of Staff）与异步交付控制面。它**绝不自研 Agent Loop / Harness**，而是通过统一的 `ExecutionAdapter` 调度你本机已安装并登录的成熟 Coding Agent（**Pi**、**Qwen Code**、**Codex**、**OpenCode** 及可选 **T3 Code**），由 Timo 掌控全局主对话、自主多仓 Git Worktree、三层分级授权与本地 Capability MCP Gateway、两级 Watchdog 巡检、不可变交接（`g1 → g2`）以及独立验收门禁。
+Timo 是运行在你本机的个人助理。你可以在一个主对话里问问题、交办事情和查进度。Timo 持续跟进交办事项，在需要你做决定时提醒你，并汇报结果和依据。
+
+每个人的 Timo 能做什么，取决于配置的执行器、知识源、Skills、工作区、平台连接及授权。**首版内置的后台路径**包括只读分析、Git 仓库交付和 SSE 日志诊断。研发与运维是首批自用场景。下面是一条例子。
 
 > “Timo，帮我查一下 `order-api` 的超时重试问题，顺便补齐单测，等验证通过再告诉我。这次不要发布。”
 
@@ -36,14 +37,15 @@ Timo 是一个运行在你本机的研发总助理（Chief of Staff）与异步�
 
 ## 核心特性
 
-- **固定主对话 + 真 SSE 流式交互**：全局唯一的「用户 ↔ Timo」主对话支持 0ms 乐观上屏、原生 CLI 逐字流式（SSE）与 Markdown 渲染。普通问答与状态咨询直接回答，绝不产生垃圾后台任务；涉及仓库修改的异步工作则以**单张精简、实时演进的任务卡**嵌入主对话。
+- **当前能力**：主对话和设置依据同一份清单展示可交办工作、配置缺口和需要核实的权限。已保存的凭据状态不代表平台授权通过。
+- **固定主对话 + 真 SSE 流式交互**：全局唯一的「用户 ↔ Timo」主对话支持 0ms 乐观上屏、原生 CLI 逐字流式（SSE）与 Markdown 渲染。普通问答与状态咨询直接回答，绝不产生垃圾后台任务；已派发的后台工作则以**单张精简、实时演进的任务卡**嵌入主对话。
 - **注意力防火墙（Attention Firewall）**：左侧栏固定置顶「待我处理」，但**仅收容真正需要人拍板或排障的事项**（红线审批、不可恢复阻塞/失败、外部效果未知）。已完成交付静默收口，不制造无意义的确认负担。
 - **复用成熟执行器，零自研 Agent Loop**：常驻接入本地四大原生 CLI（`pi`、`qwen-code`、`codex`、`opencode`），自动探测各 CLI 已配置的 Provider 与模型列表，支持任务中途不可变交接（`g1 → g2`）无缝换代理。
-- **本地优先与凭据物理隔离**：
+- **本地优先与受控平台凭据**：
   - 仅监听 Unix Socket（`0600`）和 `127.0.0.1` 回环端口（强校验高熵 Session Token）；
   - 优先复用本机已有的 Git / SSH / `gh` 认证；企业私有 Git/API Token 独立存放在 `~/.timo/credentials.json`（`0600`），仅本地 Capability MCP Gateway 持有，Worker 子进程环境变量强制剥离敏感 Token；
   - 网关按 `GrantRevision` 动态裁剪暴露给 Worker 的 MCP 工具，并用代次 Fencing Token 阻止旧进程越权写入。
-- **自主多仓 Worktree 与独立验收管线**：每个任务在 `~/.timo/workspaces/<taskId>/g<gen>/` 下拥有独立 `git worktree`，绝不污染原工作目录；交付前由 `VerificationPipeline` 在干净检出目录绑定精确 `headSha` 执行独立验收，模型自报完成无法绕过门禁。
+- **自主多仓 Worktree 与独立验收管线**：Git 交付任务在 `~/.timo/workspaces/<taskId>/g<gen>/` 下拥有独立 `git worktree`，绝不污染原工作目录；交付前由 `VerificationPipeline` 在干净检出目录绑定精确 `headSha` 执行独立验收，模型自报完成无法绕过门禁。
 - **极简黑白 Web 控制台**：基于 React 19 + Vite + shadcn Zinc 极简黑白体系（支持浅色 / 深色 / 跟随系统），支持统一工作区管理、原生目录选择器、受管 Worktree 清理以及任务全生命周期管理（重命名 / 归档 / 删除 / 重试 / 停止）。
 
 ---
@@ -92,7 +94,7 @@ TIMO_HTTP_PORT=8790 npm start
 web http://127.0.0.1:8790/?token=<session-token>
 ```
 
-在浏览器中打开该链接即可进入 Timo Web 工作台（建议首次进入左下角 **设置 → 工作区** 添加你的本地代码/文档目录）。按 `Ctrl+C` 可优雅中断在途任务并秒级退出。
+在浏览器中打开该链接即可进入 Timo Web 工作台。按需在 **设置 → 助理与能力** 配置助理偏好和 Skills。使用仓库交付时，可以在「工作区」添加 Git 仓库。按 `Ctrl+C` 可优雅中断在途任务并秒级退出。
 
 ### 3. 常用 CLI 命令
 

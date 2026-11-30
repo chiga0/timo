@@ -1,3 +1,5 @@
+import type { CapabilitySnapshot } from "../../src/capabilities/types.js";
+
 export interface ExecutorDescriptor {
   id: string;
   kind: "mcp" | "cli";
@@ -41,6 +43,7 @@ export interface ChatContextSummary {
   totalSkillCount: number;
   connectionCount: number;
   chiefMcpTools: string[];
+  capabilities?: CapabilitySnapshot;
 }
 
 export interface SkillRecord {

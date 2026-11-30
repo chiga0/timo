@@ -1,3 +1,4 @@
+import { CapabilityDispatchError, type CapabilityInventory } from "../capabilities/inventory.js";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ExecutorRegistry, RunStreamEvent } from "../adapters/execution.js";
@@ -58,6 +59,7 @@ export class MainChatRunner {
       chatBus: ChatStreamBus;
       service: TaskService;
       executors?: ExecutorRegistry;
+      capabilities?: CapabilityInventory;
       settingsStore?: SettingsStore;
       skillRegistry?: SkillRegistry;
       attachments?: AttachmentStore;
@@ -105,6 +107,11 @@ export class MainChatRunner {
     const chosenExecutor = input.executorId?.trim() || settings?.assistant.defaultExecutor || "qwen-code";
     const chosenModel = input.model?.trim() || settings?.assistant.executorModels[chosenExecutor] || undefined;
 
+    const explicitSource = input.sourcePath?.trim() ?? "";
+    const kind = input.mode === "sse_log" ? "sse_log" : explicitSource ? "repo_delivery" : "chat";
+    const issue = this.deps.capabilities?.dispatchIssue(kind, chosenExecutor, explicitSource ? [explicitSource] : []);
+    if (issue) throw new CapabilityDispatchError(issue);
+
     const userMessage = this.deps.chatStore.append({
       role: "user",
       content: rawText,
@@ -136,7 +143,6 @@ export class MainChatRunner {
       return { kind: "task", userMessage, taskCardMessage, taskId: created.taskId };
     }
 
-    const explicitSource = input.sourcePath?.trim() ?? "";
     if (explicitSource !== "") {
       const repos = [
         {
@@ -194,8 +200,7 @@ export class MainChatRunner {
 
     // All natural-language messages go directly to the Chief-of-Staff LLM (zero brittle
     // regex intent routing). Chief-of-Staff answers Q&A / inquiries directly in Main Chat,
-    // and semantically delegates engineering edits (`mode: "repo_delivery"`) or heavy MR/PR
-    // code reviews (`mode: "review"`) via the `timo_delegate_task` control-plane tool.
+    // and delegates supported tasks via the `timo_delegate_task` control-plane tool.
     // If the message mentions a single registered folder, pass it as read-only cwd so
     // Chief-of-Staff can inspect docs or git log directly without creating a task.
     const matchedFolders = selectFoldersForRequest(text, settings?.folders ?? []);
@@ -314,11 +319,11 @@ export class MainChatRunner {
     const runId = `chat-${messageId.slice(0, 8)}-${newId().slice(0, 6)}`;
     const chatCwd = readOnlyCwd || join(this.deps.home, "chat-cwd");
     mkdirSync(chatCwd, { recursive: true, mode: 0o700 });
-    const chiefToken = this.deps.mcpGateway?.issueChiefToken();
+    const chiefToken = this.deps.mcpGateway?.issueChiefToken({ executorId, model });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
     const hasNativeMcp = Boolean(chiefToken && adapterDesc?.capabilities?.mcpGateway);
     const hasHttpBridge = Boolean(chiefToken && !hasNativeMcp);
-    const prompt = this.buildChatPrompt(userText, messageId, readOnlyCwd, { hasNativeMcp, hasHttpBridge }, attachments);
+    const prompt = this.buildChatPrompt(userText, messageId, executorId, readOnlyCwd, { hasNativeMcp, hasHttpBridge }, attachments);
 
     this.activeTurns.set(messageId, { executorId: adapter.id, runId });
     let activeRunId = runId;
@@ -529,6 +534,7 @@ export class MainChatRunner {
   private buildChatPrompt(
     userText: string,
     currentAssistantMsgId: string,
+    executorId: string,
     readOnlyCwd?: string,
     chiefAccess: { hasNativeMcp: boolean; hasHttpBridge: boolean } = { hasNativeMcp: false, hasHttpBridge: false },
     attachments: ChatAttachment[] = [],
@@ -543,12 +549,13 @@ export class MainChatRunner {
     const externalSkillSources = this.deps.skillRegistry?.discoverExternalSources() ?? [];
 
     const sections: string[] = [
-      "你是 Timo，用户的本地个人研发总助理（Chief of Staff）。",
-      "核心行事原则（默认自主推进、少打扰人）：",
+      "你是 Timo，用户的本地个人助理。你负责接收交办、跟进进度，在需要用户决策时询问，并汇报结果及可核对的依据。",
+      "根据当前可用工具、已配置的知识源、Skills、工作区和平台说明能力。配置了连接或 Skill 不代表已经授权。遇到能力或授权缺口时，说明缺口和可继续的范围，不声称已派单、已执行或已验收。",
       "- **语义分流原则（由你唯一决策，不靠关键字规则）**：\n" +
         "  1. 普通问答、方案讨论、只读查代码/文档/进度、Skill 管理 → 直接在主对话回答，**不要**创建后台任务；\n" +
         "  2. 需要修改业务代码、修 Bug、实现新功能、重构、补单测或提 PR/MR（即使用户未点名仓库名，也可结合下方「已注册工作区」语义推断目标仓库）→ 严禁在主对话直接编辑业务文件，请**直接调用 `timo_delegate_task(mode: \"repo_delivery\", repoNames: [...], requestText: ...)`** 派发隔离 worktree 后台任务，再用一句话告知用户已开始执行；\n" +
-        "  3. MR/PR 链接深度代码评审或长耗时跨文件调研 → **直接调用 `timo_delegate_task(mode: \"review\", requestText: ..., repoNames?: [...])`** 托管给后台只读 `review` 执行器，保持主对话畅通。",
+        "  3. 用户明确交办的长耗时只读分析（如比较方案、调研文档或评审 MR/PR）→ 调用 `timo_delegate_task(mode: \"review\", requestText: ..., repoNames?: [...])`。无需工作区时省略 repoNames。\n" +
+        "  4. 当前尚未接入的操作（如发邮件、改日历或写入普通文档）说明缺口，可先提供草稿或建议。不要用只读任务代执行写入。",
       ...(managedSkillsDir
         ? [
             `- **Skill 资产管理可直接就地完成**：当用户要求导入、新建或修正 Timo 统一 Skill 时，优先调用 \`timo_discover_external_skills\` / \`timo_import_skills\` / \`timo_save_skill\`，或直接脱敏维护 \`${managedSkillsDir}/<skill-id>/SKILL.md\`。`,
@@ -566,16 +573,16 @@ export class MainChatRunner {
           ? `你已通过原生 MCP 连接到运行中的 Timo 控制面（可用工具：${toolNames.map((n) => `\`${n}\``).join("、")}）。`
           : [
               `Timo 控制面正在运行，且已向当前进程环境变量注入 \`TIMO_MCP_GATEWAY_URL\`（可用工具：${toolNames.map((n) => `\`${n}\``).join("、")}）。`,
-              "当前执行器未启用原生 MCP，请直接通过 bash 执行 HTTP POST 调用控制面工具（10ms 即时生效，严禁声称控制面未运行）：",
+              "当前执行器未启用原生 MCP，可通过 HTTP POST 调用控制面工具：",
               "```bash",
-              'curl -sS -X POST "$TIMO_MCP_GATEWAY_URL/call" -H "content-type: application/json" -d \'{"tool":"timo_delegate_task","args":{"requestText":"完整清晰的修复需求与验收标准","repoNames":["timo"]}}\'',
+              'curl -sS -X POST "$TIMO_MCP_GATEWAY_URL/call" -H "content-type: application/json" -d \'{"tool":"timo_delegate_task","args":{"mode":"review","requestText":"后台比较用户明确指定的两个方案，说明依据和待确认项"}}\'',
               "```",
             ].join("\n");
         sections.push(
           [
             "## Timo 控制面工具（Chief-of-Staff，已就绪）",
             transportNote,
-            "- 派发后台代码修改/修复任务（`mode: \"repo_delivery\"`，自动建隔离 worktree + 独立验收）或长耗时只读 MR 评审/深度调研任务（`mode: \"review\"`，无硬超时且不阻塞主对话）→ `timo_delegate_task`（参数：`requestText`, 可选 `mode`, `repoNames`, `executorId`, `checkCommand`）；",
+            "- 后台派发 → `timo_delegate_task`。只读分析用 `mode: \"review\"`（可不指定目录），仓库交付用 `mode: \"repo_delivery\"`（需要已注册的 Git 仓库，使用 worktree 和验收计划）；",
             "- 查询任意任务详情/验收日志/实时进展 → `timo_get_task_detail` / `timo_list_tasks` / `timo_list_inbox`；",
             "- 发现、查看、导入或保存 Timo 统一 Skill → `timo_discover_external_skills` / `timo_import_skills` / `timo_list_skills` / `timo_read_skill` / `timo_save_skill`；",
             "- 修改进行中任务的目标（两阶段 Diff 确认）→ `timo_propose_task_change`；",
@@ -583,6 +590,15 @@ export class MainChatRunner {
           ].join("\n"),
         );
       }
+    }
+
+    const capabilities = this.deps.capabilities?.snapshot({ executorId, settings, skills: allSkills });
+    if (capabilities) {
+      sections.push([
+        "## 当前能力清单（服务生成）",
+        "用这份清单回答「你现在能做什么」。条件能力要说明前置条件；连接凭据状态不代表已经登录或授权。若用户明确要求提交 PR/MR、查询外部日志或生产发布，分别用 requiredCapabilities 填写 pull_request、live_logs 或 deploy_prod，由派发工具检查前置条件。切勿降级建单后声称会完成未接入的外部操作。",
+        JSON.stringify(capabilities),
+      ].join("\n"));
     }
 
     if (externalSkillSources.length > 0 && managedSkillsDir) {

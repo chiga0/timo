@@ -20,9 +20,8 @@ import {
 } from "./ScrollNav.js";
 
 const STARTER_PROMPTS = [
-  "介绍一下我当前工作区有哪些目录，以及你能帮我做什么？",
-  "帮我汇总一下当前有没有待处理或卡住的后台任务",
-  "我想重构一个模块，先帮我列一份工程交付检查清单",
+  "哪些事情需要我决定或处理？",
+  "帮我梳理一件想交办的事，先和我确认目标",
 ];
 
 const CONCLUSION_COLLAPSED_HEIGHT = 240;
@@ -31,7 +30,7 @@ const CONCLUSION_COLLAPSED_HEIGHT = 240;
  * Fixed global Main Chat (`User <-> Timo Chief of Staff`).
  *
  * - Never bound to a single Task: casual Q&A streams directly as Markdown here.
- * - Delegated engineering tasks appear inline as a single live-updating Task Card:
+ * - Delegated tasks appear inline as a single live-updating Task Card:
  *   running shows a clean 1-line progress bar; completed renders the Markdown
  *   final conclusion capped at 240px with an inline expand/collapse toggle,
  *   plus "查看详情 →" to open the dedicated Task Detail page.
@@ -44,6 +43,7 @@ export function Thread(props: {
   chatSteps?: Record<string, ChatStepFrame[]>;
   scrollTrigger?: number;
   onQuickPrompt: (text: string) => void;
+  onOpenCapabilities: () => void;
   onOpenTask: (taskId: string) => void;
   onStopChat: (messageId: string) => void;
   onStopTask: (taskId: string) => void;
@@ -133,8 +133,11 @@ export function Thread(props: {
         {props.messages.length === 0 ? (
           <div className="welcome">
             <TimoLogo size={60} className="welcome-logo" />
-            <h1 className="welcome-title">我是 Timo，一切交给我，除了隐私。</h1>
+            <h1 className="welcome-title">你好，我是你的个人助理 Timo。</h1>
             <div className="starter-row">
+              <button type="button" className="starter-chip" onClick={props.onOpenCapabilities}>
+                查看我当前的能力
+              </button>
               {STARTER_PROMPTS.map((prompt) => (
                 <button
                   key={prompt}
