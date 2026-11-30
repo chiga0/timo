@@ -10,6 +10,8 @@ import { newId } from "../util.js";
 
 export interface ChiefToolsDeps {
   service: TaskService;
+  /** Main Chat session the chief nonce belongs to; task cards are appended there instead of the default session. */
+  currentSessionId?: () => string | undefined;
   settingsStore?: SettingsStore;
   skillRegistry?: SkillRegistry;
   chatStore?: ChatStore;
@@ -32,6 +34,40 @@ export interface ChiefToolsDeps {
  *   recover failed tasks or switch executors (`g1 -> g2`) on user request.
  */
 export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToolsDeps): void {
+  gateway.registerChiefTool({
+    name: "timo_list_chat_sessions",
+    description:
+      "List Main Chat sessions (id, title, message count, last activity). Every session shares the same Chief-of-Staff context; sessions only separate visible message streams.",
+    inputSchema: { type: "object", properties: {} },
+    handler: async () => {
+      if (!deps.chatStore) return { data: { sessions: [], currentSessionId: null } };
+      return {
+        data: {
+          currentSessionId: deps.currentSessionId?.() ?? null,
+          sessions: deps.chatStore.listSessions(),
+        },
+      };
+    },
+  });
+
+  gateway.registerChiefTool({
+    name: "timo_create_chat_session",
+    description:
+      "Start a new, clean Main Chat session when the user says they want to begin a fresh topic/thread (e.g. 新开一个会话). Messages posted afterwards go to the new session; older sessions stay readable in the sidebar.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Optional short session title (defaults to the first user message)" },
+      },
+    },
+    handler: async (args) => {
+      if (!deps.chatStore) return { isError: true, data: { code: "UNSUPPORTED", message: "chat store is not configured" } };
+      const title = typeof args.title === "string" ? args.title.trim().slice(0, 60) : "";
+      const session = deps.chatStore.createSession(title);
+      return { data: { sessionId: session.sessionId, title: session.title } };
+    },
+  });
+
   gateway.registerChiefTool({
     name: "timo_list_tasks",
     description: "List Timo background engineering tasks with status, repos, executor, and result/failure summary.",
@@ -391,6 +427,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
 
       if (deps.chatStore && deps.chatBus) {
         const card = deps.chatStore.append({
+          sessionId: deps.currentSessionId?.(),
           role: "task_card",
           content: requestText,
           taskId: created.taskId,

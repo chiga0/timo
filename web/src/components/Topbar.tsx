@@ -3,6 +3,8 @@ import { TimoLogo } from "./TimoLogo.js";
 export function Topbar(props: {
   leftOpen: boolean;
   view: "chat" | "task" | "settings";
+  /** Title of the active Main Chat session (null/empty shows "新会话"). */
+  chatTitle?: string | null;
   onToggleLeft: () => void;
   onGoHome: () => void;
   onBackFromSettings: () => void;
@@ -45,10 +47,17 @@ export function Topbar(props: {
 
       <div className="top-center">
         {props.view !== "settings" && (
-          <button type="button" className="cmd-trigger" onClick={props.onPalette}>
-            <span>搜索任务…</span>
-            <span className="kbd mono">⌘K</span>
-          </button>
+          <>
+            {props.view === "chat" && (
+              <span className="chat-title" title={props.chatTitle || "当前会话"}>
+                {props.chatTitle?.trim() || "新会话"}
+              </span>
+            )}
+            <button type="button" className="cmd-trigger" onClick={props.onPalette}>
+              <span>搜索任务…</span>
+              <span className="kbd mono">⌘K</span>
+            </button>
+          </>
         )}
       </div>
 

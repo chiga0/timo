@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { Server as McpServer } from "@modelcontextprotocol/sdk/server/index.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { TaskService } from "../service/task-service.js";
@@ -50,6 +51,8 @@ export interface ChiefToolContext {
   nonce: string;
   service: TaskService;
   credentials: Record<string, string | undefined>;
+  /** Main Chat session that issued this nonce (absent for legacy/non-session callers). */
+  sessionId?: string;
 }
 
 export interface ChiefToolDefinition {
@@ -88,6 +91,8 @@ export class CapabilityMcpGateway {
   private readonly tokens = new Map<string, ActiveToken>();
   /** Active short-lived nonces for Chief-of-Staff Main Chat sessions. */
   private readonly chiefNonces = new Set<string>();
+  private readonly chiefSessions = new Map<string, string>();
+  private readonly chiefCallContext = new AsyncLocalStorage<string>();
   private readonly credentials: Record<string, string | undefined>;
   private server: HttpServer | null = null;
   private boundPort: number | null = null;
@@ -114,10 +119,11 @@ export class CapabilityMcpGateway {
     return [...this.chiefTools.keys()];
   }
 
-  /** Issues a short-lived Chief-of-Staff MCP URL for one Main Chat turn. */
-  issueChiefToken(): { nonce: string; path: string; url: string } {
+  /** Issues a short-lived Chief-of-Staff MCP URL for one Main Chat turn, bound to its session. */
+  issueChiefToken(sessionId?: string): { nonce: string; path: string; url: string } {
     const nonce = randomBytes(24).toString("base64url");
     this.chiefNonces.add(nonce);
+    if (sessionId) this.chiefSessions.set(nonce, sessionId);
     const path = `/mcp/chief/${nonce}`;
     const port = this.boundPort ?? this.options.port ?? 0;
     return { nonce, path, url: `http://${this.host}:${port}${path}` };
@@ -126,6 +132,12 @@ export class CapabilityMcpGateway {
   /** Revokes a Chief-of-Staff session nonce when the Main Chat turn finishes. */
   revokeChief(nonce: string): void {
     this.chiefNonces.delete(nonce);
+    this.chiefSessions.delete(nonce);
+  }
+
+  /** Main Chat session of the chief turn currently executing on this process (if any). */
+  currentSessionId(): string | undefined {
+    return this.chiefCallContext.getStore();
   }
 
   get port(): number | null {
@@ -300,11 +312,7 @@ export class CapabilityMcpGateway {
         return;
       }
       try {
-        const result = await tool.handler(args, {
-          nonce,
-          service: this.options.service,
-          credentials: this.options.credentialsProvider ? this.options.credentialsProvider() : this.credentials,
-        });
+        const result = await tool.handler(args, this.chiefContext(nonce));
         res.writeHead(result.isError ? 400 : 200, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(result));
       } catch (error) {
@@ -363,6 +371,19 @@ export class CapabilityMcpGateway {
     await transport.handleRequest(req, res);
   }
 
+  private inChiefSession<T>(sessionId: string | undefined, fn: () => Promise<T>): Promise<T> {
+    return sessionId ? this.chiefCallContext.run(sessionId, fn) : fn();
+  }
+
+  private chiefContext(nonce: string): ChiefToolContext {
+    return {
+      nonce,
+      service: this.options.service,
+      credentials: this.options.credentialsProvider ? this.options.credentialsProvider() : this.credentials,
+      ...(this.chiefSessions.has(nonce) ? { sessionId: this.chiefSessions.get(nonce)! } : {}),
+    };
+  }
+
   private hasChiefNonce(nonce: string): boolean {
     for (const active of this.chiefNonces) {
       if (safeEquals(active, nonce)) return true;
@@ -403,11 +424,8 @@ export class CapabilityMcpGateway {
       }
       const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
       try {
-        const result = await tool.handler(args, {
-          nonce,
-          service: this.options.service,
-          credentials: this.options.credentialsProvider ? this.options.credentialsProvider() : this.credentials,
-        });
+        const context = this.chiefContext(nonce);
+        const result = await this.inChiefSession(context.sessionId, () => tool.handler(args, context));
         return {
           isError: result.isError === true,
           content: [{ type: "text", text: JSON.stringify(result.data) }],

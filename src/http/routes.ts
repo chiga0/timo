@@ -334,7 +334,13 @@ export function registerApi(router: Router, deps: ApiDeps): void {
 
   router.add("GET", "/api/chat", (context) => {
     const limit = parsePositiveInt(context.query.get("limit"), 200);
-    const messages = deps.chatStore ? deps.chatStore.list(limit) : [];
+    const requestedSessionId = optionalString(context.query.get("sessionId"));
+    const sessionId = deps.chatStore ? requestedSessionId ?? deps.chatStore.defaultSessionId() : null;
+    // Cursor paging backwards: `before=<createdAt>~<rowid>` is the oldest message the
+    // client already holds. Without it the newest page is returned (backwards compatible).
+    const before = deps.chatStore && sessionId ? deps.chatStore.page(sessionId, { limit, before: parseChatCursor(context.query.get("before")) }) : null;
+    const messages = before ? before.messages : [];
+    const session = deps.chatStore && sessionId ? deps.chatStore.getSession(sessionId) : undefined;
     const settings = deps.settingsStore?.load();
     const skills = deps.skillRegistry ? deps.skillRegistry.list(settings) : [];
     const docFolders = (settings?.folders ?? []).filter((f) => f.kind === "docs").length;
@@ -347,7 +353,70 @@ export function registerApi(router: Router, deps: ApiDeps): void {
       connectionCount: (settings?.connections ?? []).length,
       chiefMcpTools: deps.mcpGateway?.listChiefToolNames?.() ?? [],
     };
-    return { body: { messages, contextSummary } };
+    return {
+      body: {
+        messages,
+        sessionId: session?.sessionId ?? sessionId,
+        sessionTitle: session?.title ?? "",
+        nextBefore: before ? formatChatCursor(before.nextBefore) : null,
+        hasMore: before?.hasMore ?? false,
+        contextSummary,
+      },
+    };
+  });
+
+  // ---- Main Chat sessions (Route A: shared Chief-of-Staff context, per-session message streams) ----
+
+  router.add("GET", "/api/chat/sessions", () => {
+    if (!deps.chatStore) return { body: { sessions: [], defaultSessionId: null } };
+    return {
+      body: { sessions: deps.chatStore.listSessions(), defaultSessionId: deps.chatStore.defaultSessionId() },
+    };
+  });
+
+  router.add("POST", "/api/chat/sessions", (context) => {
+    if (!deps.chatStore) {
+      throw new RouteError(501, "unsupported", "chat store is not configured");
+    }
+    const body = asRecord(context.body);
+    const rawTitle = typeof body.title === "string" ? body.title : "";
+    return { status: 201, body: { session: deps.chatStore.createSession(rawTitle.slice(0, 120)) } };
+  });
+
+  router.add("PATCH", "/api/chat/sessions/:id", (context) => {
+    if (!deps.chatStore) {
+      throw new RouteError(501, "unsupported", "chat store is not configured");
+    }
+    const id = context.params.id!;
+    const body = asRecord(context.body);
+    const title = typeof body.title === "string" ? body.title.trim().slice(0, 120) : "";
+    const session = deps.chatStore.renameSession(id, title);
+    if (!session) {
+      throw new RouteError(404, "not_found", `chat session ${id} not found`);
+    }
+    return { body: { session } };
+  });
+
+  router.add("DELETE", "/api/chat/sessions/:id", async (context) => {
+    if (!deps.chatStore) {
+      throw new RouteError(501, "unsupported", "chat store is not configured");
+    }
+    const id = context.params.id!;
+    // Stop any in-flight turns owned by this session so a deleted stream cannot
+    // keep writing into a session the user just removed.
+    if (deps.chatRunner) await deps.chatRunner.stop({ sessionId: id });
+    const result = deps.chatStore.deleteSession(id);
+    if (!result.deleted) {
+      throw new RouteError(404, "not_found", `chat session ${id} not found`);
+    }
+    return {
+      body: {
+        deleted: true,
+        sessionId: id,
+        removedMessages: result.removedMessages,
+        defaultSessionId: deps.chatStore.defaultSessionId(),
+      },
+    };
   });
 
   // ---- Timo Unified Skills Management ----
@@ -518,6 +587,7 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     const result = withMappedErrors(() =>
       deps.chatRunner!.send({
         text,
+        sessionId: optionalString(body.sessionId),
         mode,
         executorId: optionalString(body.executorId),
         model: optionalString(body.model),
@@ -534,14 +604,24 @@ export function registerApi(router: Router, deps: ApiDeps): void {
   router.add("POST", "/api/chat/stop", async (context) => {
     if (!deps.chatRunner) return { body: { stopped: 0 } };
     const body = asRecord(context.body);
-    const result = await deps.chatRunner.stop(optionalString(body.messageId));
+    const result = await deps.chatRunner.stop({ messageId: optionalString(body.messageId) });
     return { body: result };
   });
 
-  router.add("DELETE", "/api/chat", async () => {
-    if (deps.chatRunner) await deps.chatRunner.stop();
-    deps.chatStore?.clear();
-    return { body: { cleared: true } };
+  // Deleting a whole session (and its messages) is the explicit operation; the
+  // legacy no-arg form stays for older clients and targets the default session.
+  router.add("DELETE", "/api/chat", async (context) => {
+    const sessionId = optionalString(context.query.get("sessionId"));
+    const messageId = optionalString(context.query.get("messageId"));
+    if (!deps.chatStore) return { body: { cleared: false } };
+    if (messageId) {
+      if (deps.chatRunner) await deps.chatRunner.stop({ messageId });
+      return { body: { deleted: deps.chatStore.remove(messageId), messageId } };
+    }
+    const target = sessionId ?? deps.chatStore.defaultSessionId();
+    if (deps.chatRunner) await deps.chatRunner.stop({ sessionId: target });
+    const removed = deps.chatStore.deleteSession(target);
+    return { body: { cleared: true, deleted: removed.deleted, sessionId: target, removedMessages: removed.removedMessages } };
   });
 
   router.add("GET", "/api/chat/stream", () => {
@@ -1123,6 +1203,28 @@ function optionalString(value: unknown): string | undefined {
 function optionalStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter((item): item is string => typeof item === "string");
+}
+
+export interface ChatCursor {
+  createdAt: string;
+  rowid: number;
+}
+
+/** Encodes the oldest-message cursor of a page as `createdAt~rowid` (opaque to clients). */
+function formatChatCursor(cursor: ChatCursor | null): string | null {
+  return cursor ? `${cursor.createdAt}~${cursor.rowid}` : null;
+}
+
+function parseChatCursor(raw: string | null): ChatCursor | null {
+  if (!raw) return null;
+  const sep = raw.lastIndexOf("~");
+  if (sep <= 0) throw new RouteError(400, "invalid_input", "before must be a cursor returned by a previous page");
+  const createdAt = raw.slice(0, sep);
+  const rowid = Number(raw.slice(sep + 1));
+  if (!createdAt || !Number.isInteger(rowid) || rowid <= 0) {
+    throw new RouteError(400, "invalid_input", "before must be a cursor returned by a previous page");
+  }
+  return { createdAt, rowid };
 }
 
 function parsePositiveInt(raw: string | null, fallback: number): number {
