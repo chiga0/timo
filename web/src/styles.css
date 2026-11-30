@@ -2969,6 +2969,39 @@ button {
   }
 }
 
+.result-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.result-strip-text {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.result-strip-text strong {
+  flex-shrink: 0;
+}
+
+.result-strip-text span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.sidebar-backdrop {
+  display: none;
+}
+
 @media (max-width: 1080px) {
   .shell,
   .shell.no-left {
@@ -2976,7 +3009,19 @@ button {
   }
 
   .shell .sidebar {
-    display: none;
+    position: fixed;
+    inset: 46px auto 0 0;
+    width: min(320px, 88vw);
+    z-index: 31;
+  }
+
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 46px 0 0;
+    z-index: 30;
+    background: rgb(0 0 0 / 35%);
+    border: 0;
   }
 
   .task-page-grid {

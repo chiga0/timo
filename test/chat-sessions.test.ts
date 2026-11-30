@@ -435,7 +435,7 @@ test("native MCP and the HTTP bridge attach task cards to the issuing session", 
   });
 });
 
-test("deleting one active session preserves a queued turn in another session", async () => {
+test("separate sessions run concurrently, while same-session turns queue and deletion stays scoped", async () => {
   await withTempDir(async (home) => {
     const { service, db } = TaskService.open(defaultConfig({}, home));
     const chatStore = new ChatStore(db);
@@ -460,17 +460,21 @@ test("deleting one active session preserves a queued turn in another session", a
     const b = chatStore.createSession("B");
     try {
       runner.send({ sessionId: a.sessionId, text: "慢会话 A" });
-      runner.send({ sessionId: b.sessionId, text: "等待中的 B" });
+      runner.send({ sessionId: a.sessionId, text: "排队等待 A" });
       assert.equal(calls.length, 1);
+      runner.send({ sessionId: b.sessionId, text: "独立会话 B" });
+      assert.equal(calls.length, 2);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(chatStore.list(10, b.sessionId).at(-1)?.status, "done");
       chatStore.deleteSession(a.sessionId);
       await runner.stop({ sessionId: a.sessionId });
       releaseA();
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(calls.length, 2);
-      assert.match(calls[1]!, /等待中的 B/);
+      assert.match(calls[1]!, /独立会话 B/);
       assert.equal(chatStore.getSession(a.sessionId), undefined);
       assert.deepEqual(chatStore.list(10, b.sessionId).map((message) => [message.content, message.status]), [
-        ["等待中的 B", "done"], ["回复", "done"],
+        ["独立会话 B", "done"], ["回复", "done"],
       ]);
     } finally {
       releaseA();

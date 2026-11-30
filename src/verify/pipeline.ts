@@ -76,6 +76,8 @@ export interface VerificationContext {
   candidate?: unknown;
   /** For `repo_delivery` tasks: exact frozen commits per repo. */
   repos?: RepoCandidateRef[];
+  /** A repository delivery requires a committed content change. */
+  requireRepoChanges?: boolean;
   /** WorkspaceManager used to materialize clean isolated checkouts. */
   workspaces?: WorkspaceManager;
   /** Optional root directory for isolated verification checkouts. */
@@ -161,6 +163,20 @@ export class VerifierRegistry {
       };
     }
 
+    if (context.requireRepoChanges) {
+      const finding = findMissingRepoDelivery(context);
+      if (finding) {
+        return {
+          status: "rejected",
+          verifierVersion: plan.version,
+          candidateDigest: computeContextDigest(context),
+          boundCommits: commitsMap(context.repos),
+          steps: [],
+          findings: [finding],
+        };
+      }
+    }
+
     const steps: StepOutcome[] = [];
     const findings: VerificationFinding[] = [];
     let overall: PipelineOutcome["status"] = "accepted";
@@ -202,6 +218,22 @@ export class VerifierRegistry {
       boundCommits: commitsMap(context.repos),
       steps,
       findings,
+    };
+  }
+}
+
+function findMissingRepoDelivery(context: VerificationContext): VerificationFinding | null {
+  const { repos, workspaces } = context;
+  if (!repos?.length || !workspaces || repos.some((repo) => !repo.worktreePath || !repo.baseSha || !repo.headSha)) {
+    return { code: "candidate_missing", detail: "没有可核对的仓库候选提交。" };
+  }
+  try {
+    const changed = repos.some((repo) => workspaces.hasCommittedChanges(repo.worktreePath!, repo.baseSha, repo.headSha));
+    return changed ? null : { code: "no_committed_changes", detail: "候选与任务基线的文件内容相同，未交付改动。" };
+  } catch (error) {
+    return {
+      code: "candidate_unreadable",
+      detail: error instanceof Error ? error.message : "无法核对候选文件内容。",
     };
   }
 }

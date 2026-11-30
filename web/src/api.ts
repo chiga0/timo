@@ -177,6 +177,11 @@ export interface OperationSummary {
   reconciledAt: string | null;
 }
 
+export interface UnreadResults {
+  count: number;
+  latest: { notificationId: string; taskId: string; title: string; summary: string | null } | null;
+}
+
 export interface TaskSummary {
   taskId: string;
   title?: string;
@@ -608,6 +613,14 @@ export class Api {
   /** Deletes the whole session and its messages (the former "clear chat" semantics). */
   deleteChat(sessionId: string): Promise<{ cleared: boolean; deleted: boolean; sessionId: string; removedMessages: number }> {
     return this.call(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  }
+
+  unreadResults(): Promise<UnreadResults> {
+    return this.call("/api/results");
+  }
+
+  markResultRead(notificationId: string): Promise<UnreadResults> {
+    return this.call(`/api/results/${encodeURIComponent(notificationId)}/read`, { method: "POST" });
   }
 
   listTasks(archived: "exclude" | "only" | "all" = "exclude"): Promise<{ tasks: TaskSummary[] }> {

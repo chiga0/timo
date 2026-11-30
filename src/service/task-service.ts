@@ -1085,6 +1085,25 @@ export class TaskService {
     });
   }
 
+  unreadResults(): {
+    count: number;
+    latest: { notificationId: string; taskId: string; title: string; summary: string | null } | null;
+  } {
+    const { count, latest } = this.store.unreadCompletionSnapshot();
+    if (!latest) return { count, latest: null };
+    const task = this.store.get(latest.taskId)!;
+    const title = task.titleOverride?.trim() || summarizeTaskTitle(this.store.latestRequestText(task.taskId), task.kind, task.taskId);
+    const text = task.result && "assistantText" in task.result && typeof task.result.assistantText === "string"
+      ? task.result.assistantText.replace(/\s+/g, " ").trim()
+      : "";
+    const summary = text.length > 140 ? `${text.slice(0, 140)}…` : text || null;
+    return { count, latest: { ...latest, title, summary } };
+  }
+
+  markResultRead(notificationId: string): void {
+    this.store.markCompletionRead(notificationId, toIso(this.now()));
+  }
+
   /** Renames and/or archives/unarchives a task without disturbing its execution ledger. */
   updateTask(taskId: string, input: { title?: string | null; archived?: boolean }): GetTaskResponse {
     const existing = this.store.get(taskId);

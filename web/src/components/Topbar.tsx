@@ -27,6 +27,9 @@ export function Topbar(props: {
             type="button"
             className={props.leftOpen ? "icon-btn active" : "icon-btn"}
             title="展开/收起左侧栏 ([)"
+            aria-label="切换会话与任务侧栏"
+            aria-expanded={props.leftOpen}
+            aria-controls="workbench-sidebar"
             onClick={props.onToggleLeft}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">

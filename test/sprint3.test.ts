@@ -519,3 +519,37 @@ test("Step 3.2/4.1: buildIsolatedWorkerEnv strips business secrets before spawni
   assert.equal(clean.PROD_DB_URL, undefined);
   assert.equal(clean.CUSTOM_ACCESS_TOKEN, undefined);
 });
+
+test("repository delivery rejects unchanged content even when an empty commit changes HEAD", async () => {
+  const adapter = new ScriptedAdapter("empty-commit", async (req) => {
+    git(["commit", "-q", "--allow-empty", "-m", "empty candidate"], req.cwd);
+    return { status: "succeeded", exitCode: 0, output: "完成" };
+  });
+  const h = setupHarness(adapter);
+  await h.executors.probeAll();
+  const repoPath = makeCodeRepo(h.home, "no-change", "export const value = 42;\n");
+  try {
+    const task = h.service.createTask({
+      requestId: "s3-no-committed-content",
+      kind: "repo_delivery",
+      requestText: "把 value 改成 43",
+      executorId: adapter.id,
+      maxRepairRounds: 0,
+      repos: [{ sourcePath: repoPath, baseRef: "main", name: "no-change" }],
+      verificationPlan: {
+        version: "check-v1",
+        steps: [{ type: "command_check", name: "passing-check", command: "node check.mjs", repo: "no-change" }],
+      },
+    });
+    await h.runner.runOnce();
+    const detail = h.service.getTask(task.taskId);
+    const repo = detail.repos?.[0];
+    assert.ok(repo?.headSha && repo.baseSha);
+    assert.notEqual(repo.headSha, repo.baseSha);
+    assert.equal(detail.status, "failed");
+    assert.equal(detail.verification?.result, "rejected");
+    assert.match(JSON.stringify(detail.verification?.findings), /"code":"no_committed_changes"/);
+  } finally {
+    await h.dispose();
+  }
+});

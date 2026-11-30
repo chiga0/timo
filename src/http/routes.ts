@@ -332,6 +332,13 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     return { body: { tasks } };
   });
 
+  router.add("GET", "/api/results", () => ({ body: deps.service.unreadResults() }));
+
+  router.add("POST", "/api/results/:id/read", (context) => {
+    deps.service.markResultRead(context.params.id!);
+    return { body: deps.service.unreadResults() };
+  });
+
   // ---- Fixed Main Chat (User <-> Timo) + Live SSE Stream ----
 
   router.add("GET", "/api/capabilities", () => {

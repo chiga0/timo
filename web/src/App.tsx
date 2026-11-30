@@ -23,9 +23,10 @@ import {
   type TaskEvent,
   type TaskProgressFrame,
   type TaskSummary,
+  type UnreadResults,
 } from "./api.js";
 import { mergeMessages } from "./chatMerge.js";
-import { Composer, type ComposerSubmission } from "./components/Composer.js";
+import { Composer, EMPTY_COMPOSER_DRAFT, type ComposerDraft, type ComposerSubmission } from "./components/Composer.js";
 import { Palette } from "./components/Palette.js";
 import { SettingsView, type SettingsSection, type ThemePreference } from "./components/SettingsView.js";
 import { Sidebar } from "./components/Sidebar.js";
@@ -41,6 +42,10 @@ function readSavedComposerSelection(): { executorId: string | null; model: strin
   } catch {
     return { executorId: null, model: "" };
   }
+}
+
+function isNarrowWorkbench(): boolean {
+  return window.matchMedia("(max-width: 1080px)").matches;
 }
 
 function readInitialTheme(): ThemePreference {
@@ -73,6 +78,7 @@ export interface WorkbenchState {
   contextSummary: ChatContextSummary | null;
   skillsPayload: SkillsPayload | null;
   tasks: TaskSummary[];
+  results: UnreadResults;
   inbox: InboxItem[];
   liveProgress: Record<string, TaskProgressFrame>;
   chatSteps: Record<string, ChatStepFrame[]>;
@@ -98,7 +104,15 @@ export function App(): React.JSX.Element {
   const [theme, setTheme] = useState<ThemePreference>(readInitialTheme);
   const [view, setView] = useState<"chat" | "task" | "settings">("chat");
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("assistant");
-  const [leftOpen, setLeftOpen] = useState(true);
+  const [leftOpen, setLeftOpen] = useState(() => !isNarrowWorkbench());
+  const [resultReminders, setResultReminders] = useState(() => {
+    try {
+      return window.localStorage.getItem("timo_result_reminders") !== "off";
+    } catch {
+      return true;
+    }
+  });
+  const [composerDrafts, setComposerDrafts] = useState<Record<string, ComposerDraft>>({});
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [sendScrollTrigger, setSendScrollTrigger] = useState(0);
@@ -118,6 +132,7 @@ export function App(): React.JSX.Element {
     contextSummary: null,
     skillsPayload: null,
     tasks: [],
+    results: { count: 0, latest: null },
     inbox: [],
     liveProgress: {},
     chatSteps: {},
@@ -143,14 +158,16 @@ export function App(): React.JSX.Element {
   // user's view when another session (e.g. the Chief-of-Staff delegating) becomes newest.
   const activeSessionRef = useRef<string | null>(null);
   const sessionViewVersion = useRef(0);
+  const resultsVersion = useRef(0);
   const pendingHistory = useRef<{ sessionId: string; version: number } | null>(null);
   const prevConnRef = useRef<WorkbenchState["connection"]>("connecting");
 
   const refresh = async (selectId?: string | null) => {
     const requestedSession = activeSessionRef.current;
     const requestedVersion = sessionViewVersion.current;
+    const requestedResultsVersion = resultsVersion.current;
     try {
-      const [chatRes, tasks, inbox, policy, health, metrics, settingsPayload, skillsPayload, sessionsRes] = await Promise.all([
+      const [chatRes, tasks, inbox, policy, health, metrics, settingsPayload, skillsPayload, sessionsRes, results] = await Promise.all([
         api
           .getChat(200, { sessionId: requestedSession })
           .catch(() => null),
@@ -162,6 +179,7 @@ export function App(): React.JSX.Element {
         api.getSettings().catch(() => null),
         api.getSkills().catch(() => null),
         api.listChatSessions().catch(() => ({ sessions: [] as ChatSessionSummary[], defaultSessionId: null })),
+        api.unreadResults().catch(() => null),
       ]);
       const requestedId = selectId === null ? null : (selectId ?? selectedRef.current);
       const nextId = requestedId && tasks.tasks.some((t) => t.taskId === requestedId) ? requestedId : null;
@@ -185,6 +203,7 @@ export function App(): React.JSX.Element {
         contextSummary: chatRes?.contextSummary ?? previous.contextSummary,
         skillsPayload: skillsPayload ?? previous.skillsPayload,
         tasks: tasks.tasks,
+        results: requestedResultsVersion === resultsVersion.current && results ? results : previous.results,
         inbox: inbox.items,
         policy,
         executors: health.executors ?? previous.executors,
@@ -345,7 +364,10 @@ export function App(): React.JSX.Element {
         return;
       }
       if (event.key === "[") setLeftOpen((open) => !open);
-      if (event.key === "Escape") setPaletteOpen(false);
+      if (event.key === "Escape") {
+        setPaletteOpen(false);
+        if (isNarrowWorkbench()) setLeftOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -371,6 +393,7 @@ export function App(): React.JSX.Element {
   }, [view, state.selectedId, state.activeRunId]);
 
   const openTask = async (taskId: string) => {
+    if (isNarrowWorkbench()) setLeftOpen(false);
     setView("task");
     setState((previous) => ({
       ...previous,
@@ -395,12 +418,25 @@ export function App(): React.JSX.Element {
         activeRunId: runsRes.runs[0] ?? null,
         error: null,
       }));
+      return true;
     } catch (error) {
       if (isNetworkError(error)) {
         setState((previous) => ({ ...previous, connection: "reconnecting" }));
       } else {
         setState((previous) => ({ ...previous, error: describe(error) }));
       }
+      return false;
+    }
+  };
+
+  const markResultRead = async (notificationId: string) => {
+    ++resultsVersion.current;
+    try {
+      const results = await api.markResultRead(notificationId);
+      ++resultsVersion.current;
+      setState((previous) => ({ ...previous, results }));
+    } catch (error) {
+      setState((previous) => ({ ...previous, error: describe(error) }));
     }
   };
 
@@ -600,6 +636,7 @@ export function App(): React.JSX.Element {
   };
 
   const loadSession = async (sessionId: string) => {
+    if (isNarrowWorkbench()) setLeftOpen(false);
     const version = ++sessionViewVersion.current;
     activeSessionRef.current = sessionId;
     setView("chat");
@@ -682,6 +719,11 @@ export function App(): React.JSX.Element {
   const handleDeleteSession = async (sessionId: string) => {
     try {
       const res = await api.deleteChatSession(sessionId);
+      setComposerDrafts((previous) => {
+        const next = { ...previous };
+        delete next[sessionId];
+        return next;
+      });
       const { sessions } = await api.listChatSessions();
       const fallbackId = sessions[0]?.sessionId ?? res.defaultSessionId ?? null;
       setState((previous) => ({
@@ -708,6 +750,8 @@ export function App(): React.JSX.Element {
     }
   };
 
+  const composerKey = state.activeSessionId ?? "new";
+  const latestResult = state.results.latest;
   const shellClass = leftOpen ? "shell" : "shell no-left";
   const isOffline = state.connection === "reconnecting" || state.connection === "closed";
   const streamingMsg = state.messages.find((m) => m.role === "assistant" && m.status === "streaming");
@@ -742,6 +786,15 @@ export function App(): React.JSX.Element {
           defaultRepoPath={state.defaultRepoPath}
           theme={theme}
           onThemeChange={setTheme}
+          resultReminders={resultReminders}
+          onResultRemindersChange={(enabled) => {
+            setResultReminders(enabled);
+            try {
+              window.localStorage.setItem("timo_result_reminders", enabled ? "on" : "off");
+            } catch {
+              // Preference still applies to the current page when storage is unavailable.
+            }
+          }}
           onRefreshProviders={() => refreshProviders(true)}
           onRefreshSkills={async () => {
             const [sp, chatRes] = await Promise.all([api.getSkills(), api.getChat(200)]);
@@ -828,8 +881,9 @@ export function App(): React.JSX.Element {
         />
       ) : (
         <div className={shellClass}>
+          {leftOpen && <button className="sidebar-backdrop" type="button" aria-label="关闭侧栏" onClick={() => setLeftOpen(false)} />}
           {leftOpen && (
-            <aside className="sidebar">
+            <aside id="workbench-sidebar" className="sidebar">
               <Sidebar
                 tasks={state.tasks}
                 inbox={state.inbox}
@@ -914,6 +968,20 @@ export function App(): React.JSX.Element {
               />
             ) : (
               <>
+                {resultReminders && latestResult && (
+                  <section className="result-strip" aria-label="未读结果">
+                    <div className="result-strip-text">
+                      <strong>{state.results.count} 项结果待读</strong>
+                      <span>{latestResult.title}{latestResult.summary ? ` · ${latestResult.summary}` : ""}</span>
+                    </div>
+                    <button type="button" className="btn btn-sm" onClick={async () => {
+                      if (await openTask(latestResult.taskId)) await markResultRead(latestResult.notificationId);
+                    }}>查看结果</button>
+                    <button type="button" className="btn-link" onClick={() => void markResultRead(latestResult.notificationId)}>
+                      标为已读
+                    </button>
+                  </section>
+                )}
                 <Thread
                   key={state.activeSessionId ?? "new"}
                   messages={state.messages}
@@ -938,7 +1006,12 @@ export function App(): React.JSX.Element {
                   onDismissInbox={(taskId, decisionKey) => run(async () => { await api.dismissInbox(taskId, decisionKey); })}
                 />
                 <Composer
-                  disabled={isOffline}
+                  key={composerKey}
+                  draft={composerDrafts[composerKey] ?? EMPTY_COMPOSER_DRAFT}
+                  onDraftChange={(update) => setComposerDrafts((previous) => ({
+                    ...previous, [composerKey]: update(previous[composerKey] ?? EMPTY_COMPOSER_DRAFT),
+                  }))}
+                  disabled={isOffline || !state.activeSessionId}
                   isStreaming={Boolean(streamingMsg)}
                   onStopStreaming={() => {
                     if (streamingMsg) void api.stopChat(streamingMsg.messageId);

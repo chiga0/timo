@@ -33,3 +33,25 @@ test("repeated undelivered notifications of one kind are recorded separately", (
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("unread results consolidate completions by task and can be acknowledged independently of the inbox", () => {
+  const home = mkdtempSync(join(tmpdir(), "timo-results-"));
+  const { service, db } = TaskService.open(defaultConfig({}, home));
+  try {
+    const task = service.createTask({ requestId: "review-1", kind: "review", requestText: "回顾合成材料" });
+    service.completeAssistantChat(task.taskId, "run-1", "合成分析结论。");
+    const store = new TaskStore(db);
+    store.enqueueNotification(task.taskId, "task_completed", {}, "2099-01-01T00:00:00.000Z");
+    const unread = service.unreadResults();
+    assert.equal(unread.count, 1);
+    assert.equal(unread.latest?.taskId, task.taskId);
+    assert.equal(unread.latest?.summary, "合成分析结论。");
+    assert.deepEqual(service.listInbox(), []);
+    service.markResultRead(unread.latest!.notificationId);
+    assert.deepEqual(service.unreadResults(), { count: 0, latest: null });
+    assert.equal(service.getTask(task.taskId).status, "completed");
+  } finally {
+    service.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

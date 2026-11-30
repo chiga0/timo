@@ -287,6 +287,13 @@ export class WorkspaceManager {
     return this.run(["rev-parse", "HEAD"], worktreePath).trim();
   }
 
+  hasCommittedChanges(worktreePath: string, baseSha: string, headSha: string): boolean {
+    if (baseSha === headSha) return false;
+    const baseTree = this.run(["rev-parse", "--verify", `${baseSha}^{tree}`], worktreePath).trim();
+    const headTree = this.run(["rev-parse", "--verify", `${headSha}^{tree}`], worktreePath).trim();
+    return baseTree !== headTree;
+  }
+
   /** Read-only inspection: HEAD, dirty flag, diff summary, untracked files. */
   status(workspace: PreparedWorkspace): RepoStatus[] {
     return workspace.repos.map((repo) => {

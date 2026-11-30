@@ -591,6 +591,34 @@ export class TaskStore {
     return rows.map((row) => ({ kind: row.kind, body: JSON.parse(row.body_json), dedupeKey: row.dedupe_key }));
   }
 
+  unreadCompletionSnapshot(): {
+    count: number;
+    latest: { notificationId: string; taskId: string } | null;
+  } {
+    const row = this.db.prepare(`
+      WITH pending AS (
+        SELECT n.notification_id, n.task_id, n.created_at, n.rowid AS seq,
+          ROW_NUMBER() OVER (PARTITION BY n.task_id ORDER BY n.created_at DESC, n.rowid DESC) AS recency
+        FROM notifications n JOIN tasks t ON t.task_id = n.task_id
+        WHERE n.kind = 'task_completed' AND n.delivered_at IS NULL
+          AND t.status = 'completed' AND t.archived_at IS NULL AND t.kind <> 'assistant_chat'
+      )
+      SELECT notification_id AS notificationId, task_id AS taskId, COUNT(*) OVER () AS count
+      FROM pending WHERE recency = 1 ORDER BY created_at DESC, seq DESC LIMIT 1
+    `).get() as { count: number; notificationId: string; taskId: string } | undefined;
+    return row ? { count: row.count, latest: { notificationId: row.notificationId, taskId: row.taskId } }
+      : { count: 0, latest: null };
+  }
+
+  markCompletionRead(notificationId: string, now: string): void {
+    this.db.prepare(`
+      UPDATE notifications SET delivered_at = ?
+      WHERE kind = 'task_completed' AND delivered_at IS NULL
+        AND task_id = (SELECT task_id FROM notifications WHERE notification_id = ? AND kind = 'task_completed')
+        AND rowid <= (SELECT rowid FROM notifications WHERE notification_id = ?)
+    `).run(now, notificationId, notificationId);
+  }
+
   /** Marks every undelivered notification of a task as delivered. */
   markNotificationsDelivered(taskId: string, now: string): number {
     const result = this.db

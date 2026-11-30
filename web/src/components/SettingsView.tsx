@@ -62,6 +62,8 @@ export function SettingsView(props: {
   defaultRepoPath: string;
   theme: ThemePreference;
   onThemeChange: (theme: ThemePreference) => void;
+  resultReminders: boolean;
+  onResultRemindersChange: (enabled: boolean) => void;
   onRefreshProviders: () => Promise<void>;
   onRefreshSkills: () => Promise<void>;
   onSaveSkill: (input: { id?: string; name: string; description: string; content: string; scope?: string }) => Promise<void>;
@@ -1053,6 +1055,16 @@ export function SettingsView(props: {
                       </button>
                     ))}
                   </div>
+                </div>
+              </section>
+              <section className="card">
+                <header className="card-head">结果提醒</header>
+                <div className="card-body">
+                  <label className="row" style={{ gap: 8 }}>
+                    <input type="checkbox" checked={props.resultReminders}
+                      onChange={(event) => props.onResultRemindersChange(event.target.checked)} />
+                    在主对话显示未读结果
+                  </label>
                 </div>
               </section>
             </>

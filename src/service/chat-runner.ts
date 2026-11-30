@@ -11,7 +11,7 @@ import { ChatSessionNotFoundError, type ChatMessage, type ChatStore, type ChatSt
 import type { TaskService } from "./task-service.js";
 import type { VerificationPlan } from "../verify/pipeline.js";
 import { inspectLocalFolder, resolveValidBaseRef, selectFoldersForRequest } from "../workspace/inspect.js";
-import { newId, toIso } from "../util.js";
+import { newId, sha256Hex, toIso } from "../util.js";
 
 export interface SendChatInput {
   text: string;
@@ -41,6 +41,8 @@ export type SendChatResult =
  *   log diagnosis) delegate a background `Task` via `TaskService` and insert a
  *   single live-updating `task_card` into Main Chat.
  */
+const CHAT_CONCURRENCY = 2;
+
 interface QueuedChatTurn {
   messageId: string;
   sessionId: string;
@@ -241,21 +243,20 @@ export class MainChatRunner {
       readOnlyCwd: readOnlyFolder?.path,
       attachments: resolvedAttachments,
     };
-    if (this.activeTurns.size > 0) {
-      // Queue follow-up messages instead of abruptly aborting an in-flight reply.
-      this.pendingTurns.push(turn);
+    this.pendingTurns.push(turn);
+    const sameSessionBusy = this.hasActiveTurn(sessionId);
+    if (sameSessionBusy || this.activeTurns.size >= CHAT_CONCURRENCY) {
       this.deps.chatBus.publish({
         event: "chat_step",
         data: {
           messageId: assistantMessage.messageId,
           type: "status",
-          summary: "上一条回复仍在生成中，已排队等待紧接着处理…",
+          summary: sameSessionBusy ? "这个会话的上一条回复仍在生成，已排队。" : "助理当前有两个会话在回复，已排队。",
           at: Date.now(),
         },
       });
-    } else {
-      void this.runStreamingTurn(turn);
     }
+    this.drainQueue();
     return { kind: "chat", userMessage, assistantMessage };
   }
 
@@ -317,27 +318,28 @@ export class MainChatRunner {
     return { stopped };
   }
 
+  private hasActiveTurn(sessionId: string): boolean {
+    return [...this.activeTurns.values()].some((turn) => turn.sessionId === sessionId);
+  }
+
   private drainQueue(): void {
-    if (this.activeTurns.size > 0) return;
-    const next = this.pendingTurns.shift();
-    if (next) {
-      void this.runStreamingTurn(next);
+    while (this.activeTurns.size < CHAT_CONCURRENCY) {
+      const nextIndex = this.pendingTurns.findIndex((turn) => !this.hasActiveTurn(turn.sessionId));
+      if (nextIndex < 0) return;
+      const [next] = this.pendingTurns.splice(nextIndex, 1);
+      if (next) void this.runStreamingTurn(next);
     }
   }
 
   private async runStreamingTurn(turn: QueuedChatTurn): Promise<void> {
     const { messageId, sessionId, executorId, model, readOnlyCwd } = turn;
-    if (!this.deps.chatStore.getSession(sessionId)) {
-      this.drainQueue();
-      return;
-    }
+    if (!this.deps.chatStore.getSession(sessionId)) return;
     if (!this.deps.executors || !this.deps.executors.has(executorId)) {
       const updated = this.deps.chatStore.update(messageId, {
         content: `执行器 \`${executorId}\` 不可用，请在设置中检查代理状态或切换其他代理。`,
         status: "error",
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
-      this.drainQueue();
       return;
     }
 
@@ -350,12 +352,11 @@ export class MainChatRunner {
         status: "error",
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
-      this.drainQueue();
       return;
     }
 
     const runId = `chat-${messageId.slice(0, 8)}-${newId().slice(0, 6)}`;
-    const chatCwd = readOnlyCwd || join(this.deps.home, "chat-cwd");
+    const chatCwd = readOnlyCwd || join(this.deps.home, "chat-cwd", sha256Hex(Buffer.from(sessionId)));
     mkdirSync(chatCwd, { recursive: true, mode: 0o700 });
     const chiefToken = this.deps.mcpGateway?.issueChiefToken({ sessionId, executorId, model });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
@@ -402,7 +403,6 @@ export class MainChatRunner {
     stallTimer?.unref?.();
 
     const handleEvent = (event: RunStreamEvent) => {
-      if (activeTurn.cancelled) return;
       if (activeTurn.cancelled) return;
       if (event.type === "error" && event.summary.trim() !== "") {
         const msg = event.summary
@@ -481,7 +481,7 @@ export class MainChatRunner {
         },
         handleEvent,
       );
-      if (!this.activeTurns.has(messageId)) return;
+      if (activeTurn.cancelled) return;
 
       // Chief-of-Staff self-healing: if a long deep-analysis/review turn hit its wall-clock
       // budget right before finishing and the runtime supports native session resume,

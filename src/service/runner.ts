@@ -1041,6 +1041,7 @@ export class TaskRunner {
         taskId,
         briefVersion: view?.briefVersion ?? 1,
         repos: candidateRefs,
+        requireRepoChanges: true,
         workspaces,
         platformVerifier: this.options.platformVerifier,
       });

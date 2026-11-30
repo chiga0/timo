@@ -15,6 +15,22 @@ import { useImeGuard } from "./ime.js";
 const MAX_ATTACHMENTS = 8;
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
+export interface ComposerDraft {
+  text: string;
+  mode: "repo_delivery" | "sse_log";
+  selectedFolderId: string;
+  repoPath: string;
+  baseRef: string;
+  checkCommand: string;
+  attachments: ChatAttachment[];
+  uploadingCount: number;
+}
+
+export const EMPTY_COMPOSER_DRAFT: ComposerDraft = {
+  text: "", mode: "repo_delivery", selectedFolderId: "__auto__", repoPath: "",
+  baseRef: "main", checkCommand: "", attachments: [], uploadingCount: 0,
+};
+
 export type ComposerSubmission =
   | { kind: "sse_log"; text: string; executorId: string }
   | {
@@ -36,6 +52,8 @@ export type ComposerSubmission =
  */
 export function Composer(props: {
   disabled: boolean;
+  draft: ComposerDraft;
+  onDraftChange: (update: (draft: ComposerDraft) => ComposerDraft) => void;
   isStreaming?: boolean;
   onStopStreaming?: () => void;
   defaultRepoPath: string;
@@ -66,16 +84,11 @@ export function Composer(props: {
         }));
   const selectableFolders = folders.filter((f) => f.kind !== "docs");
 
-  const [selectedFolderId, setSelectedFolderId] = useState<string>("__auto__");
-  const [mode, setMode] = useState<"repo_delivery" | "sse_log">("repo_delivery");
+  const { selectedFolderId, mode, text, repoPath, baseRef, checkCommand, attachments, uploadingCount } = props.draft;
+  const patchDraft = (patch: Partial<ComposerDraft>) =>
+    props.onDraftChange((draft) => ({ ...draft, ...patch }));
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [text, setText] = useState("");
-  const [repoPath, setRepoPath] = useState("");
-  const [baseRef, setBaseRef] = useState("main");
-  const [checkCommand, setCheckCommand] = useState("");
-  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
-  const [uploadingCount, setUploadingCount] = useState(0);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -100,13 +113,10 @@ export function Composer(props: {
     if (!props.settings) return;
     if (selectedFolderId !== "__auto__" && selectedFolderId !== "__custom__") {
       const match = selectableFolders.find((f) => f.id === selectedFolderId);
-      if (match) {
-        setRepoPath(match.path);
-        setBaseRef(match.baseRef || "main");
-        setCheckCommand(match.checkCommand || "");
-      } else {
-        setSelectedFolderId("__auto__");
-        setRepoPath("");
+      if (match && match.path !== repoPath) {
+        patchDraft({ repoPath: match.path, baseRef: match.baseRef || "main", checkCommand: match.checkCommand || "" });
+      } else if (!match) {
+        patchDraft({ selectedFolderId: "__auto__", repoPath: "", baseRef: "main", checkCommand: "" });
       }
     }
   }, [props.settings]);
@@ -115,22 +125,18 @@ export function Composer(props: {
   const effectiveModel = modelOverride.trim() || savedModelForExecutor;
 
   const selectFolder = (id: string) => {
-    setSelectedFolderId(id);
     if (id === "__auto__") {
-      setRepoPath("");
-      setCheckCommand("");
+      patchDraft({ selectedFolderId: id, repoPath: "", baseRef: "main", checkCommand: "" });
       return;
     }
     if (id === "__custom__") {
-      setRepoPath(props.defaultRepoPath);
+      patchDraft({ selectedFolderId: id, repoPath: props.defaultRepoPath, baseRef: "main", checkCommand: "" });
       setShowAdvanced(true);
       return;
     }
     const found = selectableFolders.find((f) => f.id === id);
     if (found) {
-      setRepoPath(found.path);
-      setBaseRef(found.baseRef || "main");
-      setCheckCommand(found.checkCommand || "");
+      patchDraft({ selectedFolderId: id, repoPath: found.path, baseRef: found.baseRef || "main", checkCommand: found.checkCommand || "" });
     }
   };
 
@@ -157,7 +163,7 @@ export function Composer(props: {
         setAttachError(`文件「${file.name || "未命名"}」超过 15 MB 上限`);
         continue;
       }
-      setUploadingCount((n) => n + 1);
+      props.onDraftChange((draft) => ({ ...draft, uploadingCount: draft.uploadingCount + 1 }));
       try {
         const dataBase64 = await readFileAsBase64(file);
         const fallbackName = file.name?.trim() || guessClipboardFileName(file.type);
@@ -166,20 +172,21 @@ export function Composer(props: {
           mimeType: file.type || "application/octet-stream",
           dataBase64,
         });
-        setAttachments((prev) => [...prev, saved]);
+        props.onDraftChange((draft) => ({ ...draft, attachments: [...draft.attachments, saved] }));
       } catch (err) {
         setAttachError(`上传失败：${err instanceof Error ? err.message : String(err)}`);
       } finally {
-        setUploadingCount((n) => Math.max(0, n - 1));
+        props.onDraftChange((draft) => ({ ...draft, uploadingCount: Math.max(0, draft.uploadingCount - 1) }));
       }
     }
   };
 
   const removeAttachment = (id: string) => {
-    setAttachments((prev) => prev.filter((a) => a.id !== id));
+    props.onDraftChange((draft) => ({ ...draft, attachments: draft.attachments.filter((attachment) => attachment.id !== id) }));
     void props.onDeleteAttachment?.(id);
   };
 
+  const isExplicitDelivery = mode === "repo_delivery" && selectedFolderId !== "__auto__";
   const canSubmit =
     !props.disabled &&
     uploadingCount === 0 &&
@@ -208,8 +215,7 @@ export function Composer(props: {
     } else {
       props.onSubmit({ kind: "sse_log", text: value, executorId });
     }
-    setText("");
-    setAttachments([]);
+    props.onDraftChange(() => EMPTY_COMPOSER_DRAFT);
     setAttachError(null);
   };
 
@@ -243,7 +249,7 @@ export function Composer(props: {
                 type="button"
                 className="slash-chip"
                 onClick={() => {
-                  setText(`/${skill.id} `);
+                  patchDraft({ text: `/${skill.id} ` });
                   document.getElementById("composer-input")?.focus();
                 }}
               >
@@ -342,7 +348,7 @@ export function Composer(props: {
                   ? "向 Timo 提问、交办事情或查进度…"
                   : "粘贴 SSE 日志或描述需要诊断的问题…"
               }
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => patchDraft({ text: event.target.value })}
               onPaste={(event) => {
                 if (!props.onUploadAttachment || mode !== "repo_delivery") return;
                 const pasted: File[] = [];
@@ -376,7 +382,11 @@ export function Composer(props: {
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey && !ime.isImeEvent(event)) {
                   event.preventDefault();
-                  submit();
+                  if (isExplicitDelivery) {
+                    document.getElementById("composer-submit")?.focus();
+                  } else {
+                    submit();
+                  }
                 }
               }}
             />
@@ -386,10 +396,10 @@ export function Composer(props: {
             <div className="compose-adv">
               <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div className="seg">
-                  <button type="button" className={mode === "repo_delivery" ? "active" : ""} onClick={() => setMode("repo_delivery")}>
+                  <button type="button" className={mode === "repo_delivery" ? "active" : ""} onClick={() => patchDraft({ mode: "repo_delivery" })}>
                     主对话 / 仓库交付
                   </button>
-                  <button type="button" className={mode === "sse_log" ? "active" : ""} onClick={() => setMode("sse_log")}>
+                  <button type="button" className={mode === "sse_log" ? "active" : ""} onClick={() => patchDraft({ mode: "sse_log" })}>
                     日志诊断
                   </button>
                 </div>
@@ -409,8 +419,7 @@ export function Composer(props: {
                       placeholder="/path/to/folder"
                       value={repoPath}
                       onChange={(event) => {
-                        setSelectedFolderId("__custom__");
-                        setRepoPath(event.target.value);
+                        patchDraft({ selectedFolderId: "__custom__", repoPath: event.target.value });
                       }}
                     />
                   </label>
@@ -421,7 +430,7 @@ export function Composer(props: {
                       className="input mono"
                       placeholder="main"
                       value={baseRef}
-                      onChange={(event) => setBaseRef(event.target.value)}
+                      onChange={(event) => patchDraft({ baseRef: event.target.value })}
                     />
                   </label>
                   <label className="field" style={{ gridColumn: "1 / -1" }}>
@@ -431,7 +440,7 @@ export function Composer(props: {
                       className="input mono"
                       placeholder="留空或填写如 npm run typecheck && npm test"
                       value={checkCommand}
-                      onChange={(event) => setCheckCommand(event.target.value)}
+                      onChange={(event) => patchDraft({ checkCommand: event.target.value })}
                     />
                   </label>
                 </div>
@@ -650,11 +659,12 @@ export function Composer(props: {
               ) : (
                 <button
                   type="button"
+                  id="composer-submit"
                   className="btn btn-primary btn-sm"
                   disabled={!canSubmit}
                   onClick={submit}
                 >
-                  发送
+                  {isExplicitDelivery ? "交办仓库任务" : "发送"}
                 </button>
               )}
             </div>
