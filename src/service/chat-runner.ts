@@ -133,48 +133,35 @@ export class MainChatRunner {
     }
 
     const explicitSource = input.sourcePath?.trim() ?? "";
-    const isTimoMgmt = explicitSource === "" && isTimoManagementIntent(text);
-    const matchedFolders = explicitSource || isTimoMgmt ? [] : selectFoldersForRequest(text, settings?.folders ?? []);
-    const wantsRepoDelivery = explicitSource !== "" || (!isTimoMgmt && matchedFolders.length > 0 && hasDeliveryActionIntent(text));
-    if (wantsRepoDelivery) {
-      const repos = explicitSource
-        ? [
-            {
-              sourcePath: explicitSource,
-              baseRef: input.baseRef?.trim() || resolveValidBaseRef(explicitSource),
-              name: explicitSource.replace(/\/+$/, "").split("/").at(-1) || "repo",
-            },
-          ]
-        : matchedFolders.map((f) => ({
-            sourcePath: f.path,
-            baseRef: resolveValidBaseRef(f.path, f.baseRef),
-            name: f.name,
-          }));
+    if (explicitSource !== "") {
+      const repos = [
+        {
+          sourcePath: explicitSource,
+          baseRef: input.baseRef?.trim() || resolveValidBaseRef(explicitSource),
+          name: explicitSource.replace(/\/+$/, "").split("/").at(-1) || "repo",
+        },
+      ];
 
       const checkCmd = input.checkCommand?.trim() ?? "";
-      let verificationPlan: VerificationPlan;
       const humanSignoffFallback = {
         type: "human_signoff" as const,
         name: "confirm-changes",
         prompt: "该仓库未检测到自动化验收命令，请核对改动摘要与 Diff 后确认交付。",
       };
+      let verificationPlan: VerificationPlan;
       if (checkCmd) {
         verificationPlan = {
           version: "web-check-v1",
-          steps: [{ type: "command_check", name: "verify", command: checkCmd, ...(repos.length === 1 ? { repo: repos[0]!.name } : {}) }],
+          steps: [{ type: "command_check", name: "verify", command: checkCmd, repo: repos[0]!.name }],
         };
-      } else if (explicitSource) {
+      } else {
         const detected = inspectLocalFolder(explicitSource).detectedCheckCommand;
         verificationPlan = {
           version: "auto-workspace-v1",
-          steps: detected ? [{ type: "command_check", name: `verify-${repos[0]!.name}`, command: detected, repo: repos[0]!.name }] : [humanSignoffFallback],
+          steps: detected
+            ? [{ type: "command_check", name: `verify-${repos[0]!.name}`, command: detected, repo: repos[0]!.name }]
+            : [humanSignoffFallback],
         };
-      } else {
-        const steps = matchedFolders
-          .map((f) => ({ repo: f.name, cmd: f.checkCommand || inspectLocalFolder(f.path).detectedCheckCommand }))
-          .filter((s): s is { repo: string; cmd: string } => Boolean(s.cmd))
-          .map((s) => ({ type: "command_check" as const, name: `verify-${s.repo}`, command: s.cmd, repo: s.repo }));
-        verificationPlan = { version: "auto-workspace-v1", steps: steps.length > 0 ? steps : [humanSignoffFallback] };
       }
 
       const attachmentSection = this.formatAttachmentsSection(resolvedAttachments);
@@ -201,41 +188,13 @@ export class MainChatRunner {
       return { kind: "task", userMessage, taskCardMessage, taskId: created.taskId };
     }
 
-    // Heavy MR/PR code review URLs or explicit deep async reviews: delegate to a
-    // managed background `review` worker (Task Card + Task Detail + Watchdog, no
-    // artificial wall-clock timeout, Main Chat stays free for concurrent chat).
-    if (!isTimoMgmt && hasHeavyReviewIntent(text)) {
-      const repos = matchedFolders.map((f) => ({
-        sourcePath: f.path,
-        baseRef: resolveValidBaseRef(f.path, f.baseRef),
-        name: f.name,
-      }));
-      const attachmentSection = this.formatAttachmentsSection(resolvedAttachments);
-      const reviewRequestText = attachmentSection ? `${text}\n\n${attachmentSection}` : text;
-      const created = this.deps.service.createTask({
-        requestId: `chat-review-${newId()}`,
-        kind: "review",
-        requestText: reviewRequestText,
-        executorId: chosenExecutor,
-        model: chosenModel,
-        repos,
-      });
-      const taskCardMessage = this.deps.chatStore.append({
-        role: "task_card",
-        content: text,
-        taskId: created.taskId,
-        executorId: chosenExecutor,
-        model: chosenModel ?? null,
-        status: "done",
-      });
-      this.deps.chatBus.publish({ event: "chat_message", data: taskCardMessage });
-      return { kind: "task", userMessage, taskCardMessage, taskId: created.taskId };
-    }
-
-    // Conversational or read-only repo inquiry: stream directly in Main Chat (ZERO tasks created!).
-    // If the user mentioned a single workspace folder for a read-only question
-    // (e.g. "帮我看看 timo 仓库最新进展"), pass that folder as read-only cwd so the
-    // CLI can inspect git log / docs directly and stream the answer in seconds.
+    // All natural-language messages go directly to the Chief-of-Staff LLM (zero brittle
+    // regex intent routing). Chief-of-Staff answers Q&A / inquiries directly in Main Chat,
+    // and semantically delegates engineering edits (`mode: "repo_delivery"`) or heavy MR/PR
+    // code reviews (`mode: "review"`) via the `timo_delegate_task` control-plane tool.
+    // If the message mentions a single registered folder, pass it as read-only cwd so
+    // Chief-of-Staff can inspect docs or git log directly without creating a task.
+    const matchedFolders = selectFoldersForRequest(text, settings?.folders ?? []);
     const readOnlyFolder = matchedFolders.length === 1 ? matchedFolders[0] : undefined;
     const assistantMessage = this.deps.chatStore.append({
       role: "assistant",
@@ -528,8 +487,10 @@ export class MainChatRunner {
     const sections: string[] = [
       "你是 Timo，用户的本地个人研发总助理（Chief of Staff）。",
       "核心行事原则（默认自主推进、少打扰人）：",
-      "- **直接行动，拒绝官僚式反复确认**：当用户已经表达明确意图（如「帮我搞定 / 帮我修复 / 托管 agent 完成 / 确认 / 全部搞定」）且不触及生产发布、合主干或删除数据等 Tier 2 红线时，**直接调用 `timo_delegate_task` 派发后台隔离 worktree 任务**（由后台执行器改代码并自动跑独立验收），不要再抛出“方案 A/B 选哪一个”“兼容策略请确认”之类的多余反问！只有在存在真正无法推断的业务歧义或红线风险时才向用户提问一次。",
-      "- **代码改动走后台任务，禁止在主对话直接改业务仓库**：严禁在主对话直接编辑本地 Git 业务代码文件或创建 commit；需要改代码时，请用 `timo_delegate_task` 派发后台 worktree 任务，让用户在主对话实时看到任务卡进展并在后台自动完成独立验收。",
+      "- **语义分流原则（由你唯一决策，不靠关键字规则）**：\n" +
+        "  1. 普通问答、方案讨论、只读查代码/文档/进度、Skill 管理 → 直接在主对话回答，**不要**创建后台任务；\n" +
+        "  2. 需要修改业务代码、修 Bug、实现新功能、重构、补单测或提 PR/MR（即使用户未点名仓库名，也可结合下方「已注册工作区」语义推断目标仓库）→ 严禁在主对话直接编辑业务文件，请**直接调用 `timo_delegate_task(mode: \"repo_delivery\", repoNames: [...], requestText: ...)`** 派发隔离 worktree 后台任务，再用一句话告知用户已开始执行；\n" +
+        "  3. MR/PR 链接深度代码评审或长耗时跨文件调研 → **直接调用 `timo_delegate_task(mode: \"review\", requestText: ..., repoNames?: [...])`** 托管给后台只读 `review` 执行器，保持主对话畅通。",
       ...(managedSkillsDir
         ? [
             `- **Skill 资产管理可直接就地完成**：当用户要求导入、新建或修正 Timo 统一 Skill 时，优先调用 \`timo_discover_external_skills\` / \`timo_import_skills\` / \`timo_save_skill\`，或直接脱敏维护 \`${managedSkillsDir}/<skill-id>/SKILL.md\`。`,
@@ -682,35 +643,8 @@ export class MainChatRunner {
 }
 
 /**
- * Detects Timo control-plane / Skill management requests (e.g. "你能帮我导入这些 skill 吗？")
- * which MUST be handled directly in Main Chat rather than creating a Git repo worktree task.
- */
-export function isTimoManagementIntent(text: string): boolean {
-  const lowered = text.toLowerCase();
-  const mentionsSkill = /\bskills?\b|技能/.test(lowered);
-  const skillMgmtAction = /(导入|安装|同步|启用|停用|禁用|列出|查看|有哪些|管理|迁移|拷贝|复制|import|install|sync|enable|disable|list)/i.test(
-    lowered,
-  );
-  if (mentionsSkill && skillMgmtAction) return true;
-  if (/(帮我导入|能否导入|可以导入|导入.*skill|导入.*技能)/i.test(lowered)) return true;
-  return false;
-}
-
-/**
- * Detects heavy MR/PR code review requests (with a codereview / pull / merge_requests URL)
- * that should be delegated to a managed background `review` worker so they run
- * asynchronously with Watchdog supervision, collapsible step timelines, and no blocking
- * of Main Chat.
- */
-export function hasHeavyReviewIntent(text: string): boolean {
-  const hasReviewUrl = /https?:\/\/[^\s]+\/(?:codereview|merge_requests|pull|pulls|reviews?)\/\d+/i.test(text);
-  if (hasReviewUrl) return true;
-  return false;
-}
-
-/**
- * Wraps raw executor stderr/exit errors inside a collapsible `<details>` block
- * so Main Chat prose never gets flooded with raw CLI warnings or stack traces.
+ * Wraps raw executor stderr/exit errors inside a collapsible `timo-error-detail`
+ * block so Main Chat prose never gets flooded with raw CLI warnings or stack traces.
  */
 export function formatCollapsedTechError(raw: string): string {
   const cleaned = raw.trim();
@@ -718,31 +652,4 @@ export function formatCollapsedTechError(raw: string): string {
   const clipped = cleaned.length > 1200 ? `${cleaned.slice(0, 1200)}…` : cleaned;
   const escaped = clipped.replace(/```/g, "'''");
   return `\`\`\`timo-error-detail\n${escaped}\n\`\`\``;
-}
-
-/**
- * Distinguishes actionable engineering delivery requests (modify/fix/implement/PR)
- * from read-only repository questions ("帮我看看 timo 最新进展", "timo 里那个优化文档怎么写的？").
- */
-export function hasDeliveryActionIntent(text: string): boolean {
-  const lowered = text.toLowerCase();
-  const hasActionVerb =
-    /(修复|修改|改动|改一下|改下|改掉|实现|开发|新增|添加|加上|补充|补齐|重构|优化|重写|删除|移除|去掉|清理|升级|迁移|接入|集成|提交|发\s*pr|提\s*pr|提\s*mr|写一个|写个|写单测|补单测|修一下|修个|\b(fix|implement|refactor|modify|edit|patch|rewrite|migrate|upgrade|add|create|write|remove|delete|open\s+pr|create\s+mr|commit)\b)/i.test(
-      lowered,
-    );
-  if (!hasActionVerb) return false;
-
-  // Read-only / interrogative questions mentioning words like "优化" or "重构"
-  // (e.g. "timo 里那个优化文档怎么写的？") must stay in Main Chat unless they also
-  // carry an explicit imperative execution trigger.
-  const isReadOnlyQuestion =
-    /(怎么写|是什么|有哪些|为什么|介绍一下|讲解|解释|看一下|看看|查一下|查看|汇总|总结|列出|啥意思|怎么用|怎么实现|原理是什么|\b(how does|what is|why does|explain|describe|show me|list)\b)/i.test(
-      lowered,
-    );
-  const hasExplicitImperative =
-    /(帮我(修|改|重构|优化|实现|写|加|删|清理|迁移|升级|补)|请(修|改|重构|优化|实现|写|加|删|清理|迁移|升级|补)|直接(改|修|做|实现|重构|优化)|提\s*(pr|mr)|发\s*pr|\bplease\s+(fix|implement|refactor|modify|edit|patch|add|create|write|remove|delete)\b)/i.test(
-      lowered,
-    );
-  if (isReadOnlyQuestion && !hasExplicitImperative) return false;
-  return true;
 }

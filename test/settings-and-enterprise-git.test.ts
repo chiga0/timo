@@ -15,7 +15,7 @@ import { inspectLocalFolder, parseGitRemote, scanWorkspaceRoot, selectFoldersFor
 import { RunStreamStore } from "../src/workspace/run-stream.js";
 import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
 import { TaskStore } from "../src/store/tasks.js";
-import { MainChatRunner, formatCollapsedTechError, hasDeliveryActionIntent } from "../src/service/chat-runner.js";
+import { MainChatRunner, formatCollapsedTechError } from "../src/service/chat-runner.js";
 import { WatchdogMonitor } from "../src/watchdog/monitor.js";
 import { ExecutorRegistry, type ExecutionAdapter, type RunStreamEvent, type SpawnRequest, type SpawnResult } from "../src/adapters/execution.js";
 import { WorkspaceManager } from "../src/workspace/manager.js";
@@ -700,15 +700,16 @@ describe("Settings HTTP Routes & Human-Readable Task Titles", () => {
         assert.equal(service.listTasks(50, undefined, { archived: "all" }).length, 0, "casual chat MUST NOT create a task");
         assert.equal(service.listInbox().length, 0, "casual chat MUST NOT create an inbox item");
 
-        // 2b. Read-only repo question stays in Main Chat with cwd set to that repo (ZERO worktree / task created!)
-        const readOnlyRes = chatRunner.send({ text: "帮我看看 demo-app 仓库最新的进展", executorId: "qwen-code" });
+        // 2b. Natural-language repo inquiry (even containing action-like words) ALWAYS goes to
+        // Chief-of-Staff LLM with zero regex hijacking (cwd set to matched repo for read-only inspection).
+        const readOnlyRes = chatRunner.send({ text: "timo 里那个优化文档怎么写的？帮我看看 demo-app 仓库最新的进展", executorId: "qwen-code" });
         assert.equal(readOnlyRes.kind, "chat");
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(spawnCwds.at(-1), repoDir);
-        assert.equal(service.listTasks(50, undefined, { archived: "all" }).length, 0, "read-only repo inquiry MUST NOT create a repo_delivery task");
+        assert.equal(service.listTasks(50, undefined, { archived: "all" }).length, 0, "natural-language chat MUST NOT be hijacked by regex into creating tasks");
 
-        // 3. Explicit delivery intent delegates a background task and appends ONE task_card in Main Chat
-        const workRes = chatRunner.send({ text: "请帮我修复 demo-app 的超时逻辑", executorId: "qwen-code" });
+        // 3. Explicit UI repo selection (`sourcePath` from Composer) delegates a background task and appends ONE task_card
+        const workRes = chatRunner.send({ text: "请帮我修复 demo-app 的超时逻辑", sourcePath: repoDir, executorId: "qwen-code" });
         assert.equal(workRes.kind, "task");
         const listed = service.listTasks(50, undefined, { archived: "all" });
         assert.equal(listed.length, 1);
@@ -727,14 +728,6 @@ describe("Settings HTTP Routes & Human-Readable Task Titles", () => {
         service.close();
       }
     });
-  });
-
-  it("guards read-only interrogative questions from misfiring into repo_delivery tasks", () => {
-    assert.equal(hasDeliveryActionIntent("timo 里那个优化文档怎么写的？"), false);
-    assert.equal(hasDeliveryActionIntent("帮我看看重构后的架构是什么"), false);
-    assert.equal(hasDeliveryActionIntent("介绍一下这个修复方案的原理是什么"), false);
-    assert.equal(hasDeliveryActionIntent("帮我优化 timo 的登录模块"), true);
-    assert.equal(hasDeliveryActionIntent("请修复 demo-app 的超时逻辑"), true);
   });
 
   it("attaches human_signoff verification for repos without auto-detected checkCommand and seals on approval", async () => {
@@ -761,7 +754,7 @@ describe("Settings HTTP Routes & Human-Readable Task Titles", () => {
         const chatBus = new ChatStreamBus();
         const chatRunner = new MainChatRunner({ home, chatStore, chatBus, service, settingsStore });
 
-        const res = chatRunner.send({ text: "请帮我修改 docs-only-repo 的 README.md", executorId: "qwen-code" });
+        const res = chatRunner.send({ text: "请帮我修改 docs-only-repo 的 README.md", sourcePath: docRepo, executorId: "qwen-code" });
         assert.equal(res.kind, "task");
         const created = store.get(res.taskId)!;
         assert.equal(created.verificationPlan?.steps.length, 1);

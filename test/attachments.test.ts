@@ -269,7 +269,7 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
     });
   });
 
-  it("imposes no artificial wall-clock timeout by default and delegates MR/PR review URLs to background review tasks", async () => {
+  it("imposes no artificial wall-clock timeout by default and routes MR/PR review prompts to Chief-of-Staff LLM (zero regex hijacking)", async () => {
     await withTempDir(async (dir) => {
       const cfg = defaultConfig({}, dir);
       assert.equal(cfg.runDeadlineMs, 0, "defaultConfig should not impose an arbitrary 120s kill limit");
@@ -279,6 +279,7 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
       const chatBus = new ChatStreamBus();
 
       let seenTimeoutMs: number | undefined = -1;
+      let lastPrompt = "";
       const fakeAdapter: ExecutionAdapter = {
         id: "no-timeout-exec",
         probe: async () => ({
@@ -289,6 +290,7 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
         }),
         spawn: async (req) => {
           seenTimeoutMs = req.timeoutMs;
+          lastPrompt = req.prompt;
           return { runId: req.runId, externalId: null, status: "succeeded", output: "ok", exitCode: 0 };
         },
         resume: async (runId) => ({ runId, externalId: null, status: "failed", output: "", exitCode: 1 }),
@@ -314,17 +316,16 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(seenTimeoutMs, undefined, "Main Chat should not impose an artificial timeoutMs by default");
 
-        // 2. Heavy MR/PR review URL delegates cleanly to a background managed `review` task
+        // 2. Natural-language MR/PR review URL flows straight to Chief-of-Staff LLM with
+        // semantic delegation guidance (`timo_delegate_task(mode: "review")`), never brittle regex routing.
         const reviewRes = chatRunner.send({
           text: "帮我review: https://code.example.com/org/demo-repo/codereview/31525692",
           executorId: "no-timeout-exec",
         });
-        assert.equal(reviewRes.kind, "task");
-        if (reviewRes.kind === "task") {
-          const detail = service.getTask(reviewRes.taskId);
-          assert.equal(detail.kind, "review");
-          assert.equal(reviewRes.taskCardMessage.role, "task_card");
-        }
+        assert.equal(reviewRes.kind, "chat");
+        await new Promise((r) => setTimeout(r, 40));
+        assert.match(lastPrompt, /timo_delegate_task/);
+        assert.match(lastPrompt, /mode:\s*"review"/);
       } finally {
         service.close();
       }

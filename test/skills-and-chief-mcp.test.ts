@@ -11,7 +11,7 @@ import { TaskService } from "../src/service/task-service.js";
 import { SettingsStore } from "../src/settings.js";
 import { SkillRegistry, parseSkillMarkdown, parseSlashSkillInvocation, selectActiveSkills } from "../src/skills/registry.js";
 import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
-import { MainChatRunner, isTimoManagementIntent } from "../src/service/chat-runner.js";
+import { MainChatRunner } from "../src/service/chat-runner.js";
 import { resolveValidBaseRef, selectFoldersForRequest } from "../src/workspace/inspect.js";
 import { CapabilityMcpGateway } from "../src/gateway/mcp-gateway.js";
 import { registerChiefTools } from "../src/gateway/chief-tools.js";
@@ -375,7 +375,6 @@ describe("Timo Unified Skills, Main Chat Context Engine & Chief-of-Staff MCP", (
       const skillImportPrompt =
         "你能帮我导入吗？\nDataAgent (2) data-agent-skill, data-agent-case-eval\ncloudspec-operation-edit\n可以结合 aliyun-runbook 中规定 skill";
       assert.deepEqual(selectFoldersForRequest(skillImportPrompt, folders), []);
-      assert.equal(isTimoManagementIntent(skillImportPrompt), true);
       // Actual repo reference still matches cleanly
       assert.deepEqual(
         selectFoldersForRequest("请帮我修复 data-agent 里的超时问题", folders).map((f) => f.name),
