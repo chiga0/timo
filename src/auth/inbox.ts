@@ -45,7 +45,7 @@ export class Inbox {
     if (!decisionKey) return false;
     const body = asRecord(event.payload);
     const title = titleFor(decisionKey, event.type);
-    const summary = typeof body.detail === "string" ? body.detail : typeof body.reason === "string" ? body.reason : title;
+    const summary = extractSummary(body, title);
     const action = typeof body.action === "string" && body.action.trim() !== "" ? body.action.trim() : null;
     const options = Array.isArray(body.options) ? body.options.filter((item): item is string => typeof item === "string") : defaultOptions(decisionKey);
     this.upsert({ taskId: event.taskId, decisionKey, title, summary, action, options, now: event.createdAt });
@@ -134,9 +134,28 @@ function titleFor(key: DecisionKey, _type: EventType): string {
   return "需要你的决定";
 }
 
+function extractSummary(body: Record<string, unknown>, fallback: string): string {
+  if (typeof body.detail === "string" && body.detail.trim() !== "") return body.detail.trim();
+  if (typeof body.reason === "string" && body.reason.trim() !== "") return body.reason.trim();
+  if (Array.isArray(body.findings)) {
+    for (const item of body.findings) {
+      if (item && typeof item === "object") {
+        const rec = item as { code?: unknown; detail?: unknown };
+        const detail = typeof rec.detail === "string" ? rec.detail.trim() : "";
+        const code = typeof rec.code === "string" ? rec.code.trim() : "";
+        if (detail) return code ? `${code}: ${detail}` : detail;
+        if (code) return code;
+      }
+    }
+  }
+  if (typeof body.lastError === "string" && body.lastError.trim() !== "") return body.lastError.trim();
+  if (typeof body.error === "string" && body.error.trim() !== "") return body.error.trim();
+  return fallback;
+}
+
 function defaultOptions(key: DecisionKey): string[] {
   if (key === "decision_required") return ["批准", "拒绝"];
-  if (key === "task_blocked_final") return ["重试", "停止"];
+  if (key === "task_blocked_final") return ["查看完整执行流", "重试", "停止"];
   return ["查看交付"];
 }
 

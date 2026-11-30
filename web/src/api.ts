@@ -258,6 +258,9 @@ export interface EfficiencyMetricsSnapshot {
   totalHumanInterruptions: number;
   totalSilentAutoGrants: number;
   inboxTelemetryLeaks: number;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  totalTokens?: number;
   costUsd: number | null;
   costStatus: "measured" | "unknown_unmetered";
 }

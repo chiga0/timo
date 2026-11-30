@@ -17,6 +17,9 @@ import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
 import { TaskStore } from "../src/store/tasks.js";
 import { MainChatRunner, formatCollapsedTechError } from "../src/service/chat-runner.js";
 import { WatchdogMonitor } from "../src/watchdog/monitor.js";
+import { extractTokenUsage } from "../src/service/runner.js";
+import { computeAggregateMetrics } from "../src/metrics/efficiency.js";
+import { Inbox } from "../src/auth/inbox.js";
 import { ExecutorRegistry, type ExecutionAdapter, type RunStreamEvent, type SpawnRequest, type SpawnResult } from "../src/adapters/execution.js";
 import { WorkspaceManager } from "../src/workspace/manager.js";
 import { VerifierRegistry } from "../src/verify/pipeline.js";
@@ -883,5 +886,126 @@ describe("Settings HTTP Routes & Human-Readable Task Titles", () => {
     assert.equal(report.signals.length, 1);
     assert.equal(report.signals[0]?.kind, "soft_deadline");
     assert.match(report.signals[0]?.detail ?? "", /soft budget/);
+  });
+
+  it("Main Chat Watchdog aborts stalled or error-looping turns cleanly without hanging", async () => {
+    await withTempDir(async (dir) => {
+      const home = join(dir, "home");
+      const config = defaultConfig({}, home);
+      const { service, db } = TaskService.open(config);
+      try {
+        const chatStore = new ChatStore(db);
+        const chatBus = new ChatStreamBus();
+        let interruptCalls = 0;
+        let releaseStall: (() => void) | null = null;
+        const fakeAdapter: ExecutionAdapter = {
+          id: "qwen-code",
+          async probe() {
+            return {
+              id: "qwen-code",
+              displayName: "Qwen Code",
+              kind: "cli",
+              available: true,
+              capabilities: { streaming: true, steer: false, resume: false, mcpGateway: false },
+            };
+          },
+          async spawn(req: SpawnRequest, onEvent: (e: RunStreamEvent) => void): Promise<SpawnResult> {
+            if (req.prompt.includes("死循环测试")) {
+              for (let i = 1; i <= 3; i += 1) {
+                onEvent({ seq: i, taskId: req.taskId, runId: req.runId, type: "error", summary: "TOOL_LOOP_ERR: permission denied", at: Date.now() });
+              }
+              return { runId: req.runId, externalId: null, status: "interrupted", exitCode: null, output: "" };
+            }
+            await new Promise<void>((resolve) => {
+              releaseStall = resolve;
+            });
+            return { runId: req.runId, externalId: null, status: "interrupted", exitCode: null, output: "" };
+          },
+          async resume(runId: string) {
+            return { runId, externalId: null, status: "failed", exitCode: 1, output: "" };
+          },
+          async steer() {
+            return { accepted: false };
+          },
+          async interrupt() {
+            interruptCalls += 1;
+            releaseStall?.();
+            return { interrupted: true };
+          },
+        };
+        const registry = new ExecutorRegistry();
+        registry.register(fakeAdapter);
+        await registry.probeAll();
+
+        const chatRunner = new MainChatRunner({
+          home,
+          chatStore,
+          chatBus,
+          service,
+          executors: registry,
+          chatStallThresholdMs: 60,
+          chatMaxSameError: 3,
+        });
+
+        // 1. Stall detection
+        const stallTurn = chatRunner.send({ text: "静默卡死测试", executorId: "qwen-code" });
+        assert.equal(stallTurn.kind, "chat");
+        await new Promise((r) => setTimeout(r, 150));
+        const stallMsg = chatStore.get(stallTurn.assistantMessage.messageId)!;
+        assert.equal(stallMsg.status, "error");
+        assert.match(stallMsg.content, /静默/);
+        assert.ok(interruptCalls >= 1);
+
+        // 2. Repeated error loop detection
+        const loopTurn = chatRunner.send({ text: "死循环测试", executorId: "qwen-code" });
+        assert.equal(loopTurn.kind, "chat");
+        await new Promise((r) => setTimeout(r, 60));
+        const loopMsg = chatStore.get(loopTurn.assistantMessage.messageId)!;
+        assert.equal(loopMsg.status, "error");
+        assert.match(loopMsg.content, /连续 3 次触发相同错误/);
+      } finally {
+        service.close();
+      }
+    });
+  });
+
+  it("failure Inbox cards surface concrete finding root cause + 查看完整执行流 option, and token usage rolls up into metrics", async () => {
+    await withTempDir(async (dir) => {
+      const home = join(dir, "home");
+      const config = defaultConfig({}, home);
+      const { service, db } = TaskService.open(config);
+      const store = new TaskStore(db);
+      try {
+        const inbox = new Inbox(db);
+        const created = service.createTask({ requestId: "audit-p4-p5", kind: "review", requestText: "检查失败摘要与 Token 统计" });
+        inbox.project({
+          taskId: created.taskId,
+          type: "task_failed",
+          payload: { findings: [{ code: "command_failed", detail: "npm test exited with code 1" }] },
+          createdAt: new Date().toISOString(),
+        });
+        const card = inbox.get(created.taskId, "task_blocked_final");
+        assert.ok(card);
+        assert.equal(card.summary, "command_failed: npm test exited with code 1");
+        assert.ok(card.options.includes("查看完整执行流"));
+
+        assert.deepEqual(extractTokenUsage({ usage: { input_tokens: 1200, output_tokens: 350 } }), {
+          inputTokens: 1200,
+          outputTokens: 350,
+        });
+        assert.deepEqual(extractTokenUsage({ prompt_tokens: 400, completion_tokens: 100 }), {
+          inputTokens: 400,
+          outputTokens: 100,
+        });
+        store.setEvidence(created.taskId, "tokenUsage", { inputTokens: 1600, outputTokens: 450, totalTokens: 2050 }, new Date().toISOString());
+        const agg = computeAggregateMetrics(db, store);
+        assert.equal(agg.totalInputTokens, 1600);
+        assert.equal(agg.totalOutputTokens, 450);
+        assert.equal(agg.totalTokens, 2050);
+        assert.equal(agg.costStatus, "unknown_unmetered");
+      } finally {
+        service.close();
+      }
+    });
   });
 });

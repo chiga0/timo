@@ -31,6 +31,10 @@ export interface TaskEfficiencyMetrics {
   watchdogAutoRecovered: number;
   /** Number of process-telemetry items leaked to Inbox (invariant: always 0). */
   inboxTelemetryLeaks: number;
+  /** Token usage captured from executor JSONL streams (null when runtime did not report usage). */
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
   /** Cost metering discipline: unknown costs are explicitly labelled, never 0. */
   costUsd: number | null;
   costStatus: "measured" | "unknown_unmetered";
@@ -55,6 +59,9 @@ export interface AggregateEfficiencyMetrics {
   totalWatchdogSignals: number;
   totalWatchdogAutoRecovered: number;
   inboxTelemetryLeaks: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTokens: number;
   costUsd: number | null;
   costStatus: "measured" | "unknown_unmetered";
   tasks: TaskEfficiencyMetrics[];
@@ -125,6 +132,15 @@ export function computeTaskMetrics(db: Database, store: TaskStore, taskId: strin
 
   const measuredCost = store.getEvidence<number>(taskId, "measuredCostUsd");
   const hasMeasuredCost = typeof measuredCost === "number" && Number.isFinite(measuredCost);
+  const tokenUsage = store.getEvidence<{ inputTokens?: number; outputTokens?: number; totalTokens?: number }>(taskId, "tokenUsage");
+  const inputTokens = typeof tokenUsage?.inputTokens === "number" && Number.isFinite(tokenUsage.inputTokens) ? tokenUsage.inputTokens : null;
+  const outputTokens = typeof tokenUsage?.outputTokens === "number" && Number.isFinite(tokenUsage.outputTokens) ? tokenUsage.outputTokens : null;
+  const totalTokens =
+    typeof tokenUsage?.totalTokens === "number" && Number.isFinite(tokenUsage.totalTokens)
+      ? tokenUsage.totalTokens
+      : inputTokens !== null || outputTokens !== null
+        ? (inputTokens ?? 0) + (outputTokens ?? 0)
+        : null;
 
   return {
     taskId,
@@ -141,6 +157,9 @@ export function computeTaskMetrics(db: Database, store: TaskStore, taskId: strin
     watchdogSignals,
     watchdogAutoRecovered,
     inboxTelemetryLeaks,
+    inputTokens,
+    outputTokens,
+    totalTokens,
     costUsd: hasMeasuredCost ? measuredCost : null,
     costStatus: hasMeasuredCost ? "measured" : "unknown_unmetered",
   };
@@ -186,6 +205,9 @@ export function computeAggregateMetrics(db: Database, store: TaskStore, limit = 
     totalWatchdogSignals: tasks.reduce((sum, t) => sum + t.watchdogSignals, 0),
     totalWatchdogAutoRecovered: tasks.reduce((sum, t) => sum + t.watchdogAutoRecovered, 0),
     inboxTelemetryLeaks: tasks.reduce((sum, t) => sum + t.inboxTelemetryLeaks, 0),
+    totalInputTokens: tasks.reduce((sum, t) => sum + (t.inputTokens ?? 0), 0),
+    totalOutputTokens: tasks.reduce((sum, t) => sum + (t.outputTokens ?? 0), 0),
+    totalTokens: tasks.reduce((sum, t) => sum + (t.totalTokens ?? 0), 0),
     costUsd,
     costStatus: allMeasured ? "measured" : "unknown_unmetered",
     tasks,

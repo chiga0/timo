@@ -64,6 +64,10 @@ export class MainChatRunner {
       mcpGateway?: CapabilityMcpGateway;
       /** Optional per-turn wall-clock timeout in ms for Main Chat; undefined = unlimited (recommended). */
       chatTimeoutMs?: number;
+      /** First-level Watchdog silence threshold for Main Chat turns (default 4 min; 0 disables). */
+      chatStallThresholdMs?: number;
+      /** Consecutive identical error fingerprints that trigger loop abort (default 3; 0 disables). */
+      chatMaxSameError?: number;
       log?: (line: string) => void;
     },
   ) {
@@ -317,10 +321,41 @@ export class MainChatRunner {
     const prompt = this.buildChatPrompt(userText, messageId, readOnlyCwd, { hasNativeMcp, hasHttpBridge }, attachments);
 
     this.activeTurns.set(messageId, { executorId: adapter.id, runId });
+    let activeRunId = runId;
     let accumulated = "";
     let firstStructuredError = "";
     let lastError = "";
     let lastPersistAt = 0;
+    let lastActivityAt = Date.now();
+    const recentErrors: string[] = [];
+    let watchdogAbortReason: string | null = null;
+
+    const stallThresholdMs = this.deps.chatStallThresholdMs ?? 4 * 60 * 1000;
+    const maxSameError = this.deps.chatMaxSameError ?? 3;
+
+    const triggerWatchdogAbort = (kind: "stall" | "loop", reason: string) => {
+      if (watchdogAbortReason) return;
+      watchdogAbortReason = reason;
+      this.deps.log?.(`chat watchdog ${kind} on ${messageId}: ${reason}`);
+      this.deps.chatBus.publish({
+        event: "chat_step",
+        data: { messageId, type: "status", summary: `Watchdog 介入（${kind}）：${reason}`, at: Date.now() },
+      });
+      void adapter.interrupt(activeRunId).catch(() => {});
+    };
+
+    const stallTimer =
+      stallThresholdMs > 0
+        ? setInterval(() => {
+            if (!this.activeTurns.has(messageId) || watchdogAbortReason) return;
+            const silenceMs = Date.now() - lastActivityAt;
+            if (silenceMs > stallThresholdMs) {
+              const sec = Math.max(1, Math.round(silenceMs / 1000));
+              triggerWatchdogAbort("stall", `执行器已静默 ${sec}s 无任何输出，已自动中止以防主对话卡死。`);
+            }
+          }, Math.min(15_000, Math.max(25, Math.floor(stallThresholdMs / 2))))
+        : null;
+    stallTimer?.unref?.();
 
     const handleEvent = (event: RunStreamEvent) => {
       if (!this.activeTurns.has(messageId)) return;
@@ -333,8 +368,19 @@ export class MainChatRunner {
         if (!firstStructuredError && !/^Reading additional input from stdin/i.test(msg)) {
           firstStructuredError = msg;
         }
+        if (maxSameError > 0) {
+          const fp = msg.slice(0, 120);
+          recentErrors.push(fp);
+          if (recentErrors.length >= maxSameError) {
+            const tail = recentErrors.slice(-maxSameError);
+            if (tail.every((item) => item === fp)) {
+              triggerWatchdogAbort("loop", `执行器连续 ${maxSameError} 次触发相同错误，已自动中止避免空转。`);
+            }
+          }
+        }
         return;
       }
+      lastActivityAt = Date.now();
       if (event.type === "tool_call" || event.type === "patch") {
         const summary = event.summary.trim();
         if (summary) {
@@ -413,6 +459,8 @@ export class MainChatRunner {
         firstStructuredError = "";
         lastError = "";
         const resumeRunId = `${runId}-resume`;
+        activeRunId = resumeRunId;
+        lastActivityAt = Date.now();
         this.activeTurns.set(messageId, { executorId: adapter.id, runId: resumeRunId });
         const beforeResumeLen = accumulated.length;
         if (accumulated.trim() !== "") {
@@ -431,6 +479,15 @@ export class MainChatRunner {
       }
 
       const errDetail = firstStructuredError || lastError;
+      if (watchdogAbortReason) {
+        const techBlock = formatCollapsedTechError(errDetail);
+        const content = accumulated.trim()
+          ? `${accumulated.trim()}\n\n> 生成中断：${watchdogAbortReason}可点击下方「接着继续完成」或「重新执行」。${techBlock ? `\n\n${techBlock}` : ""}`
+          : `${watchdogAbortReason}可点击下方「重新执行」或切换其他模型或执行器后重试。${techBlock ? `\n\n${techBlock}` : ""}`;
+        const updated = this.deps.chatStore.update(messageId, { content, status: "error" });
+        if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
+        return;
+      }
       if (result.status !== "succeeded" && result.status !== "interrupted") {
         this.deps.log?.(`chat turn ${result.status} (${adapter.id}, ${messageId}): ${errDetail || `exit=${result.exitCode}`}`);
       }
@@ -462,6 +519,7 @@ export class MainChatRunner {
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
     } finally {
+      if (stallTimer) clearInterval(stallTimer);
       if (chiefToken) this.deps.mcpGateway?.revokeChief(chiefToken.nonce);
       this.activeTurns.delete(messageId);
       this.drainQueue();

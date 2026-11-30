@@ -474,7 +474,7 @@ function InlineTaskCard(props: {
           </>
         )}
         <button type="button" className="btn-link" style={{ marginLeft: "auto" }} onClick={props.onOpen}>
-          查看详情 →
+          {status === "failed" || blocked ? "查看完整执行流 →" : "查看详情 →"}
         </button>
       </div>
     </article>

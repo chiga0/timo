@@ -921,6 +921,22 @@ export class TaskRunner {
             store.setEvidence(taskId, "changedFiles", merged, eventIso);
           }
         }
+        const usage = extractTokenUsage(event.data);
+        if (usage) {
+          const prev = store.getEvidence<{ inputTokens: number; outputTokens: number; totalTokens: number }>(taskId, "tokenUsage") ?? {
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+          };
+          const nextInput = prev.inputTokens + usage.inputTokens;
+          const nextOutput = prev.outputTokens + usage.outputTokens;
+          store.setEvidence(
+            taskId,
+            "tokenUsage",
+            { inputTokens: nextInput, outputTokens: nextOutput, totalTokens: nextInput + nextOutput },
+            eventIso,
+          );
+        }
       };
 
       let spawnResult;
@@ -1383,6 +1399,26 @@ export function extractJsonObject(text: string | undefined): unknown {
   const last = text.lastIndexOf("}");
   if (first === -1 || last <= first) return undefined;
   return tryParse(text.slice(first, last + 1));
+}
+
+/**
+ * Extracts normalized input/output token counts from executor stream event data
+ * (supports Qwen `{ usage: { input_tokens, output_tokens } }`, OpenAI `prompt_tokens`/`completion_tokens`,
+ * and Codex flat `{ input_tokens, output_tokens }`).
+ */
+export function extractTokenUsage(data: unknown): { inputTokens: number; outputTokens: number } | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const obj = data as Record<string, unknown>;
+  const src =
+    obj.usage && typeof obj.usage === "object" && !Array.isArray(obj.usage)
+      ? (obj.usage as Record<string, unknown>)
+      : obj;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const input = num(src.input_tokens) ?? num(src.prompt_tokens) ?? num(src.inputTokens);
+  const output = num(src.output_tokens) ?? num(src.completion_tokens) ?? num(src.outputTokens);
+  if (input === null && output === null) return null;
+  if ((input ?? 0) === 0 && (output ?? 0) === 0) return null;
+  return { inputTokens: input ?? 0, outputTokens: output ?? 0 };
 }
 
 function tryParse(text: string | undefined): unknown {
