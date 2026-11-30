@@ -30,7 +30,8 @@ import {
   type VerificationFinding,
   type VerificationPlan,
 } from "../verify/pipeline.js";
-import { buildHandoffCapsule, serializeHandoffCapsule, type HandoffCapsule } from "../workspace/handoff.js";
+import type { HandoffCapsule } from "../workspace/handoff.js";
+import { executeHandoffTask } from "./task-handoff.js";
 import type { WorkspaceManager } from "../workspace/manager.js";
 import { computeAggregateMetrics, computeTaskMetrics, type AggregateEfficiencyMetrics, type TaskEfficiencyMetrics } from "../metrics/efficiency.js";
 import { basename } from "node:path";
@@ -462,11 +463,11 @@ export class TaskService {
         ? {
             goal: requestText,
             must: [
-              "深入只读审查目标 MR/PR 或代码库，基于真实代码和事实输出结构化 Markdown 评审报告",
-              "优先指出真实缺陷、并发/回归风险、边界问题与可落地修改建议",
+              "围绕任务目标开展只读分析，基于实际可用的资料输出结构化 Markdown 结论",
+              "给出结论和可核对的依据，明确未验证事项与资料缺口",
             ],
             mustNot: [
-              "禁止修改、提交或污染原仓库工作目录",
+              "禁止修改源资料、原工作目录或通过外部服务写入",
               "禁止写入、修改或临时改动用户主目录文件（如 ~/.timo、~/.codex、~/.qwen、~/.claude 等）",
               "禁止生产发布（deploy_prod）",
             ],
@@ -1529,129 +1530,21 @@ export class TaskService {
     toExecutor: string;
     capsule: HandoffCapsule;
   }> {
-    const view = this.store.view(taskId);
-    if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    if (isTerminal(view.task.status) || view.task.status === "stopping") {
-      throw new TaskConflictError("task_terminated", `task ${taskId} is ${view.task.status} and cannot be handed off`);
-    }
-    const toExecutor = input.toExecutor.trim();
-    if (!toExecutor) throw new InvalidInputError("toExecutor is required");
-
-    const fromGeneration = view.execution?.generation ?? 1;
-    const toGeneration = fromGeneration + 1;
-    const fromExecutor = view.task.executorId ?? view.execution?.providerInstanceId ?? "unknown";
-    const now = toIso(this.now());
-
-    // 1. Immediately revoke g1 Fencing Token BEFORE interrupting/migrating so no
-    //    zombie g1 writer can sneak an external call through the gateway.
-    input.mcpGateway?.revoke(taskId, fromGeneration);
-    if (input.interruptActive) {
-      await input.interruptActive(taskId);
-    }
-
-    // 2. Freeze g1 snapshot and materialize isolated g2 worktree(s).
-    const snapshot = input.workspaces.handoff(taskId, fromGeneration, toGeneration);
-
-    // 3. Compute exact remaining budget across the whole task tree (never reset!).
-    const totalAttemptsLimit = this.loadedPolicy.policy.budget.maxAttempts;
-    const attemptsUsed = this.store.getEvidence<number>(taskId, "attemptsUsed") ?? view.runs.length;
-    const remainingAttempts = Math.max(0, totalAttemptsLimit - attemptsUsed);
-
-    const existingOperations = this.store
-      .listOperations(taskId)
-      .filter((op) => op.kind !== "dispatch")
-      .map((op) => {
-        const receipt = (op.receipt && typeof op.receipt === "object" ? (op.receipt as Record<string, unknown>) : null);
-        const externalIds: Record<string, string | number> = {};
-        if (receipt && typeof receipt.mrId === "string") externalIds.mrId = receipt.mrId;
-        if (receipt && typeof receipt.headSha === "string") externalIds.headSha = receipt.headSha;
-        return {
-          id: op.operationId,
-          kind: op.kind,
-          status: op.status,
-          ...(Object.keys(externalIds).length > 0 ? { externalIds } : {}),
-          ...(op.operationKey ? { detail: op.operationKey } : {}),
-        };
-      });
-
-    const lastVerificationFailure =
-      view.verification && view.verification.result !== "accepted"
-        ? {
-            result: view.verification.result,
-            verifierVersion: view.verification.verifierVersion,
-            createdAt: view.verification.createdAt,
-            findings: view.verification.findings.map((f) => ({ code: f.code, detail: f.detail })),
-            summary: view.verification.findings.map((f) => `${f.code}: ${f.detail}`).join("; "),
-          }
-        : null;
-
-    const capsule = buildHandoffCapsule({
-      taskId,
-      fromGeneration,
-      toGeneration,
-      fromExecutor,
-      toExecutor,
-      briefVersion: view.briefVersion,
-      goal: view.brief.goal,
-      must: view.brief.must,
-      mustNot: view.brief.mustNot,
-      remainingAttempts,
-      grants: view.grants,
-      repos: snapshot.repos,
-      existingOperations,
-      lastVerificationFailure,
-      frozenAt: snapshot.frozenAt,
-    });
-
-    // 4. Advance generation atomically, update repo worktree paths to g2, reset
-    //    dispatch operation so runner dispatches g2, and persist capsule.
-    const nextRepos = view.task.repos.map((repo) => {
-      const migrated = snapshot.repos.find((r) => r.name === repo.name);
-      if (!migrated) return repo;
-      return {
-        ...repo,
-        baseSha: migrated.baseSha,
-        headSha: migrated.headSha,
-        worktreePath: migrated.worktreePath,
-        branch: migrated.branch,
-      };
-    });
-
-    this.writer.commit({
-      taskId,
-      type: "run_observed",
-      payload: {
-        handoff: {
-          fromGeneration,
-          toGeneration,
-          fromExecutor,
-          toExecutor,
-          remainingAttempts,
-          reason: input.reason ?? "executor_switch",
+    return executeHandoffTask(
+      {
+        store: this.store,
+        writer: this.writer,
+        policy: this.loadedPolicy.policy,
+        now: this.now,
+        errors: {
+          notFound: (msg) => new TaskNotFoundError(msg),
+          conflict: (code, msg) => new TaskConflictError(code, msg),
+          invalidInput: (msg) => new InvalidInputError(msg),
         },
       },
-      options: {
-        idempotencyKey: `handoff:g${fromGeneration}->g${toGeneration}`,
-        now,
-        enqueue: [{ kind: JOB_DISPATCH, dedupeKey: `handoff:g${toGeneration}`, runAfter: now }],
-      },
-      project: () => {
-        this.store.advanceExecutionGeneration(taskId, {
-          environment: toExecutor,
-          providerInstanceId: toExecutor,
-          model: input.model ?? view.execution?.model ?? "default",
-          now,
-        });
-        this.store.setRepos(taskId, nextRepos, now);
-        this.store.setEvidence(taskId, `handoffCapsule:g${toGeneration}`, capsule, now);
-        this.store.setEvidence(taskId, "latestHandoffCapsule", serializeHandoffCapsule(capsule), now);
-        this.store.setEvidence(taskId, "attemptsUsed", attemptsUsed, now);
-        this.store.setOperationStatus(`${taskId}:dispatch`, "pending", { handedOffTo: toGeneration }, now);
-        this.store.setStatus(taskId, "waiting", "retrying", now);
-      },
-    });
-
-    return { taskId, fromGeneration, toGeneration, fromExecutor, toExecutor, capsule };
+      taskId,
+      input,
+    );
   }
 
   private audit(

@@ -254,9 +254,10 @@ export class PiAdapter implements ExecutionAdapter {
         }
       }
       const text = texts.join("\n").trim();
+      const usage = message?.usage ?? record.usage;
       if (text !== "") {
         if (role === "assistant") {
-          events.push({ type: "thinking", summary: text, data: { fullText: text } });
+          events.push({ type: "thinking", summary: text, data: { fullText: text, ...(usage ? { usage } : {}) } });
         } else if (role === "toolResult" || role === "tool") {
           events.push({ type: "tool_result", summary: text, data: { fullText: text } });
         } else if (role !== "user") {

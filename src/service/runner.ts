@@ -19,7 +19,6 @@ import { WatchdogTriageEngine } from "../watchdog/triage.js";
 import type { RunStreamStore } from "../workspace/run-stream.js";
 import { ExecutorUnavailableError, type ExecutorRegistry, type RunStreamEvent } from "../adapters/execution.js";
 import { WorkspaceError, type PreparedWorkspace, type WorkspaceManager } from "../workspace/manager.js";
-import { serializeHandoffCapsule, type HandoffCapsule } from "../workspace/handoff.js";
 import {
   VerifierRegistry,
   formatRepairFeedback,
@@ -28,8 +27,10 @@ import {
 } from "../verify/pipeline.js";
 import type { RepoDeliveryState } from "../config.js";
 import type { SettingsStore } from "../settings.js";
-import { assembleTaskContext, formatAssembledContext } from "../knowledge/context.js";
 import type { SkillRegistry } from "../skills/registry.js";
+import { buildNativeAdapterPrompt, extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
+
+export { extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 
 const NON_RUNNABLE_WAIT_REASONS: ReadonlySet<string> = new Set([
   "needs_human_decision",
@@ -994,6 +995,10 @@ export class TaskRunner {
 
       // Zero-commit conversational or deep read-only review/audit background task.
       if (task.kind === "assistant_chat" || task.kind === "review") {
+        if (task.kind === "review" && !spawnResult.output?.trim()) {
+          this.commitFailure(taskId, { reason: "missing_report", detail: "执行器已退出，但未返回只读分析报告" });
+          return;
+        }
         service.completeAssistantChat(taskId, runId, spawnResult.output ?? "", generation);
         return;
       }
@@ -1124,88 +1129,16 @@ export class TaskRunner {
   }
 
   private buildAdapterPrompt(taskId: string, workspace: PreparedWorkspace | null, generation = 1, reviewTmpDir?: string): string {
-    const view = this.options.store.view(taskId);
-    if (!view) return "";
-    if (view.task.kind === "sse_log") {
-      const input = this.options.artifacts.get(view.task.artifactPath);
-      return buildPrompt({
-        taskId,
-        digest: view.task.inputDigest,
-        logText: input ? new TextDecoder().decode(input) : "",
-      });
-    }
-    if (view.task.kind === "assistant_chat" || view.task.kind === "review") {
-      const settings = this.options.settingsStore?.load();
-      const skills = this.options.skillRegistry?.list(settings);
-      const repoPaths = view.task.repos.map((r) => r.sourcePath);
-      const repoNames = view.task.repos.map((r) => r.name);
-      const settingsBlock = settings
-        ? formatAssembledContext(
-            assembleTaskContext(settings, repoPaths, {
-              skills,
-              target: view.task.kind === "review" ? "task" : "chat",
-              repoNames,
-            }),
-          )
-        : "";
-      if (view.task.kind === "review") {
-        return [
-          settingsBlock,
-          `Review Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
-          `Goal: ${view.brief.goal}`,
-          `Must:\n${view.brief.must.map((m) => `- ${m}`).join("\n")}`,
-          `Must Not:\n${view.brief.mustNot.map((m) => `- ${m}`).join("\n")}`,
-          repoPaths.length > 0 ? `Read-only Context Repos:\n${view.task.repos.map((r) => `- ${r.name}: ${r.sourcePath}`).join("\n")}` : "",
-          reviewTmpDir
-            ? `Scratch Directory ($TMPDIR): ${reviewTmpDir} — place any temporary git clone, worktree, or scratch files inside $TMPDIR; Timo automatically cleans up this directory when the task finishes.`
-            : "",
-          "Headless Execution Rule: You are running in a non-interactive background worker. NEVER call interactive prompting tools such as ask_user_question. Perform a read-only review and output the complete structured Markdown report directly; do NOT post comments, approve, or merge the remote MR — if remote MR actions are recommended, list them at the end of the report for the user to confirm.",
-          "Hard Safety Boundary: This is a read-only review/investigation task. NEVER modify or commit changes to any existing local repository checkout or user home directory. Output a clear, thorough, well-structured Markdown report in the user's language.",
-        ]
-          .filter(Boolean)
-          .join("\n\n");
-      }
-      return [
-        settingsBlock,
-        `User Request: ${view.brief.goal}`,
-        "Respond directly, concisely, and helpfully in the user's language. Do NOT modify any local repositories unless explicitly asked; you may use MCP workspace tools if the user asks to inspect or register folders.",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-    }
-    const repoLines = (workspace?.repos ?? []).map(
-      (repo) => `- ${repo.name}: path=${repo.worktreePath} branch=${repo.branch} baseRef=${repo.baseRef} baseSha=${repo.baseSha}`,
-    );
-    const capsule =
-      generation > 1 ? this.options.store.getEvidence<HandoffCapsule>(taskId, `handoffCapsule:g${generation}`) : undefined;
-    const capsuleBlock = capsule
-      ? `[Handoff Capsule g${capsule.fromGeneration} -> g${capsule.toGeneration} (${capsule.fromExecutor} -> ${capsule.toExecutor})]\n${serializeHandoffCapsule(capsule)}`
-      : "";
-    const settings = this.options.settingsStore?.load();
-    const skills = this.options.skillRegistry?.list(settings);
-    const settingsBlock = settings
-      ? formatAssembledContext(
-          assembleTaskContext(
-            settings,
-            view.task.repos.map((r) => r.sourcePath),
-            { skills, target: "task", repoNames: view.task.repos.map((r) => r.name) },
-          ),
-        )
-      : "";
-    return [
-      settingsBlock,
-      `Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
-      `Goal: ${view.brief.goal}`,
-      `Must:\n${view.brief.must.map((m) => `- ${m}`).join("\n")}`,
-      `Must Not:\n${view.brief.mustNot.map((m) => `- ${m}`).join("\n")}`,
-      repoLines.length > 0 ? `Worktrees:\n${repoLines.join("\n")}` : "",
-      capsuleBlock,
-      "Headless Execution Rule: You are running in a non-interactive background worker. NEVER call interactive prompting tools such as ask_user_question; make sound engineering decisions within the brief and commit cleanly.",
-      "Hard Safety Boundary: NEVER write, edit, or temporarily mutate any file outside the assigned worktree(s) above (never touch ~/.timo, ~/.codex, ~/.qwen, ~/.claude, or the original repo checkout). Use ephemeral mkdtemp directories for all tests and verification. Never introduce internal/non-public platform codenames, personal absolute paths, or real credentials into source, tests, or docs.",
-      "Commit your changes cleanly inside each modified worktree before finishing.",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
+    return buildNativeAdapterPrompt({
+      store: this.options.store,
+      artifacts: this.options.artifacts,
+      settingsStore: this.options.settingsStore,
+      skillRegistry: this.options.skillRegistry,
+      taskId,
+      workspace,
+      generation,
+      reviewTmpDir,
+    });
   }
 
   /**
@@ -1385,48 +1318,5 @@ export class TaskRunner {
     store.setEvidence(taskId, "dispatchFailures", count, toIso(new Date()));
     const policy = this.options.retryPolicy ?? DEFAULT_RETRY_POLICY;
     return Math.min(policy.maxDelayMs, this.options.pollIntervalMs * 4 * 2 ** Math.min(count - 1, 6));
-  }
-}
-
-export function extractJsonObject(text: string | undefined): unknown {
-  if (!text) return undefined;
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/g;
-  for (const match of text.matchAll(fenced)) {
-    const parsed = tryParse(match[1]);
-    if (parsed !== undefined) return parsed;
-  }
-  const first = text.indexOf("{");
-  const last = text.lastIndexOf("}");
-  if (first === -1 || last <= first) return undefined;
-  return tryParse(text.slice(first, last + 1));
-}
-
-/**
- * Extracts normalized input/output token counts from executor stream event data
- * (supports Qwen `{ usage: { input_tokens, output_tokens } }`, OpenAI `prompt_tokens`/`completion_tokens`,
- * and Codex flat `{ input_tokens, output_tokens }`).
- */
-export function extractTokenUsage(data: unknown): { inputTokens: number; outputTokens: number } | null {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  const obj = data as Record<string, unknown>;
-  const src =
-    obj.usage && typeof obj.usage === "object" && !Array.isArray(obj.usage)
-      ? (obj.usage as Record<string, unknown>)
-      : obj;
-  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
-  const input = num(src.input_tokens) ?? num(src.prompt_tokens) ?? num(src.inputTokens);
-  const output = num(src.output_tokens) ?? num(src.completion_tokens) ?? num(src.outputTokens);
-  if (input === null && output === null) return null;
-  if ((input ?? 0) === 0 && (output ?? 0) === 0) return null;
-  return { inputTokens: input ?? 0, outputTokens: output ?? 0 };
-}
-
-function tryParse(text: string | undefined): unknown {
-  if (!text) return undefined;
-  try {
-    const value = JSON.parse(text);
-    return typeof value === "object" && value !== null ? value : undefined;
-  } catch {
-    return undefined;
   }
 }

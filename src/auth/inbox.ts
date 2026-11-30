@@ -138,13 +138,14 @@ function extractSummary(body: Record<string, unknown>, fallback: string): string
   if (typeof body.detail === "string" && body.detail.trim() !== "") return body.detail.trim();
   if (typeof body.reason === "string" && body.reason.trim() !== "") return body.reason.trim();
   if (Array.isArray(body.findings)) {
+    const total = body.findings.length;
     for (const item of body.findings) {
       if (item && typeof item === "object") {
         const rec = item as { code?: unknown; detail?: unknown };
         const detail = typeof rec.detail === "string" ? rec.detail.trim() : "";
         const code = typeof rec.code === "string" ? rec.code.trim() : "";
-        if (detail) return code ? `${code}: ${detail}` : detail;
-        if (code) return code;
+        const first = detail ? (code ? `${code}: ${detail}` : detail) : code;
+        if (first) return total > 1 ? `${first}（共 ${total} 项）` : first;
       }
     }
   }
