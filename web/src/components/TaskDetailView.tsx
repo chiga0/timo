@@ -497,14 +497,23 @@ export function TaskDetailView(props: {
 
                   {!isTerminal && (
                     <div className="task-steer-bar">
-                      <input
-                        className="input"
+                      <textarea
+                        rows={1}
+                        name="timo_task_steer"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        data-1p-ignore="true"
+                        data-lpignore="true"
+                        data-bwignore="true"
+                        data-form-type="other"
+                        className="input task-steer-input"
                         placeholder="向当前运行中的任务发送纠偏指令（Enter 发送）…"
                         value={steerText}
                         onChange={(event) => setSteerText(event.target.value)}
                         {...ime.compositionProps}
                         onKeyDown={(event) => {
-                          if (event.key === "Enter" && !ime.isImeEvent(event) && steerText.trim() !== "") {
+                          if (event.key === "Enter" && !event.shiftKey && !ime.isImeEvent(event) && steerText.trim() !== "") {
                             event.preventDefault();
                             submitSteer();
                           }

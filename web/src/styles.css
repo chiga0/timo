@@ -2901,6 +2901,14 @@ button {
   }
 }
 
+.task-steer-input {
+  resize: none;
+  min-height: 34px;
+  max-height: 84px;
+  line-height: 1.45;
+  overflow-y: auto;
+}
+
 .md-tech-detail {
   margin: 8px 0 4px;
   border: 1px solid var(--border);

@@ -505,6 +505,8 @@ export class QwenCodeAdapter implements ExecutionAdapter {
 function sanitizeQwenStderr(raw: string): string {
   return raw
     .replace(/Warning:\s*running headless with --yolo[\s\S]*?silence this notice\.?/gi, "")
+    .replace(/Warning:\s*Loaded always-on context[\s\S]*?on-demand files\.?/gi, "")
+    .replace(/Retrying provider attempt\s*\([^)]*\)\s*\.{0,3}/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 }
