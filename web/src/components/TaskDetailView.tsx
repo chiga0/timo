@@ -3,6 +3,7 @@ import type { ExecutorDescriptor, InboxItem, Proposal, RunStreamEvent, TaskDetai
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
 import { TaskTimeline, type LocalSteerItem } from "./TaskTimeline.js";
 import { ScrollToBottomButton, useAutoScroll } from "./ScrollNav.js";
+import { PlainTextInput } from "./PlainTextInput.js";
 import { formatTaskStatus } from "../status.js";
 import { useImeGuard } from "./ime.js";
 
@@ -497,20 +498,11 @@ export function TaskDetailView(props: {
 
                   {!isTerminal && (
                     <div className="task-steer-bar">
-                      <textarea
-                        rows={1}
-                        name="timo_task_steer"
-                        autoComplete="off"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        data-1p-ignore="true"
-                        data-lpignore="true"
-                        data-bwignore="true"
-                        data-form-type="other"
+                      <PlainTextInput
                         className="input task-steer-input"
                         placeholder="向当前运行中的任务发送纠偏指令（Enter 发送）…"
                         value={steerText}
-                        onChange={(event) => setSteerText(event.target.value)}
+                        onChange={(next) => setSteerText(next)}
                         {...ime.compositionProps}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" && !event.shiftKey && !ime.isImeEvent(event) && steerText.trim() !== "") {

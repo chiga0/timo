@@ -10,6 +10,7 @@ import {
   type WorkspaceFolderConfig,
 } from "../api.js";
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
+import { PlainTextInput } from "./PlainTextInput.js";
 import { useImeGuard } from "./ime.js";
 
 const MAX_ATTACHMENTS = 8;
@@ -332,23 +333,16 @@ export function Composer(props: {
             </div>
           )}
           <div className="compose-row">
-            <textarea
+            <PlainTextInput
               id="composer-input"
-              name="timo_chat_prompt"
-              autoComplete="off"
-              autoCorrect="off"
-              spellCheck={false}
-              data-1p-ignore="true"
-              data-lpignore="true"
-              data-bwignore="true"
-              data-form-type="other"
+              className="compose-editor"
               value={text}
               placeholder={
                 mode === "repo_delivery"
                   ? "向 Timo 提问、交办事情或查进度…"
                   : "粘贴 SSE 日志或描述需要诊断的问题…"
               }
-              onChange={(event) => patchDraft({ text: event.target.value })}
+              onChange={(next) => patchDraft({ text: next })}
               onPaste={(event) => {
                 if (!props.onUploadAttachment || mode !== "repo_delivery") return;
                 const pasted: File[] = [];
