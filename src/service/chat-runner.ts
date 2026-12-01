@@ -82,6 +82,8 @@ export class MainChatRunner {
       chatStallThresholdMs?: number;
       /** Consecutive identical error fingerprints that trigger loop abort (default 3; 0 disables). */
       chatMaxSameError?: number;
+      /** Max total non-progress error events in one turn before Watchdog aborts (default 12; 0 disables). */
+      chatMaxTotalErrors?: number;
       log?: (line: string) => void;
     },
   ) {
@@ -375,8 +377,20 @@ export class MainChatRunner {
     const recentErrors: string[] = [];
     let watchdogAbortReason: string | null = null;
 
-    const stallThresholdMs = this.deps.chatStallThresholdMs ?? 4 * 60 * 1000;
+    const envTimeout = Number(process.env.TIMO_CHAT_TIMEOUT_MS);
+    const chatTimeoutMs =
+      this.deps.chatTimeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : undefined);
+
+    const rawStallMs = this.deps.chatStallThresholdMs ?? 6 * 60 * 1000;
+    // N1: If an explicit chatTimeoutMs is set shorter than stallThresholdMs, clamp stall
+    // to 80% of chatTimeoutMs so Watchdog detects genuine silence before blind timeout resume.
+    const stallThresholdMs =
+      rawStallMs > 0 && chatTimeoutMs !== undefined && rawStallMs >= chatTimeoutMs
+        ? Math.max(50, Math.floor(chatTimeoutMs * 0.8))
+        : rawStallMs;
     const maxSameError = this.deps.chatMaxSameError ?? 3;
+    const maxTotalErrors = this.deps.chatMaxTotalErrors ?? 12;
+    let errorsSinceProgress = 0;
 
     const triggerWatchdogAbort = (kind: "stall" | "loop", reason: string) => {
       if (watchdogAbortReason) return;
@@ -413,6 +427,7 @@ export class MainChatRunner {
         if (!firstStructuredError && !/^Reading additional input from stdin/i.test(msg)) {
           firstStructuredError = msg;
         }
+        errorsSinceProgress += 1;
         if (maxSameError > 0) {
           const fp = msg.slice(0, 120);
           recentErrors.push(fp);
@@ -423,9 +438,13 @@ export class MainChatRunner {
             }
           }
         }
+        if (maxTotalErrors > 0 && errorsSinceProgress >= maxTotalErrors) {
+          triggerWatchdogAbort("loop", `执行器在无有效进展状态下累计报错 ${errorsSinceProgress} 次，已自动中止避免空转。`);
+        }
         return;
       }
       lastActivityAt = Date.now();
+      errorsSinceProgress = 0;
       if (event.type === "tool_call" || event.type === "patch") {
         const summary = event.summary.trim();
         if (summary) {
@@ -463,10 +482,6 @@ export class MainChatRunner {
         }
       }
     };
-
-    const envTimeout = Number(process.env.TIMO_CHAT_TIMEOUT_MS);
-    const chatTimeoutMs =
-      this.deps.chatTimeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : undefined);
 
     try {
       let result = await adapter.spawn(

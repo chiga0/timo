@@ -242,20 +242,37 @@ test("stale amend version returns 409 and leaves the brief untouched", async () 
   }
 });
 
-test("amend cannot touch a terminal task", async () => {
+test("amend allows stopped tasks (for retry after pivot) but refuses completed tasks", async () => {
   const api = await boot();
   try {
     const created = await create(api, "amend-2");
     const taskId = (created.body as { taskId: string }).taskId;
     api.service.stopTask(taskId);
     api.service.markStopped(taskId, { interrupted: true });
-    const res = await httpJson(`${api.base}/api/tasks/${taskId}/amend`, {
+    // Stopped tasks can be amended before retrying with the updated scheme.
+    const stoppedRes = await httpJson(`${api.base}/api/tasks/${taskId}/amend`, {
       method: "POST",
       headers: { authorization: `Bearer ${api.token}` },
-      body: { expectedBriefVersion: 1, goal: "stop 之后不应被改写" },
+      body: { expectedBriefVersion: 1, goal: "stop 之后可改方案再重跑" },
     });
-    assert.equal(res.status, 409);
-    assert.equal((res.body as { error: { code: string } }).error.code, "task_terminated");
+    assert.equal(stoppedRes.status, 200);
+    assert.equal((stoppedRes.body as { briefVersion: number }).briefVersion, 2);
+
+    // Completed tasks are immutable and cannot be amended.
+    const created2 = await create(api, "amend-2-done");
+    const doneTaskId = (created2.body as { taskId: string }).taskId;
+    api.service.acceptCandidate(
+      doneTaskId,
+      { inputDigest: api.service.getTask(doneTaskId).inputDigest, verdict: "disconnected", incidents: [{ connectionId: "alpha", disconnectLine: 2, reconnectLine: null }] },
+      "done-run",
+    );
+    const completedRes = await httpJson(`${api.base}/api/tasks/${doneTaskId}/amend`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${api.token}` },
+      body: { expectedBriefVersion: 1, goal: "completed 之后不应被改写" },
+    });
+    assert.equal(completedRes.status, 409);
+    assert.equal((completedRes.body as { error: { code: string } }).error.code, "task_terminated");
   } finally {
     await api.stop();
   }

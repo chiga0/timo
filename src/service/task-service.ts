@@ -946,7 +946,7 @@ export class TaskService {
   amendTask(taskId: string, input: AmendTaskInput): { briefVersion: number } {
     const view = this.store.view(taskId);
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    if (isTerminal(view.task.status)) throw new TaskConflictError("task_terminated", `task ${taskId} is ${view.task.status} and cannot be amended`);
+    if (view.task.status === "completed") throw new TaskConflictError("task_terminated", `task ${taskId} is ${view.task.status} and cannot be amended`);
     const current = view.briefVersion;
     if (input.expectedBriefVersion !== current) {
       throw new TaskConflictError(
@@ -1447,7 +1447,7 @@ export class TaskService {
   proposeChange(taskId: string, input: { change: ProposalChange; reason: string }): Proposal {
     const view = this.store.view(taskId);
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    if (isTerminal(view.task.status)) {
+    if (view.task.status === "completed") {
       throw new TaskConflictError("task_terminated", `task ${taskId} is ${view.task.status} and cannot be changed`);
     }
     return this.proposalStore.create({

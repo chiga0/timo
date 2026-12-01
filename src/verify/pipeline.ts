@@ -348,7 +348,7 @@ async function verifyCommandCheck(
       if (targetRepos.length === 1 && !step.combo) runCwd = targetDir;
     }
 
-    const result = await runShellCommand(step.command, runCwd, step.timeoutMs ?? 120_000, {
+    const result = await runShellCommand(step.command, runCwd, step.timeoutMs ?? 900_000, {
       TIMO_VERIFY_ROOT: isolatedRoot,
       TIMO_VERIFY_COMMITS: JSON.stringify(boundCommits),
     });
@@ -365,7 +365,7 @@ async function verifyCommandCheck(
         stderr: result.stderr,
         durationMs,
         boundCommits,
-        findings: [{ code: "command_timed_out", detail: `verification command timed out after ${step.timeoutMs ?? 120_000}ms` }],
+        findings: [{ code: "command_timed_out", detail: `verification command timed out after ${step.timeoutMs ?? 900_000}ms` }],
       };
     }
 

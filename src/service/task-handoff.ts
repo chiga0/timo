@@ -160,6 +160,10 @@ export async function executeHandoffTask(
       store.setEvidence(taskId, `handoffCapsule:g${toGeneration}`, capsule, now);
       store.setEvidence(taskId, "latestHandoffCapsule", serializeHandoffCapsule(capsule), now);
       store.setEvidence(taskId, "attemptsUsed", attemptsUsed, now);
+      store.setEvidence(taskId, "runStartedAt", null, now);
+      store.setEvidence(taskId, "recentFailures", [], now);
+      store.setEvidence(taskId, "changedFiles", [], now);
+      store.setEvidence(taskId, "lastActivityAt", now, now);
       store.setOperationStatus(`${taskId}:dispatch`, "pending", { handedOffTo: toGeneration }, now);
       store.setStatus(taskId, "waiting", "retrying", now);
     },

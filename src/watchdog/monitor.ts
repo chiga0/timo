@@ -29,11 +29,11 @@ export interface WatchdogThresholds {
 }
 
 export const DEFAULT_THRESHOLDS: WatchdogThresholds = {
-  stallThresholdMs: 3 * 60 * 1000,
-  softDeadlineMs: 45 * 60 * 1000,
+  stallThresholdMs: 12 * 60 * 1000,
+  softDeadlineMs: 0,
   maxSameFailure: 3,
   cooldownMs: 5 * 60 * 1000,
-  maxChangedFiles: 40,
+  maxChangedFiles: 0,
   allowedPathPrefixes: [],
 };
 
@@ -118,7 +118,7 @@ export class WatchdogMonitor {
 
         if (observation.runStartedAt) {
           const elapsed = now.getTime() - Date.parse(observation.runStartedAt);
-          if (!observation.hasProgress && elapsed > config.softDeadlineMs) {
+          if (config.softDeadlineMs > 0 && !observation.hasProgress && elapsed > config.softDeadlineMs) {
             kinds.push({ kind: "soft_deadline", detail: `no candidate after ${Math.round(elapsed / 60000)} min` });
           } else if (config.softRunBudgetMs && config.softRunBudgetMs > 0 && elapsed > config.softRunBudgetMs) {
             kinds.push({
@@ -166,7 +166,7 @@ function trailingRepeat(fingerprints: string[]): { fingerprint: string; count: n
 
 /** Returns a human description when the change set is out of scope, else null. */
 function detectDrift(changedFiles: string[], config: WatchdogThresholds): string | null {
-  if (changedFiles.length > config.maxChangedFiles) {
+  if (config.maxChangedFiles > 0 && changedFiles.length > config.maxChangedFiles) {
     return `changed ${changedFiles.length} files (limit ${config.maxChangedFiles})`;
   }
   if (config.allowedPathPrefixes.length === 0) return null;

@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { HandoffRepo, HandoffSnapshot } from "./handoff.js";
+import { linkNodeModules } from "../verify/pipeline.js";
 
 /**
  * Autonomous multi-repo worktrees. One task owns one generation directory with
@@ -466,8 +467,8 @@ export class WorkspaceManager {
     }, false);
     if (!ignored) return;
     try {
-      symlinkSync(srcNm, dstNm, "dir");
-      // Ensure git status inside the worktree ignores the symlink too even if
+      linkNodeModules(sourcePath, targetDir);
+      // Ensure git status inside the worktree ignores the symlink/overlay too even if
       // `.gitignore` only listed `node_modules/`.
       const excludePath = safe(() => this.run(["rev-parse", "--git-path", "info/exclude"], targetDir).trim(), null);
       if (excludePath && existsSync(dirname(excludePath))) {

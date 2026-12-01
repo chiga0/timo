@@ -140,7 +140,7 @@ test("Step 5.1 (S02 core negative): g1->g2 handoff blocks zombie g1 writer, revo
     assert.match(readFileSync(join(req.cwd, "app.mjs"), "utf8"), /g1_wip/);
     assert.equal(readFileSync(join(req.cwd, "notes-from-g1.txt"), "utf8"), "untracked-wip\n");
     assert.match(req.prompt, /Handoff Capsule g1 -> g2/);
-    assert.match(req.prompt, /"remainingAttempts": 4/);
+    assert.match(req.prompt, /"remainingAttempts": 9/);
 
     // Complete the fix in g2 and commit.
     writeFileSync(join(req.cwd, "app.mjs"), "export const fixed = true;\n");
@@ -218,7 +218,9 @@ test("Step 5.1 (S02 core negative): g1->g2 handoff blocks zombie g1 writer, revo
     });
     assert.equal(handedOff.fromGeneration, 1);
     assert.equal(handedOff.toGeneration, 2);
-    assert.equal(handedOff.capsule.remainingAttempts, 4, "total budget (5) minus 1 used must stay 4, never reset");
+    assert.equal(handedOff.capsule.remainingAttempts, 9, "total budget (10) minus 1 used must stay 9, never reset");
+    assert.deepEqual(store.getEvidence(created.taskId, "changedFiles"), [], "handoff must reset changedFiles so g2 never inherits g1 file count");
+    assert.equal(store.getEvidence(created.taskId, "runStartedAt"), null, "handoff must reset runStartedAt for g2");
     assert.equal(handedOff.capsule.existingOperations.length, 1);
 
     // ZOMBIE G1 ATTACK 1: write garbage files inside g1 worktree -> g2 bytes MUST be completely isolated!

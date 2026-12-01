@@ -126,6 +126,7 @@ export class TaskRunner {
             store: options.store,
             writer: options.writer,
             steer: (taskId, msg) => this.steerTask(taskId, msg),
+            interrupt: (taskId) => this.interruptTask(taskId),
             handoff: options.workspaces
               ? async (taskId, toExecutor, reason) => {
                   const res = await options.service.handoffTask(taskId, {
@@ -260,6 +261,25 @@ export class TaskRunner {
           }),
         );
       }
+      this.unsubscribes.push(
+        this.options.bus.on("task_amended", (event) => {
+          if (!this.liveRuns.has(event.taskId)) return;
+          const payload = (event.payload ?? {}) as { brief?: { goal?: string } };
+          const nextGoal = typeof payload.brief?.goal === "string" ? payload.brief.goal.trim() : "";
+          const notice = nextGoal
+            ? `[任务目标已中途变更] 请按最新目标调整后续工作：\n${nextGoal}`
+            : "[任务目标已中途变更] 请重新核对最新任务简报并按变更后的方案推进。";
+          void this.steerTask(event.taskId, notice)
+            .then((res) => {
+              this.options.log(
+                `task_amended steer on ${event.taskId}: accepted=${res.accepted}${res.reason ? ` (${res.reason})` : ""}`,
+              );
+            })
+            .catch((error) => {
+              this.options.log(`task_amended steer error on ${event.taskId}: ${error instanceof Error ? error.message : String(error)}`);
+            });
+        }),
+      );
     }
     schedule(0);
   }

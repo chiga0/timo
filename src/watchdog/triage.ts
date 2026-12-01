@@ -32,6 +32,8 @@ export interface WatchdogTriageDeps {
   writer: TransitionWriter;
   steer?: (taskId: string, message: string) => Promise<{ accepted: boolean; runId: string | null; reason?: string }>;
   handoff?: (taskId: string, toExecutor: string, reason: string) => Promise<{ toGeneration: number }>;
+  /** Interrupts the currently running executor when escalating to waiting/blocked. */
+  interrupt?: (taskId: string) => Promise<void>;
   /** Lists currently ready executor ids for optional fallback handoff. */
   availableExecutors?: () => string[];
   /** Maximum automatic steer injections per task before escalating (default 1). */
@@ -84,6 +86,16 @@ export class WatchdogTriageEngine {
       }
     }
 
+    // Soft warnings (`scope_drift`, `soft_deadline`) never kill or hand off a
+    // working executor: only inject a non-disruptive steer when supported,
+    // otherwise log and let the run finish. Only genuine `stall` / `loop`
+    // anomalies are allowed to interrupt, hand off, or park the task.
+    if (kind === "scope_drift" || kind === "soft_deadline") {
+      this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "ignored", kind, detail, at: nowIso }, nowIso);
+      this.deps.log?.(`watchdog triage: soft warning ${kind} on ${event.taskId} (${detail}); keeping live run intact`);
+      return { taskId: event.taskId, signalKind: kind, decision: "ignored", detail: `soft warning (${kind}): ${detail}` };
+    }
+
     // 2. Try immutable g1->g2 handoff to an alternate ready executor when available.
     if (this.deps.handoff && this.deps.availableExecutors && handoffCount < this.maxAutoHandoffs) {
       const currentExec = task.executorId ?? "";
@@ -129,6 +141,9 @@ export class WatchdogTriageEngine {
         this.deps.store.enqueueNotification(event.taskId, "task_blocked_final", { kind, summary, triedActions }, nowIso);
       },
     });
+    if (this.deps.interrupt) {
+      await this.deps.interrupt(event.taskId).catch(() => {});
+    }
     this.deps.log?.(`watchdog triage: escalated ${event.taskId} (${kind}) to human`);
     return { taskId: event.taskId, signalKind: kind, decision: "escalated_blocked", detail: summary };
   }

@@ -72,7 +72,7 @@ export const DEFAULT_POLICY: StandingPolicy = {
     { action: "read_cross_repo" },
     { action: "exceed_budget" },
   ],
-  budget: { maxRunMinutes: 120, maxAttempts: 5 },
+  budget: { maxRunMinutes: 120, maxAttempts: 10 },
   denyUnknownAsTier2: true,
 };
 
