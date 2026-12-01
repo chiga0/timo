@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { verifyCandidate, SSE_VERIFIER_VERSION } from "../sse/contract.js";
 import type { WorkspaceManager } from "../workspace/manager.js";
 import { sha256Hex, stableJson } from "../util.js";
@@ -410,7 +410,9 @@ async function verifyCommandCheck(
   } finally {
     for (const linkPath of linkedDeps) {
       try {
-        if (lstatSync(linkPath).isSymbolicLink()) unlinkSync(linkPath);
+        const stat = lstatSync(linkPath);
+        if (stat.isSymbolicLink()) unlinkSync(linkPath);
+        else if (stat.isDirectory()) rmSync(linkPath, { recursive: true, force: true });
       } catch {
         // already removed
       }
@@ -422,18 +424,124 @@ async function verifyCommandCheck(
   }
 }
 
-function linkNodeModules(sourceRoot: string, targetRoot: string): string[] {
-  const created: string[] = [];
-  const tryLink = (src: string, dst: string) => {
-    if (!existsSync(src) || existsSync(dst)) return;
+function isInsideDir(child: string, parent: string): boolean {
+  return child === parent || child.startsWith(parent + sep);
+}
+
+function resolveWorkspaceTarget(
+  entryPath: string,
+  sourceReal: string,
+  srcNmReal: string,
+  targetRoot: string,
+): string | null {
+  try {
+    if (!lstatSync(entryPath).isSymbolicLink()) return null;
+    const resolved = realpathSync(entryPath);
+    if (!isInsideDir(resolved, sourceReal) || isInsideDir(resolved, srcNmReal)) return null;
+    const rel = relative(sourceReal, resolved);
+    const candidateTarget = join(targetRoot, rel);
+    return existsSync(candidateTarget) ? candidateTarget : null;
+  } catch {
+    return null;
+  }
+}
+
+function linkNodeModulesDir(
+  srcNm: string,
+  dstNm: string,
+  sourceReal: string,
+  targetRoot: string,
+  created: string[],
+): void {
+  if (!existsSync(srcNm) || existsSync(dstNm)) return;
+  let srcNmReal: string;
+  try {
+    srcNmReal = realpathSync(srcNm);
+  } catch {
+    return;
+  }
+  let entries;
+  try {
+    entries = readdirSync(srcNm, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  const scopesWithWorkspace = new Set<string>();
+  let hasWorkspaceLink = false;
+  for (const entry of entries) {
+    const srcEntry = join(srcNm, entry.name);
+    if (entry.name.startsWith("@") && entry.isDirectory()) {
+      try {
+        for (const sub of readdirSync(srcEntry, { withFileTypes: true })) {
+          if (resolveWorkspaceTarget(join(srcEntry, sub.name), sourceReal, srcNmReal, targetRoot)) {
+            scopesWithWorkspace.add(entry.name);
+            hasWorkspaceLink = true;
+            break;
+          }
+        }
+      } catch {
+        // ignore unreadable scope
+      }
+    } else if (resolveWorkspaceTarget(srcEntry, sourceReal, srcNmReal, targetRoot)) {
+      hasWorkspaceLink = true;
+    }
+  }
+
+  if (!hasWorkspaceLink) {
     try {
-      symlinkSync(src, dst, "dir");
-      created.push(dst);
+      symlinkSync(srcNm, dstNm, "dir");
+      created.push(dstNm);
     } catch {
       // ignore permission/symlink errors
     }
-  };
-  tryLink(join(sourceRoot, "node_modules"), join(targetRoot, "node_modules"));
+    return;
+  }
+
+  // Monorepo workspace-aware shallow overlay: third-party packages symlink to
+  // source node_modules, while internal workspace links point to targetRoot so
+  // typecheck/tests validate the isolated candidate checkout rather than source.
+  try {
+    mkdirSync(dstNm, { recursive: true });
+    created.push(dstNm);
+    for (const entry of entries) {
+      const srcEntry = join(srcNm, entry.name);
+      const dstEntry = join(dstNm, entry.name);
+      if (scopesWithWorkspace.has(entry.name)) {
+        mkdirSync(dstEntry, { recursive: true });
+        for (const sub of readdirSync(srcEntry, { withFileTypes: true })) {
+          const srcSub = join(srcEntry, sub.name);
+          const dstSub = join(dstEntry, sub.name);
+          const rewritten = resolveWorkspaceTarget(srcSub, sourceReal, srcNmReal, targetRoot);
+          try {
+            symlinkSync(rewritten ?? srcSub, dstSub);
+          } catch {
+            // ignore individual link failures
+          }
+        }
+      } else {
+        const rewritten = resolveWorkspaceTarget(srcEntry, sourceReal, srcNmReal, targetRoot);
+        try {
+          symlinkSync(rewritten ?? srcEntry, dstEntry);
+        } catch {
+          // ignore individual link failures
+        }
+      }
+    }
+  } catch {
+    // ignore overlay failures
+  }
+}
+
+export function linkNodeModules(sourceRoot: string, targetRoot: string): string[] {
+  const created: string[] = [];
+  let sourceReal: string;
+  try {
+    sourceReal = realpathSync(sourceRoot);
+  } catch {
+    sourceReal = sourceRoot;
+  }
+  linkNodeModulesDir(join(sourceRoot, "node_modules"), join(targetRoot, "node_modules"), sourceReal, targetRoot, created);
   // Also link 1-level monorepo/sub-app node_modules (e.g. web/node_modules, packages/*/node_modules)
   for (const container of [".", "packages", "apps"]) {
     const srcParent = container === "." ? sourceRoot : join(sourceRoot, container);
@@ -444,7 +552,13 @@ function linkNodeModules(sourceRoot: string, targetRoot: string): string[] {
         if (!entry.isDirectory() || entry.name === "node_modules" || entry.name.startsWith(".")) continue;
         const dstSub = join(dstParent, entry.name);
         if (!existsSync(dstSub)) continue;
-        tryLink(join(srcParent, entry.name, "node_modules"), join(dstSub, "node_modules"));
+        linkNodeModulesDir(
+          join(srcParent, entry.name, "node_modules"),
+          join(dstSub, "node_modules"),
+          sourceReal,
+          targetRoot,
+          created,
+        );
       }
     } catch {
       // ignore unreadable directories

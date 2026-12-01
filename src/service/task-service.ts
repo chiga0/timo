@@ -1176,6 +1176,10 @@ export class TaskService {
         this.store.setStatus(taskId, "accepted", null, now);
         this.store.setOperationStatus(`${taskId}:dispatch`, "pending", { retriedGeneration: nextGen }, now);
         this.store.setEvidence(taskId, "attemptsUsed", 0, now);
+        this.store.setEvidence(taskId, "runStartedAt", null, now);
+        this.store.setEvidence(taskId, "recentFailures", [], now);
+        this.store.setEvidence(taskId, "changedFiles", [], now);
+        this.store.setEvidence(taskId, "lastActivityAt", now, now);
         this.inboxStore.resolve(taskId, "task_blocked_final", now);
         this.inboxStore.resolve(taskId, "delivery_verified", now);
       },

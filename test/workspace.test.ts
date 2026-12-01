@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkspaceError, WorkspaceManager } from "../src/workspace/manager.js";
+import { linkNodeModules } from "../src/verify/pipeline.js";
 
 const GIT_ENV = {
   ...process.env,
@@ -276,5 +277,36 @@ test("materializeCleanCheckout creates an isolated checkout at the exact candida
     assert.equal(existsSync(verifyDir), false);
   } finally {
     f.dispose();
+  }
+});
+
+test("linkNodeModules rewrites monorepo workspace symlinks to target checkout while keeping third-party links", () => {
+  const root = mkdtempSync(join(tmpdir(), "timo-overlay-test-"));
+  try {
+    const src = join(root, "source");
+    const dst = join(root, "checkout");
+    // Source monorepo with @scope/core workspace symlink and third-party dep
+    mkdirSync(join(src, "packages/core"), { recursive: true });
+    mkdirSync(join(src, "node_modules/@acme"), { recursive: true });
+    mkdirSync(join(src, "node_modules/third-party"), { recursive: true });
+    writeFileSync(join(src, "packages/core/index.js"), "export const v = 'old';\n");
+    writeFileSync(join(src, "node_modules/third-party/index.js"), "export const lib = 1;\n");
+    symlinkSync("../../packages/core", join(src, "node_modules/@acme/core"));
+
+    // Isolated candidate checkout with modified packages/core
+    mkdirSync(join(dst, "packages/core"), { recursive: true });
+    writeFileSync(join(dst, "packages/core/index.js"), "export const v = 'new';\n");
+
+    const created = linkNodeModules(src, dst);
+    assert.equal(created.length, 1);
+    assert.equal(lstatSync(join(dst, "node_modules")).isDirectory(), true);
+    assert.equal(
+      realpathSync(join(dst, "node_modules/@acme/core")),
+      realpathSync(join(dst, "packages/core")),
+    );
+    assert.equal(readFileSync(join(dst, "node_modules/@acme/core/index.js"), "utf8"), "export const v = 'new';\n");
+    assert.equal(readFileSync(join(dst, "node_modules/third-party/index.js"), "utf8"), "export const lib = 1;\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
