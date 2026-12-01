@@ -144,6 +144,14 @@ export class Outbox {
     });
   }
 
+  /** Extends the lease of an in-flight job so long-running tasks never expire mid-run. */
+  extendLease(jobId: string, owner: string, leaseMs: number, now = toIso(new Date())): void {
+    const leaseUntil = toIso(new Date(Date.parse(now) + leaseMs));
+    this.db
+      .prepare("UPDATE outbox_jobs SET lease_until = ?, updated_at = ? WHERE job_id = ? AND status = 'leased' AND lease_owner = ?")
+      .run(leaseUntil, now, jobId, owner);
+  }
+
   /** Marks a claimed job done. Attempts stay as history. */
   complete(jobId: string, now = toIso(new Date())): void {
     this.db.prepare("UPDATE outbox_jobs SET status = 'done', lease_until = NULL, lease_owner = NULL, last_error = NULL, updated_at = ? WHERE job_id = ?").run(now, jobId);

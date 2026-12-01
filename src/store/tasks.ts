@@ -642,6 +642,31 @@ export class TaskStore {
     this.db.prepare("UPDATE tasks SET updated_at = ? WHERE task_id = ?").run(now, taskId);
   }
 
+  /**
+   * All non-terminal active tasks (including native CLI executors whose `thread_id`
+   * is null) scanned by first-level Watchdog.
+   */
+  listActiveTasksForWatchdog(): Array<{ taskId: string; status: TaskStatus; waitingReason: WaitingReason | null; updatedAt: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT task_id, status, waiting_reason, updated_at FROM tasks
+         WHERE status IN ('running', 'waiting', 'verifying')
+         ORDER BY updated_at`,
+      )
+      .all() as Array<{
+      task_id: string;
+      status: TaskStatus;
+      waiting_reason: WaitingReason | null;
+      updated_at: string;
+    }>;
+    return rows.map((row) => ({
+      taskId: row.task_id,
+      status: row.status,
+      waitingReason: row.waiting_reason,
+      updatedAt: row.updated_at,
+    }));
+  }
+
   /** Tasks whose external run exists but whose local state is not terminal yet. */
   listInflightTasks(): Array<{ taskId: string; threadId: string; runId: string; status: TaskStatus; waitingReason: WaitingReason | null; updatedAt: string }> {
     const rows = this.db

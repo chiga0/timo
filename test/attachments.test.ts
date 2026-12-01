@@ -405,4 +405,121 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
       }
     });
   });
+
+  it("TaskRunner dispatches new tasks concurrently while a long task is running AND Watchdog scans live in-flight tasks", async () => {
+    await withTempDir(async (dir) => {
+      const cfg = defaultConfig({}, dir);
+      const { service, db, bus, writer } = TaskService.open(cfg);
+      const store = new TaskStore(db);
+      const artifacts = ArtifactStore.create(dir);
+
+      let releaseSlowTask: (() => void) | null = null;
+      let slowStartedAt = 0;
+      let fastCompletedAt = 0;
+      const watchdogSignals: Array<{ taskId: string; kind: string }> = [];
+      const unsub = bus.on("watchdog_signal", (ev) => {
+        const pay = ev.payload as { kind?: string } | null;
+        watchdogSignals.push({ taskId: ev.taskId, kind: pay?.kind ?? "unknown" });
+      });
+
+      const adapter: ExecutionAdapter = {
+        id: "concurrent-exec",
+        probe: async () => ({
+          id: "concurrent-exec",
+          kind: "cli",
+          available: true,
+          capabilities: { streaming: true, resume: false, steer: false, mcpGateway: false, handoff: false, structuredOutput: false },
+        }),
+        spawn: async (req) => {
+          if (req.prompt.includes("SLOW_TASK")) {
+            slowStartedAt = Date.now();
+            await new Promise<void>((resolve) => {
+              releaseSlowTask = resolve;
+            });
+            return { runId: req.runId, externalId: null, status: "succeeded", output: "slow done", exitCode: 0 };
+          }
+          await new Promise((r) => setTimeout(r, 15));
+          fastCompletedAt = Date.now();
+          return { runId: req.runId, externalId: null, status: "succeeded", output: "fast done", exitCode: 0 };
+        },
+        resume: async (runId) => ({ runId, externalId: null, status: "failed", output: "", exitCode: 1 }),
+        steer: async () => ({ accepted: false }),
+        interrupt: async () => {
+          releaseSlowTask?.();
+          return { interrupted: true };
+        },
+      };
+
+      const executors = new ExecutorRegistry();
+      executors.register(adapter);
+      await executors.probeAll();
+
+      const runner = new TaskRunner({
+        store,
+        service,
+        artifacts,
+        writer,
+        bus,
+        t3: null,
+        clientFactory: () => {
+          throw new Error("unused");
+        },
+        pollIntervalMs: 40,
+        waitTimeoutMs: 1000,
+        runDeadlineMs: 0,
+        concurrency: 3,
+        executors,
+        watchdog: { stallThresholdMs: 70, cooldownMs: 5_000 },
+        log: () => undefined,
+      });
+
+      runner.start();
+      try {
+        const slow = service.createTask({
+          requestId: "p0-slow-task",
+          kind: "review",
+          requestText: "SLOW_TASK long running analysis",
+          executorId: "concurrent-exec",
+        });
+
+        // Wait until slow task is actively running
+        for (let i = 0; i < 30 && slowStartedAt === 0; i += 1) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.ok(slowStartedAt > 0, "slow task must start promptly");
+
+        // Now create fast task WHILE slow task is still running!
+        const fast = service.createTask({
+          requestId: "p0-fast-task",
+          kind: "review",
+          requestText: "FAST_TASK quick check",
+          executorId: "concurrent-exec",
+        });
+
+        // Fast task must complete WHILE slow task is still in-flight (not head-of-line blocked!).
+        for (let i = 0; i < 40 && service.getTask(fast.taskId).status !== "completed"; i += 1) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(service.getTask(fast.taskId).status, "completed", "fast task MUST finish while slow task is still running");
+        assert.equal(service.getTask(slow.taskId).status, "running", "slow task should still be running");
+        assert.ok(fastCompletedAt >= slowStartedAt);
+
+        // Watchdog independent timer MUST detect stall on slow task WHILE it is still running!
+        for (let i = 0; i < 40 && watchdogSignals.length === 0; i += 1) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.ok(
+          watchdogSignals.some((s) => s.taskId === slow.taskId && s.kind === "stall"),
+          "Watchdog MUST emit stall signal while slow task is still running",
+        );
+
+        (releaseSlowTask as (() => void) | null)?.();
+        await runner.stop(2000);
+      } finally {
+        unsub();
+        await runner.stop(1000);
+        service.close();
+      }
+    });
+  });
 });

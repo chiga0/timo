@@ -91,16 +91,18 @@ export interface RunnerOptions {
  */
 export class TaskRunner {
   private timer: NodeJS.Timeout | null = null;
-  private running = false;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private started = false;
+  private schedulePumpFn: ((delayMs: number) => void) | null = null;
   private closed = false;
-  private wakePending = false;
   private readonly unsubscribes: Array<() => void> = [];
   private readonly active = new Set<string>();
+  private readonly stopping = new Set<string>();
   private readonly inflight = new Set<Promise<void>>();
   /** Identifies this process's outbox leases; a restarted process steals expired ones. */
   private readonly owner = `runner-${process.pid}-${newId().slice(0, 8)}`;
   private readonly leaseMs: number;
-  private claimedJobs: Array<{ jobId: string; taskId: string; kind: string }> = [];
+  private readonly claimedJobsByTask = new Map<string, Array<{ jobId: string; kind: string }>>();
   /** First-level watchdog: deterministic, injectable clock, zero model calls. */
   private readonly watchdog: WatchdogMonitor | null;
   /** Second-level Chief-of-Staff triage reacting to `watchdog_signal`. */
@@ -199,30 +201,46 @@ export class TaskRunner {
   }
 
   start(): void {
+    this.started = true;
     const schedule = (delayMs: number) => {
       if (this.closed) return;
       if (this.timer) clearTimeout(this.timer);
       this.timer = setTimeout(tick, delayMs);
       this.timer.unref?.();
     };
+    this.schedulePumpFn = schedule;
+
     const tick = () => {
       if (this.closed) return;
       this.timer = null;
-      this.wakePending = false;
-      void this.runOnce()
-        .catch((error: unknown) => this.options.log(`runner: ${error instanceof Error ? error.message : String(error)}`))
-        .finally(() => {
-          if (this.closed) return;
-          schedule(this.wakePending ? 0 : this.options.pollIntervalMs);
-        });
+      try {
+        this.pump();
+      } catch (error) {
+        this.options.log(`runner: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!this.closed) {
+        schedule(this.options.pollIntervalMs);
+      }
     };
+
+    // Independent Watchdog interval: scans running tasks continuously even while
+    // long-running tasks occupy execution slots (never blocked by task duration).
+    if (this.watchdog) {
+      const watchdogIntervalMs = Math.min(5_000, Math.max(50, this.options.pollIntervalMs));
+      this.watchdogTimer = setInterval(() => {
+        if (this.closed) return;
+        try {
+          this.scanWatchdog();
+        } catch (error) {
+          this.options.log(`watchdog scan error: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }, watchdogIntervalMs);
+      this.watchdogTimer.unref?.();
+    }
+
     if (this.options.bus) {
       const wake = () => {
         if (this.closed) return;
-        if (this.running) {
-          this.wakePending = true;
-          return;
-        }
         schedule(0);
       };
       this.unsubscribes.push(this.options.bus.on("task_created", wake));
@@ -248,60 +266,72 @@ export class TaskRunner {
 
   async stop(timeoutMs = 3_000): Promise<void> {
     this.closed = true;
+    this.started = false;
+    this.schedulePumpFn = null;
     for (const unsub of this.unsubscribes.splice(0)) unsub();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = null;
     // Interrupt all active adapter child processes immediately so shutdown never blocks on long runs.
     const liveTaskIds = [...this.liveRuns.keys()];
     await Promise.allSettled(liveTaskIds.map((taskId) => this.interruptTask(taskId)));
     const deadline = Date.now() + timeoutMs;
-    while ((this.running || this.inflight.size > 0) && Date.now() < deadline) {
+    while (this.inflight.size > 0 && Date.now() < deadline) {
       const remaining = Math.max(10, deadline - Date.now());
       await Promise.race([
         Promise.allSettled([...this.inflight]),
         new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 100))),
       ]);
-      if (this.inflight.size === 0 && !this.running) break;
+      if (this.inflight.size === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
 
   /**
-   * One pass. Dispatch work and in-flight reconciliation are separate queues: a
-   * task whose external run is still going is reconciled in later passes without
-   * consuming a dispatch slot. Dispatch is driven by durable outbox leases, so a
-   * restart resumes from the database rather than from memory.
+   * Non-blocking slot-based dispatch pump. Extends outbox leases for active
+   * tasks, honours stop requests immediately regardless of slot saturation,
+   * and spawns eligible tasks up to `this.concurrency` without blocking future
+   * ticks or Watchdog scans.
    */
-  async runOnce(): Promise<void> {
-    if (this.running) return;
-    this.running = true;
-    try {
-      // First-level watchdog: deterministic, zero model calls, before any work.
-      this.scanWatchdog();
-      const work = new Map<string, "dispatch" | "reconcile" | "stop" | "poll_ci">();
-      const claimed = this.options.writer.outbox.claim({
-        owner: this.owner,
-        now: toIso(new Date()),
-        limit: this.concurrency * 4,
-        leaseMs: this.leaseMs,
-        kinds: [JOB_DISPATCH, JOB_STOP, JOB_POLL_CI],
-      });
-      this.claimedJobs = claimed.map((job) => ({ jobId: job.jobId, taskId: job.taskId, kind: job.kind }));
-      for (const job of claimed) {
-        const task = this.options.store.get(job.taskId);
-        if (!task) continue;
-        if (task.status === "stopping") work.set(job.taskId, "stop");
-        else if (job.kind === JOB_POLL_CI && task.status === "waiting" && task.waitingReason === "waiting_external_ci") {
-          work.set(job.taskId, "poll_ci");
-        } else if (this.isTaskRunnable(task)) {
-          if (!work.has(job.taskId) || work.get(job.taskId) === "reconcile") work.set(job.taskId, "dispatch");
-        }
+  private pump(): Promise<void>[] {
+    if (this.closed) return [];
+    const now = toIso(new Date());
+    this.renewActiveLeases(now);
+
+    const availableSlots = Math.max(0, this.concurrency - this.active.size);
+    const work = new Map<string, "dispatch" | "reconcile" | "stop" | "poll_ci">();
+
+    // Always claim JOB_STOP even when all concurrency slots are busy so stop never stalls.
+    const claimKinds = availableSlots > 0 ? [JOB_DISPATCH, JOB_STOP, JOB_POLL_CI] : [JOB_STOP];
+    const claimed = this.options.writer.outbox.claim({
+      owner: this.owner,
+      now,
+      limit: Math.max(4, availableSlots * 2),
+      leaseMs: this.leaseMs,
+      kinds: claimKinds,
+    });
+    for (const job of claimed) {
+      const existingList = this.claimedJobsByTask.get(job.taskId) ?? [];
+      if (!existingList.some((j) => j.jobId === job.jobId)) {
+        existingList.push({ jobId: job.jobId, kind: job.kind });
+        this.claimedJobsByTask.set(job.taskId, existingList);
       }
-      // A stop intent that outlived its job (restart, lease expiry) is still
-      // honoured: the task row is authoritative, the job is only a wake-up.
-      for (const item of this.options.store.listStoppingTasks()) {
-        if (!work.has(item.taskId)) work.set(item.taskId, "stop");
+      const task = this.options.store.get(job.taskId);
+      if (!task) continue;
+      if (task.status === "stopping") work.set(job.taskId, "stop");
+      else if (job.kind === JOB_POLL_CI && task.status === "waiting" && task.waitingReason === "waiting_external_ci") {
+        work.set(job.taskId, "poll_ci");
+      } else if (this.isTaskRunnable(task)) {
+        if (!work.has(job.taskId) || work.get(job.taskId) === "reconcile") work.set(job.taskId, "dispatch");
       }
+    }
+
+    // A stop intent that outlived its job (restart, lease expiry) is still honoured.
+    for (const item of this.options.store.listStoppingTasks()) {
+      if (!work.has(item.taskId)) work.set(item.taskId, "stop");
+    }
+    if (availableSlots > 0) {
       for (const item of this.options.store.listPendingDispatches()) {
         const task = this.options.store.get(item.taskId);
         if (!task || !this.isTaskRunnable(task)) continue;
@@ -311,43 +341,83 @@ export class TaskRunner {
         if (!this.isTaskRunnable(item)) continue;
         if (!work.has(item.taskId)) work.set(item.taskId, "reconcile");
       }
+    }
 
-      const queue = [...work.entries()].filter(([taskId]) => !this.active.has(taskId));
-      let cursor = 0;
-      const worker = async (): Promise<void> => {
-        for (;;) {
-          const next = queue[cursor++];
-          if (!next) return;
-          const [taskId, mode] = next;
-          if (this.closed) return;
-          this.active.add(taskId);
-          let threwError: string | null = null;
-          const promise = (
-            mode === "dispatch"
-              ? this.advance(taskId)
-              : mode === "stop"
-                ? this.stopTask(taskId)
-                : mode === "poll_ci"
-                  ? this.pollExternalCi(taskId)
-                  : this.reconcileTask(taskId)
-          )
-            .catch((error: unknown) => {
-              threwError = error instanceof Error ? error.message : String(error);
-              this.options.log(`runner ${taskId}: ${threwError}`);
-            })
-            .finally(() => {
-              this.finishClaimedJobs(taskId, threwError);
-              this.active.delete(taskId);
-              this.inflight.delete(promise);
-            });
-          this.inflight.add(promise);
-          await promise;
-        }
-      };
-      const workers = Array.from({ length: Math.min(this.concurrency, Math.max(1, queue.length)) }, () => worker());
-      await Promise.all(workers);
-    } finally {
-      this.running = false;
+    const launched: Promise<void>[] = [];
+    let slotsUsed = 0;
+
+    for (const [taskId, mode] of work.entries()) {
+      if (this.closed) break;
+      if (mode === "stop") {
+        if (this.stopping.has(taskId)) continue;
+        this.stopping.add(taskId);
+        let threwError: string | null = null;
+        const promise = this.stopTask(taskId)
+          .catch((error: unknown) => {
+            threwError = error instanceof Error ? error.message : String(error);
+            this.options.log(`runner stop ${taskId}: ${threwError}`);
+          })
+          .finally(() => {
+            this.finishClaimedJobs(taskId, threwError);
+            this.stopping.delete(taskId);
+            this.inflight.delete(promise);
+            if (this.started && !this.closed) this.schedulePumpFn?.(0);
+          });
+        this.inflight.add(promise);
+        launched.push(promise);
+        continue;
+      }
+
+      if (this.active.has(taskId)) continue;
+      if (slotsUsed >= availableSlots) continue;
+      slotsUsed += 1;
+      this.active.add(taskId);
+      let threwError: string | null = null;
+      const promise = (
+        mode === "dispatch"
+          ? this.advance(taskId)
+          : mode === "poll_ci"
+            ? this.pollExternalCi(taskId)
+            : this.reconcileTask(taskId)
+      )
+        .catch((error: unknown) => {
+          threwError = error instanceof Error ? error.message : String(error);
+          this.options.log(`runner ${taskId}: ${threwError}`);
+        })
+        .finally(() => {
+          this.finishClaimedJobs(taskId, threwError);
+          this.active.delete(taskId);
+          this.inflight.delete(promise);
+          if (this.started && !this.closed) this.schedulePumpFn?.(0);
+        });
+      this.inflight.add(promise);
+      launched.push(promise);
+    }
+
+    return launched;
+  }
+
+  private renewActiveLeases(now: string): void {
+    for (const taskId of this.active) {
+      const jobs = this.claimedJobsByTask.get(taskId);
+      if (!jobs) continue;
+      for (const job of jobs) {
+        this.options.writer.outbox.extendLease(job.jobId, this.owner, this.leaseMs, now);
+      }
+    }
+  }
+
+  /**
+   * Synchronous single pass for deterministic tests and CLI one-shot runs:
+   * scans Watchdog, pumps due tasks into available slots, and awaits all
+   * in-flight work to settle.
+   */
+  async runOnce(): Promise<void> {
+    if (this.closed) return;
+    this.scanWatchdog();
+    this.pump();
+    if (this.inflight.size > 0) {
+      await Promise.all([...this.inflight]);
     }
   }
 
@@ -373,7 +443,7 @@ export class TaskRunner {
     if (!this.watchdog) return;
     const { store } = this.options;
     const now = new Date();
-    const observations = store.listInflightTasks().map((item) => {
+    const observations = store.listActiveTasksForWatchdog().map((item) => {
       const lastActivity = store.getEvidence<string>(item.taskId, "lastActivityAt") ?? item.updatedAt;
       const runStartedAt = store.getEvidence<string>(item.taskId, "runStartedAt") ?? null;
       const failures = store.getEvidence<string[]>(item.taskId, "recentFailures") ?? [];
@@ -1273,11 +1343,13 @@ export class TaskRunner {
    *   it done or spawning duplicate jobs.
    */
   private finishClaimedJobs(taskId: string, threwError: string | null): void {
+    const jobs = this.claimedJobsByTask.get(taskId);
+    if (!jobs || jobs.length === 0) return;
+    this.claimedJobsByTask.delete(taskId);
     const now = toIso(new Date());
     const task = this.options.store.get(taskId);
     const policy = this.options.retryPolicy ?? DEFAULT_RETRY_POLICY;
-    for (const job of this.claimedJobs) {
-      if (job.taskId !== taskId) continue;
+    for (const job of jobs) {
       if (!task || isTerminal(task.status)) {
         this.options.writer.outbox.complete(job.jobId, now);
         continue;
@@ -1290,12 +1362,11 @@ export class TaskRunner {
         (job.kind === JOB_STOP && task.status === "stopping");
       if (needsRetry) {
         const reason = threwError ?? task.waitingReason ?? `still_${task.status}`;
-        this.options.writer.outbox.retry(job.jobId, reason, this.backoffMs(job.taskId, policy), now);
+        this.options.writer.outbox.retry(job.jobId, reason, this.backoffMs(taskId, policy), now);
       } else {
         this.options.writer.outbox.complete(job.jobId, now);
       }
     }
-    this.claimedJobs = this.claimedJobs.filter((job) => job.taskId !== taskId);
   }
 
   /** Exponential backoff bounded by the retry policy. */
