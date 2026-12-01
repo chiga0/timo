@@ -969,7 +969,7 @@ export function App(): React.JSX.Element {
             ) : (
               <>
                 {resultReminders && latestResult && (
-                  <section className="result-strip" aria-label="未读结果">
+                  <section key="result-strip" className="result-strip" aria-label="未读结果">
                     <div className="result-strip-text">
                       <strong>{state.results.count} 项结果待读</strong>
                       <span>{latestResult.title}{latestResult.summary ? ` · ${latestResult.summary}` : ""}</span>
@@ -983,7 +983,7 @@ export function App(): React.JSX.Element {
                   </section>
                 )}
                 <Thread
-                  key={state.activeSessionId ?? "new"}
+                  key={`thread:${state.activeSessionId ?? "new"}`}
                   messages={state.messages}
                   tasks={state.tasks}
                   inbox={state.inbox}
@@ -1006,7 +1006,7 @@ export function App(): React.JSX.Element {
                   onDismissInbox={(taskId, decisionKey) => run(async () => { await api.dismissInbox(taskId, decisionKey); })}
                 />
                 <Composer
-                  key={composerKey}
+                  key={`composer:${composerKey}`}
                   draft={composerDrafts[composerKey] ?? EMPTY_COMPOSER_DRAFT}
                   onDraftChange={(update) => setComposerDrafts((previous) => ({
                     ...previous, [composerKey]: update(previous[composerKey] ?? EMPTY_COMPOSER_DRAFT),
