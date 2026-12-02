@@ -369,7 +369,7 @@ export function Composer(props: {
         />
       </div>
 
-      <div className="compose-footer">
+      <div className="compose-foot">
         {props.onUploadAttachment && (
           <>
             <input
