@@ -305,6 +305,11 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           description: "Registered folder names: Git repositories for repo_delivery, optional context folders for review",
         },
         executorId: { type: "string", description: "Optional executor id (qwen-code|pi|codex|opencode)" },
+        baseRef: {
+          type: "string",
+          description:
+            "Optional Git base branch/ref override for repo_delivery (e.g. a feature branch name or commit SHA). Defaults to the folder's configured baseRef.",
+        },
         checkCommand: { type: "string", description: "Optional custom verification command (repo_delivery only)" },
         requiredCapabilities: {
           type: "array",
@@ -391,9 +396,13 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           },
         };
       }
+      const explicitBaseRef = typeof args.baseRef === "string" ? args.baseRef.trim() : "";
       const repos = selectedFolders.map((folder) => ({
         sourcePath: folder.path,
-        baseRef: mode === "repo_delivery" ? resolveValidBaseRef(folder.path, folder.baseRef) : folder.baseRef || "HEAD",
+        baseRef:
+          mode === "repo_delivery"
+            ? resolveValidBaseRef(folder.path, explicitBaseRef || folder.baseRef)
+            : explicitBaseRef || folder.baseRef || "HEAD",
         name: folder.name,
       }));
 
