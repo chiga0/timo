@@ -56,14 +56,12 @@ export function TaskDetailView(props: {
   const [showProof, setShowProof] = useState(false);
   const [copiedConclusion, setCopiedConclusion] = useState(false);
   const [goal, setGoal] = useState("");
-  const [handoffTarget, setHandoffTarget] = useState("");
   const [steerText, setSteerText] = useState("");
   const [selectedExecutor, setSelectedExecutor] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [localSteers, setLocalSteers] = useState<LocalSteerItem[]>([]);
   const [showRawLog, setShowRawLog] = useState(false);
-  const [railReqExpanded, setRailReqExpanded] = useState(false);
   const pageScrollRef = useRef<HTMLDivElement | null>(null);
   const pageInnerRef = useRef<HTMLDivElement | null>(null);
   const rawLogRef = useRef<HTMLDivElement | null>(null);
@@ -83,7 +81,6 @@ export function TaskDetailView(props: {
     setShowProof(false);
     setLocalSteers([]);
     setShowRawLog(false);
-    setRailReqExpanded(false);
     setAgentMenuOpen(false);
   }, [detail?.taskId]);
 
@@ -127,7 +124,7 @@ export function TaskDetailView(props: {
       <div className="task-page">
         <div className="task-page-bar">
           <button type="button" className="btn btn-sm" onClick={props.onBack}>
-            ← 返回主对话
+            ← 返回
           </button>
           <span className="muted small">加载任务详情…</span>
         </div>
@@ -210,7 +207,7 @@ export function TaskDetailView(props: {
       <header className="task-page-bar">
         <div className="task-page-bar-left">
           <button type="button" className="btn btn-sm" onClick={props.onBack}>
-            ← 返回主对话
+            ← 返回
           </button>
           <span className="vsep" />
           <span className={statusDot(detail.status, isRunning)} />
@@ -326,14 +323,9 @@ export function TaskDetailView(props: {
             </>
           ) : (
             <>
-              {(detail.status === "failed" || detail.status === "stopped" || detail.status === "waiting") && (
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => props.onRetry(detail.taskId)}>
-                  重试任务
-                </button>
-              )}
               {!isTerminal && (
                 <button type="button" className="btn btn-danger btn-sm" onClick={() => setConfirmStop(true)}>
-                  停止任务
+                  停止
                 </button>
               )}
               <button
@@ -477,13 +469,8 @@ export function TaskDetailView(props: {
               <section className="card">
                 <header className="card-head">
                   <span className="row" style={{ gap: 7 }}>
-                    <span>执行进展与结论</span>
-                    {isRunning && (
-                      <span className="row small muted" style={{ gap: 5, fontWeight: 400 }}>
-                        <span className="dot dot-warning dot-pulse" />
-                        <span>实时同步中</span>
-                      </span>
-                    )}
+                    <span>执行流</span>
+                    {isRunning && <span className="dot dot-warning dot-pulse" />}
                   </span>
                   <div className="row" style={{ gap: 8 }}>
                     {props.runIds.length > 1 ? (
@@ -563,9 +550,9 @@ export function TaskDetailView(props: {
                         placeholder={
                           isRunning
                             ? wantsSwitch
-                              ? `输入交接说明（可选），Enter 切换到 ${agentLabel(activeExecutorId)} 继续执行…`
-                              : "向运行中的任务发送纠偏指令（Enter 发送，Shift+Enter 换行）…"
-                            : "补充新要求或直接留空继续执行（Enter 发送，Shift+Enter 换行）…"
+                              ? "交接说明（可选）…"
+                              : "输入纠偏指令…"
+                            : "补充要求，或直接继续…"
                         }
                         value={steerText}
                         onChange={(next) => setSteerText(next)}
@@ -616,14 +603,14 @@ export function TaskDetailView(props: {
                                   ))}
                                   <div className="task-composer-model-row">
                                     <label className="small muted" htmlFor="task-composer-model">
-                                      指定模型（留空用默认）
+                                      模型
                                     </label>
                                     <input
                                       id="task-composer-model"
                                       type="text"
                                       className="input mono"
                                       style={{ fontSize: 12, padding: "5px 8px" }}
-                                      placeholder="如 gpt-5 / qwen3-coder-plus"
+                                      placeholder="默认"
                                       value={selectedModel}
                                       onChange={(event) => setSelectedModel(event.target.value)}
                                     />
@@ -632,13 +619,6 @@ export function TaskDetailView(props: {
                               )}
                             </>
                           )}
-                          <span className="task-composer-hint">
-                            {isRunning
-                              ? wantsSwitch
-                                ? "将中断当前代并交接上下文至新执行器"
-                                : "SSE 实时流输出 · 支持原地纠偏"
-                              : "支持直接补充方案并切换执行器重跑"}
-                          </span>
                         </div>
                         <div className="task-composer-right">
                           <button
@@ -647,13 +627,7 @@ export function TaskDetailView(props: {
                             disabled={isRunning && !wantsSwitch && steerText.trim() === ""}
                             onClick={submitTaskComposer}
                           >
-                            {isRunning
-                              ? wantsSwitch
-                                ? "切换并交接"
-                                : "发送纠偏"
-                              : steerText.trim()
-                                ? "更新并继续"
-                                : "继续执行"}
+                            {isRunning ? (wantsSwitch ? "切换交接" : "发送") : "继续"}
                           </button>
                         </div>
                       </div>
@@ -667,41 +641,24 @@ export function TaskDetailView(props: {
             <aside className="task-page-rail stack" style={{ gap: 12 }}>
               <section className="card">
                 <header className="card-head">
-                  <span>任务概览</span>
+                  <span>概览</span>
                   <span className="mono muted small">v{detail.briefVersion}</span>
                 </header>
-                <div className="card-body stack" style={{ gap: 10 }}>
-                  {detail.requestText && (() => {
-                    const req = detail.requestText.trim();
-                    const isLong = req.length > 160 || req.split("\n").length > 4;
-                    return (
-                      <div className="card-box small stack" style={{ gap: 6, wordBreak: "break-word" }}>
-                        <div className={isLong && !railReqExpanded ? "rail-req-clamped" : ""} style={{ whiteSpace: "pre-wrap" }}>
-                          {req}
-                        </div>
-                        {isLong && (
-                          <button
-                            type="button"
-                            className="btn-link"
-                            style={{ alignSelf: "flex-start" }}
-                            onClick={() => setRailReqExpanded((v) => !v)}
-                          >
-                            {railReqExpanded ? "收起需求 ⌃" : "查看全部需求 ⌄"}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })()}
+                <div className="card-body">
                   <dl className="kv">
                     <dt>状态</dt>
                     <dd>{formatTaskStatus(detail.status, detail.waitingReason)}</dd>
                     <dt>执行器</dt>
                     <dd className="mono">{detail.executorId ?? "—"}</dd>
-                    <dt>等待原因</dt>
-                    <dd>{detail.waitingReason ?? "—"}</dd>
-                    <dt>创建时间</dt>
+                    {detail.waitingReason && (
+                      <>
+                        <dt>等待原因</dt>
+                        <dd>{detail.waitingReason}</dd>
+                      </>
+                    )}
+                    <dt>创建</dt>
                     <dd className="mono">{formatDateTime(detail.createdAt)}</dd>
-                    <dt>最近更新</dt>
+                    <dt>更新</dt>
                     <dd className="mono">{formatDateTime(detail.updatedAt)}</dd>
                   </dl>
                 </div>
@@ -807,7 +764,7 @@ export function TaskDetailView(props: {
                         </div>
                       </>
                     ) : (
-                      <div className="muted">尚无验收记录（代码提交后自动执行）</div>
+                      <div className="muted">暂无验收记录</div>
                     )}
                     {detail.result !== null && showProof && (
                       <pre className="card-box mono" style={{ margin: 0, whiteSpace: "pre-wrap", maxHeight: 280, overflow: "auto" }}>
@@ -820,8 +777,8 @@ export function TaskDetailView(props: {
 
               <details className="card" style={{ padding: 0 }}>
                 <summary className="card-head" style={{ cursor: "pointer", listStyle: "none" }}>
-                  <span>高级控制与运行元信息</span>
-                  <span className="muted small">展开 ⌄</span>
+                  <span>更多信息</span>
+                  <span className="muted small">⌄</span>
                 </summary>
                 <div className="card-body stack" style={{ gap: 10 }}>
                   <div className="stack small">
@@ -842,10 +799,10 @@ export function TaskDetailView(props: {
 
                   {!isTerminal && (
                     <div className="stack small" style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-                      <div style={{ fontWeight: 600 }}>起草约定变更（两阶段确认）</div>
+                      <div style={{ fontWeight: 600 }}>目标变更 Diff</div>
                       <input
                         className="input"
-                        placeholder="输入新的目标描述，生成 Diff 确认卡"
+                        placeholder="输入新目标…"
                         value={goal}
                         onChange={(event) => setGoal(event.target.value)}
                       />
@@ -859,34 +816,6 @@ export function TaskDetailView(props: {
                         }}
                       >
                         生成 Diff（v{detail.briefVersion + 1}）
-                      </button>
-                    </div>
-                  )}
-
-                  {!isTerminal && detail.kind === "repo_delivery" && readyExecutors.length > 0 && (
-                    <div className="stack small" style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-                      <div style={{ fontWeight: 600 }}>切换执行器交接</div>
-                      <select
-                        aria-label="目标执行器"
-                        className="input mono"
-                        value={handoffTarget || readyExecutors.find((e) => e.id !== detail.executorId)?.id || readyExecutors[0]!.id}
-                        onChange={(event) => setHandoffTarget(event.target.value)}
-                      >
-                        {readyExecutors.map((exec) => (
-                          <option key={exec.id} value={exec.id}>
-                            {exec.id}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        className="btn btn-outline-muted btn-sm"
-                        onClick={() => {
-                          const target = handoffTarget || readyExecutors.find((e) => e.id !== detail.executorId)?.id || readyExecutors[0]!.id;
-                          props.onHandoff(detail.taskId, target);
-                        }}
-                      >
-                        作废旧代次并交接（g1 → g2）
                       </button>
                     </div>
                   )}

@@ -339,8 +339,8 @@ export function Composer(props: {
               value={text}
               placeholder={
                 mode === "repo_delivery"
-                  ? "向 Timo 提问、交办事情或查进度…"
-                  : "粘贴 SSE 日志或描述需要诊断的问题…"
+                  ? "发消息或交办任务…"
+                  : "粘贴 SSE 日志或描述问题…"
               }
               onChange={(next) => patchDraft({ text: next })}
               onPaste={(event) => {
@@ -463,7 +463,7 @@ export function Composer(props: {
                       type="button"
                       className="icon-btn"
                       disabled={props.disabled || uploadingCount > 0}
-                      title="上传图片或文件（也支持直接粘贴截图或拖拽放入）"
+                      title="添加附件"
                       aria-label="上传图片或文件"
                       onClick={() => fileInputRef.current?.click()}
                     >

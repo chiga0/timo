@@ -2330,11 +2330,6 @@ button {
   gap: 4px;
 }
 
-.task-composer-hint {
-  font-size: 11px;
-  color: var(--muted);
-}
-
 /* Codex-style Task Detail Chat Timeline & Collapsible Work Groups */
 .task-timeline-flow {
   padding: 4px 2px;

@@ -478,7 +478,7 @@ function InlineTaskCard(props: {
               className="task-conclusion-toggle"
               onClick={() => setExpanded((v) => !v)}
             >
-              {expanded ? "收起结论 ⌃" : "展开完整结论 ⌄"}
+              {expanded ? "收起 ⌃" : "展开 ⌄"}
             </button>
           )}
         </div>
@@ -551,7 +551,7 @@ function buildLiveLine(
     return describeTaskOutcome(task);
   }
   if (task.status === "stopped") {
-    return "已停止，可随时点击「重试任务」重新执行";
+    return "已停止";
   }
   if (task.status === "verifying") {
     return "代码已提交，正在隔离环境中运行独立验收…";
