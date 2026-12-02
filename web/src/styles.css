@@ -2214,6 +2214,127 @@ button {
   border-top: 1px solid var(--border);
 }
 
+.task-composer {
+  margin-top: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--bg);
+  padding: 10px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.task-composer:focus-within {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.task-composer-input {
+  width: 100%;
+  min-height: 64px;
+  max-height: 200px;
+  overflow-y: auto;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.55;
+  outline: none;
+  padding: 2px 0;
+}
+
+.task-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.task-composer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: relative;
+}
+
+.task-composer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-composer-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.task-composer-picker:hover {
+  border-color: var(--ink);
+}
+
+.task-composer-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  width: 260px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-composer-popover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.task-composer-popover-item:hover,
+.task-composer-popover-item.active {
+  background: var(--surface);
+}
+
+.task-composer-model-row {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.task-composer-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 /* Codex-style Task Detail Chat Timeline & Collapsible Work Groups */
 .task-timeline-flow {
   padding: 4px 2px;

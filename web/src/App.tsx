@@ -941,6 +941,7 @@ export function App(): React.JSX.Element {
                 detail={state.detail}
                 events={state.events}
                 executors={state.executors}
+                settings={state.settings}
                 runIds={state.runIds}
                 activeRunId={state.activeRunId}
                 runEvents={state.runEvents}
@@ -952,11 +953,25 @@ export function App(): React.JSX.Element {
                   const res = await api.steer(taskId, message);
                   return { accepted: res.accepted, reason: res.reason };
                 }}
-                onHandoff={(taskId, executorId) => run(async () => { await api.handoff(taskId, executorId); })}
+                onHandoff={(taskId, executorId, reason, model) =>
+                  run(async () => {
+                    await api.handoff(taskId, executorId, reason, model);
+                  })
+                }
                 onReconcileOperation={(operationId) => run(async () => { await api.reconcileOperation(operationId); })}
                 onResolveOperation={(operationId, resolution) => run(async () => { await api.resolveOperation(operationId, resolution); })}
                 onStop={(taskId) => run(async () => { await api.stop(taskId); })}
-                onRetry={(taskId) => run(async () => { await api.retry(taskId); })}
+                onRetry={(taskId, options) =>
+                  run(async () => {
+                    await api.retry(taskId, options);
+                  })
+                }
+                onAmendAndRetry={(taskId, expectedBriefVersion, nextGoal, options) =>
+                  run(async () => {
+                    await api.amend(taskId, expectedBriefVersion, nextGoal);
+                    await api.retry(taskId, options);
+                  })
+                }
                 onRenameTask={(taskId, title) => void handleRenameTask(taskId, title)}
                 onArchiveTask={(taskId, archived) => void handleArchiveTask(taskId, archived)}
                 onDeleteTask={(taskId, force) => void handleDeleteTask(taskId, force)}

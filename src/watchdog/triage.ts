@@ -25,6 +25,25 @@ export interface TriageAction {
   signalKind: WatchdogKind;
   decision: "steered" | "handoff" | "escalated_blocked" | "ignored";
   detail: string;
+  diagnosis?: string;
+}
+
+export interface ChiefTriageInput {
+  taskId: string;
+  signalKind: WatchdogKind;
+  detail: string;
+  currentExecutor: string;
+  availableExecutors: string[];
+  briefGoal: string;
+  recentFailures: string[];
+  triedActions: string[];
+}
+
+export interface ChiefTriageDecision {
+  action: "steer" | "handoff" | "escalate";
+  diagnosis: string;
+  instruction?: string;
+  targetExecutor?: string;
 }
 
 export interface WatchdogTriageDeps {
@@ -34,6 +53,8 @@ export interface WatchdogTriageDeps {
   handoff?: (taskId: string, toExecutor: string, reason: string) => Promise<{ toGeneration: number }>;
   /** Interrupts the currently running executor when escalating to waiting/blocked. */
   interrupt?: (taskId: string) => Promise<void>;
+  /** Optional Chief-of-Staff LLM consultation for intelligent root-cause triage on stall/loop. */
+  consultChief?: (input: ChiefTriageInput) => Promise<ChiefTriageDecision | null>;
   /** Lists currently ready executor ids for optional fallback handoff. */
   availableExecutors?: () => string[];
   /** Maximum automatic steer injections per task before escalating (default 1). */
@@ -73,53 +94,123 @@ export class WatchdogTriageEngine {
     const handoffCount = this.deps.store.getEvidence<number>(event.taskId, "triageHandoffCount") ?? 0;
     const triedActions = this.deps.store.getEvidence<string[]>(event.taskId, "triageTriedActions") ?? [];
 
-    // 1. Try in-place steering for loop / scope_drift / soft_deadline / stall when budget allows.
-    if (this.deps.steer && steerCount < this.maxAutoSteers) {
-      const instruction = buildSteerInstruction(kind, detail);
-      const result = await this.deps.steer(event.taskId, instruction);
-      if (result.accepted) {
-        this.deps.store.setEvidence(event.taskId, "triageSteerCount", steerCount + 1, nowIso);
-        this.deps.store.setEvidence(event.taskId, "triageTriedActions", [...triedActions, `steer(${kind})`], nowIso);
-        this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "steered", kind, instruction, at: nowIso }, nowIso);
-        this.deps.log?.(`watchdog triage: steered ${event.taskId} for ${kind}`);
-        return { taskId: event.taskId, signalKind: kind, decision: "steered", detail: instruction };
-      }
-    }
-
     // Soft warnings (`scope_drift`, `soft_deadline`) never kill or hand off a
     // working executor: only inject a non-disruptive steer when supported,
     // otherwise log and let the run finish. Only genuine `stall` / `loop`
-    // anomalies are allowed to interrupt, hand off, or park the task.
+    // anomalies wake Chief-of-Staff triage or interrupt/handoff/park the task.
     if (kind === "scope_drift" || kind === "soft_deadline") {
+      if (this.deps.steer && steerCount < this.maxAutoSteers) {
+        const instruction = buildSteerInstruction(kind, detail);
+        const result = await this.deps.steer(event.taskId, instruction);
+        if (result.accepted) {
+          this.deps.store.setEvidence(event.taskId, "triageSteerCount", steerCount + 1, nowIso);
+          this.deps.store.setEvidence(event.taskId, "triageTriedActions", [...triedActions, `steer(${kind})`], nowIso);
+          this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "steered", kind, instruction, at: nowIso }, nowIso);
+          this.deps.log?.(`watchdog triage: steered ${event.taskId} for ${kind}`);
+          return { taskId: event.taskId, signalKind: kind, decision: "steered", detail: instruction };
+        }
+      }
       this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "ignored", kind, detail, at: nowIso }, nowIso);
       this.deps.log?.(`watchdog triage: soft warning ${kind} on ${event.taskId} (${detail}); keeping live run intact`);
       return { taskId: event.taskId, signalKind: kind, decision: "ignored", detail: `soft warning (${kind}): ${detail}` };
     }
 
-    // 2. Try immutable g1->g2 handoff to an alternate ready executor when available.
-    if (this.deps.handoff && this.deps.availableExecutors && handoffCount < this.maxAutoHandoffs) {
+    // Consult Chief-of-Staff LLM on genuine stall/loop when wired; falls back
+    // seamlessly to deterministic triage if unavailable or timed out.
+    let chiefDecision: ChiefTriageDecision | null = null;
+    if (this.deps.consultChief) {
+      const view = this.deps.store.view(event.taskId);
+      const recentFailures = this.deps.store.getEvidence<string[]>(event.taskId, "recentFailures") ?? [];
+      try {
+        chiefDecision = await this.deps.consultChief({
+          taskId: event.taskId,
+          signalKind: kind,
+          detail,
+          currentExecutor: task.executorId ?? "",
+          availableExecutors: this.deps.availableExecutors?.() ?? [],
+          briefGoal: view?.brief.goal ?? "",
+          recentFailures,
+          triedActions,
+        });
+        if (chiefDecision) {
+          this.deps.log?.(`watchdog chief triage on ${event.taskId}: action=${chiefDecision.action} (${chiefDecision.diagnosis.slice(0, 120)})`);
+        }
+      } catch (error) {
+        this.deps.log?.(`watchdog chief triage failed on ${event.taskId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    const diagnosis = chiefDecision?.diagnosis?.trim();
+
+    // 1. Try in-place steering when Chief recommends steer (or default fallback) and budget allows.
+    const wantSteer = !chiefDecision || chiefDecision.action === "steer";
+    if (wantSteer && this.deps.steer && steerCount < this.maxAutoSteers) {
+      const instruction = chiefDecision?.instruction?.trim() || buildSteerInstruction(kind, detail);
+      const result = await this.deps.steer(event.taskId, instruction);
+      if (result.accepted) {
+        this.deps.store.setEvidence(event.taskId, "triageSteerCount", steerCount + 1, nowIso);
+        this.deps.store.setEvidence(event.taskId, "triageTriedActions", [...triedActions, `steer(${kind})`], nowIso);
+        this.deps.store.setEvidence(
+          event.taskId,
+          "lastTriageAction",
+          { decision: "steered", kind, instruction, ...(diagnosis ? { diagnosis } : {}), at: nowIso },
+          nowIso,
+        );
+        this.deps.log?.(`watchdog triage: steered ${event.taskId} for ${kind}`);
+        return { taskId: event.taskId, signalKind: kind, decision: "steered", detail: instruction, ...(diagnosis ? { diagnosis } : {}) };
+      }
+    }
+
+    // 2. Try immutable g1->g2 handoff when Chief recommends handoff (or steer was rejected) and budget allows.
+    const wantHandoff = !chiefDecision || chiefDecision.action === "handoff" || chiefDecision.action === "steer";
+    if (wantHandoff && this.deps.handoff && this.deps.availableExecutors && handoffCount < this.maxAutoHandoffs) {
       const currentExec = task.executorId ?? "";
-      const alternate = this.deps.availableExecutors().find((id) => id !== currentExec);
-      if (alternate) {
+      const ready = this.deps.availableExecutors();
+      const preferred =
+        chiefDecision?.targetExecutor && ready.includes(chiefDecision.targetExecutor) && chiefDecision.targetExecutor !== currentExec
+          ? chiefDecision.targetExecutor
+          : ready.find((id) => id !== currentExec);
+      if (preferred) {
         try {
-          const moved = await this.deps.handoff(event.taskId, alternate, `watchdog triage (${kind}): ${detail}`);
+          const reason = diagnosis
+            ? `Chief 会诊交接（${kind}）：${diagnosis}${chiefDecision?.instruction ? `；建议：${chiefDecision.instruction}` : ""}`
+            : `watchdog triage (${kind}): ${detail}`;
+          const moved = await this.deps.handoff(event.taskId, preferred, reason);
           this.deps.store.setEvidence(event.taskId, "triageHandoffCount", handoffCount + 1, nowIso);
-          this.deps.store.setEvidence(event.taskId, "triageTriedActions", [...triedActions, `handoff(${currentExec}->${alternate})`], nowIso);
-          this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "handoff", kind, toExecutor: alternate, toGeneration: moved.toGeneration, at: nowIso }, nowIso);
-          this.deps.log?.(`watchdog triage: handed off ${event.taskId} to ${alternate} (g${moved.toGeneration})`);
-          return { taskId: event.taskId, signalKind: kind, decision: "handoff", detail: `switched to ${alternate} (g${moved.toGeneration})` };
+          this.deps.store.setEvidence(event.taskId, "triageTriedActions", [...triedActions, `handoff(${currentExec}->${preferred})`], nowIso);
+          this.deps.store.setEvidence(
+            event.taskId,
+            "lastTriageAction",
+            { decision: "handoff", kind, toExecutor: preferred, toGeneration: moved.toGeneration, ...(diagnosis ? { diagnosis } : {}), at: nowIso },
+            nowIso,
+          );
+          this.deps.log?.(`watchdog triage: handed off ${event.taskId} to ${preferred} (g${moved.toGeneration})`);
+          return {
+            taskId: event.taskId,
+            signalKind: kind,
+            decision: "handoff",
+            detail: `switched to ${preferred} (g${moved.toGeneration})`,
+            ...(diagnosis ? { diagnosis } : {}),
+          };
         } catch {
           // Fall through to structured human escalation.
         }
       }
     }
 
-    // 3. Cannot converge automatically: escalate ONE structured blocked help card
-    //    and park the task so remaining budget is not burned further.
-    const summary = `自动会诊无法收敛（${kind}）：${detail}。已尝试：${triedActions.length > 0 ? triedActions.join(" -> ") : "无自动恢复动作"}`;
+    // 3. Cannot converge automatically (or Chief decided human intervention is needed):
+    //    escalate ONE structured blocked help card and stop the hung process.
+    const summary = diagnosis
+      ? `Chief 会诊建议人工介入（${kind}）：${diagnosis}。已尝试：${triedActions.length > 0 ? triedActions.join(" -> ") : "无自动恢复动作"}`
+      : `自动会诊无法收敛（${kind}）：${detail}。已尝试：${triedActions.length > 0 ? triedActions.join(" -> ") : "无自动恢复动作"}`;
     const escalationCount = (this.deps.store.getEvidence<number>(event.taskId, "triageEscalations") ?? 0) + 1;
     this.deps.store.setEvidence(event.taskId, "triageEscalations", escalationCount, nowIso);
-    this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "escalated_blocked", kind, summary, at: nowIso }, nowIso);
+    this.deps.store.setEvidence(
+      event.taskId,
+      "lastTriageAction",
+      { decision: "escalated_blocked", kind, summary, ...(diagnosis ? { diagnosis } : {}), at: nowIso },
+      nowIso,
+    );
 
     this.deps.writer.commit({
       taskId: event.taskId,
@@ -129,6 +220,7 @@ export class WatchdogTriageEngine {
         action: "resolve_watchdog_block",
         signalKind: kind,
         reason: summary,
+        ...(diagnosis ? { diagnosis } : {}),
         triedActions,
         options: ["人工接管", "换执行器继续", "停止任务"],
       },
@@ -145,7 +237,7 @@ export class WatchdogTriageEngine {
       await this.deps.interrupt(event.taskId).catch(() => {});
     }
     this.deps.log?.(`watchdog triage: escalated ${event.taskId} (${kind}) to human`);
-    return { taskId: event.taskId, signalKind: kind, decision: "escalated_blocked", detail: summary };
+    return { taskId: event.taskId, signalKind: kind, decision: "escalated_blocked", detail: summary, ...(diagnosis ? { diagnosis } : {}) };
   }
 }
 

@@ -15,7 +15,7 @@ import type { TypedEventBus } from "../events/bus.js";
 import { toIso, newId } from "../util.js";
 import { SSE_CANDIDATE_SCHEMA } from "../sse/contract.js";
 import { WatchdogMonitor, type WatchdogThresholds } from "../watchdog/monitor.js";
-import { WatchdogTriageEngine } from "../watchdog/triage.js";
+import { WatchdogTriageEngine, type ChiefTriageDecision, type ChiefTriageInput } from "../watchdog/triage.js";
 import type { RunStreamStore } from "../workspace/run-stream.js";
 import { ExecutorUnavailableError, type ExecutorRegistry, type RunStreamEvent } from "../adapters/execution.js";
 import { WorkspaceError, type PreparedWorkspace, type WorkspaceManager } from "../workspace/manager.js";
@@ -127,6 +127,7 @@ export class TaskRunner {
             writer: options.writer,
             steer: (taskId, msg) => this.steerTask(taskId, msg),
             interrupt: (taskId) => this.interruptTask(taskId),
+            consultChief: options.executors ? (input) => this.consultChiefForTriage(input) : undefined,
             handoff: options.workspaces
               ? async (taskId, toExecutor, reason) => {
                   const res = await options.service.handoffTask(taskId, {
@@ -156,6 +157,102 @@ export class TaskRunner {
     } catch {
       // Best-effort interrupt; fencing token is already revoked.
     }
+  }
+
+  /**
+   * Invokes the Chief-of-Staff LLM (1-shot, read-only, 45s cap) to diagnose a
+   * Watchdog `stall` / `loop` anomaly from recent RunStream logs and decide
+   * whether to `steer`, `handoff`, or `escalate` to the human.
+   */
+  private async consultChiefForTriage(input: ChiefTriageInput): Promise<ChiefTriageDecision | null> {
+    const executors = this.options.executors;
+    if (!executors) return null;
+    const ready = executors.snapshot().filter((e) => e.available);
+    if (ready.length === 0) return null;
+    const preferredChief = this.options.settingsStore?.load().assistant.defaultExecutor;
+    const chiefExec =
+      ready.find((e) => e.id === preferredChief)?.id ??
+      ready.find((e) => e.id !== input.currentExecutor)?.id ??
+      ready[0]!.id;
+    const adapter = executors.require(chiefExec);
+    const chiefModel = this.options.settingsStore?.load().assistant.executorModels[chiefExec];
+
+    // Gather recent RunStream lines for diagnosis context.
+    let recentLines = "(无近期执行流日志)";
+    const live = this.liveRuns.get(input.taskId);
+    if (live && this.options.runStreams) {
+      try {
+        const events = this.options.runStreams.read(input.taskId, live.runId);
+        const tail = events.slice(-20).map((e) => `[${e.seq}][${e.type}] ${e.summary.slice(0, 220)}`);
+        if (tail.length > 0) recentLines = tail.join("\n");
+      } catch {
+        // ignore unreadable stream
+      }
+    }
+
+    const prompt = [
+      "你是 Timo 总助理（Chief-of-Staff）。下面有一个后台任务触发了 Watchdog 异常，请结合日志判断根因并只输出一个 JSON 对象（不要输出多余解释）：",
+      `{"action":"steer"|"handoff"|"escalate","diagnosis":"一句话中文根因判断","instruction":"若 steer/handoff，给出具体可执行的中文纠偏/交接指引","targetExecutor":"若 handoff，从可用执行器中选一个不同于当前的 id"}`,
+      "",
+      `任务 ID: ${input.taskId}`,
+      `异常类型: ${input.signalKind} (${input.detail})`,
+      `当前执行器: ${input.currentExecutor || "unknown"}`,
+      `可用执行器: ${input.availableExecutors.join(", ") || "none"}`,
+      `已尝试恢复: ${input.triedActions.join(" -> ") || "无"}`,
+      `任务目标: ${input.briefGoal.slice(0, 600)}`,
+      `近期失败指纹: ${input.recentFailures.slice(-5).join(" | ") || "无"}`,
+      "近期执行流尾部:",
+      recentLines,
+    ].join("\n");
+
+    const triageRunId = `triage-${input.taskId.slice(0, 8)}-${newId().slice(0, 6)}`;
+    let finalText = "";
+    try {
+      const res = await adapter.spawn(
+        {
+          taskId: input.taskId,
+          runId: triageRunId,
+          cwd: tmpdir(),
+          prompt,
+          ...(chiefModel ? { model: chiefModel } : {}),
+          timeoutMs: 45_000,
+        },
+        (ev) => {
+          if (ev.type === "text_delta" && typeof (ev.data as { delta?: unknown } | undefined)?.delta === "string") {
+            finalText += (ev.data as { delta: string }).delta;
+          }
+        },
+      );
+      if (res.output) finalText = res.output;
+    } catch {
+      return null;
+    }
+
+    const parsed = extractJsonObject(finalText) as Record<string, unknown> | null;
+    if (!parsed) return null;
+    const action = parsed.action === "steer" || parsed.action === "handoff" || parsed.action === "escalate" ? parsed.action : null;
+    const diagnosis = typeof parsed.diagnosis === "string" ? parsed.diagnosis.trim() : "";
+    if (!action || !diagnosis) return null;
+    const decision: ChiefTriageDecision = {
+      action,
+      diagnosis,
+      ...(typeof parsed.instruction === "string" && parsed.instruction.trim() ? { instruction: parsed.instruction.trim() } : {}),
+      ...(typeof parsed.targetExecutor === "string" && parsed.targetExecutor.trim() ? { targetExecutor: parsed.targetExecutor.trim() } : {}),
+    };
+
+    if (live && this.options.runStreams) {
+      live.seq += 1;
+      this.options.runStreams.append({
+        seq: live.seq,
+        runId: live.runId,
+        taskId: input.taskId,
+        type: "status",
+        at: Date.now(),
+        summary: `[Chief 智能会诊 → ${decision.action}] ${decision.diagnosis}`,
+        data: { chiefTriage: true, ...decision },
+      });
+    }
+    return decision;
   }
 
   /** Returns the active live run for a task, if any. */

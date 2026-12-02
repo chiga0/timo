@@ -461,3 +461,102 @@ test("Step 5.2 (S03): multi-task Amendment Diff proposal isolates tasks and refu
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("WatchdogTriageEngine consults Chief LLM on stall/loop, interrupts hung run on escalate, and keeps scope_drift non-disruptive", async () => {
+  const home = mkdtempSync(join(tmpdir(), "timo-chief-triage-"));
+  const config = defaultConfig({}, home);
+  const { service, db, writer } = TaskService.open(config);
+  const store = new TaskStore(db);
+
+  try {
+    const created = service.createTask({
+      requestId: "chief-triage-1",
+      log: new TextEncoder().encode("2026-11-27T00:00:00Z conn=c1 event=connected\n"),
+    });
+    store.setStatus(created.taskId, "running", null, new Date().toISOString());
+
+    const handedOffTo: string[] = [];
+    const interrupted: string[] = [];
+    let chiefCalls = 0;
+
+    const triage = new WatchdogTriageEngine({
+      store,
+      writer,
+      steer: async () => ({ accepted: false, runId: "r1", reason: "unsupported" }),
+      handoff: async (_taskId, toExec) => {
+        handedOffTo.push(toExec);
+        return { toGeneration: 2 };
+      },
+      interrupt: async (id) => {
+        interrupted.push(id);
+      },
+      availableExecutors: () => ["codex", "pi"],
+      consultChief: async (input) => {
+        chiefCalls += 1;
+        if (input.signalKind === "stall") {
+          return {
+            action: "handoff",
+            diagnosis: "子进程等待网络响应卡死，建议切换 pi 接棒",
+            instruction: "跳过在线安装，使用本地缓存继续",
+            targetExecutor: "pi",
+          };
+        }
+        return {
+          action: "escalate",
+          diagnosis: "缺少外部凭据导致持续失败，需要人工确认",
+        };
+      },
+    });
+
+    // 1. Soft warning scope_drift must NOT interrupt or hand off a working run.
+    const soft = await triage.handleSignal({
+      eventId: "e-soft",
+      idempotencyKey: "k-soft",
+      seq: 1,
+      taskId: created.taskId,
+      type: "watchdog_signal",
+      payload: { kind: "scope_drift", detail: "changed 45 files" },
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(soft.decision, "ignored");
+    assert.equal(chiefCalls, 0);
+    assert.equal(handedOffTo.length, 0);
+    assert.equal(interrupted.length, 0);
+
+    // 2. Genuine stall wakes Chief LLM -> executes Chief's handoff target ("pi").
+    const stallAction = await triage.handleSignal({
+      eventId: "e-stall",
+      idempotencyKey: "k-stall",
+      seq: 2,
+      taskId: created.taskId,
+      type: "watchdog_signal",
+      payload: { kind: "stall", detail: "no activity for 720s" },
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(chiefCalls, 1);
+    assert.equal(stallAction.decision, "handoff");
+    assert.deepEqual(handedOffTo, ["pi"]);
+    assert.match(stallAction.diagnosis ?? "", /切换 pi/);
+
+    // 3. Genuine loop where Chief decides escalate -> parks in waiting + interrupts hung run.
+    const loopAction = await triage.handleSignal({
+      eventId: "e-loop",
+      idempotencyKey: "k-loop",
+      seq: 3,
+      taskId: created.taskId,
+      type: "watchdog_signal",
+      payload: { kind: "loop", detail: "3 consecutive auth failures" },
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(chiefCalls, 2);
+    assert.equal(loopAction.decision, "escalated_blocked");
+    assert.deepEqual(interrupted, [created.taskId]);
+    assert.equal(service.getTask(created.taskId).status, "waiting");
+    const inboxCard = service.listInbox().find((i) => i.taskId === created.taskId);
+    assert.ok(inboxCard);
+    assert.match(inboxCard!.summary, /缺少外部凭据/);
+  } finally {
+    service.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -499,10 +499,15 @@ export class Api {
     });
   }
 
-  handoff(taskId: string, executorId: string, reason = "Web 界面切换执行器"): Promise<{ taskId: string; fromGeneration: number; toGeneration: number; toExecutor: string }> {
+  handoff(
+    taskId: string,
+    executorId: string,
+    reason = "Web 界面切换执行器",
+    model?: string,
+  ): Promise<{ taskId: string; fromGeneration: number; toGeneration: number; toExecutor: string }> {
     return this.call(`/api/tasks/${encodeURIComponent(taskId)}/handoff`, {
       method: "POST",
-      body: JSON.stringify({ executorId, reason }),
+      body: JSON.stringify({ executorId, reason, ...(model ? { model } : {}) }),
     });
   }
 
@@ -773,8 +778,14 @@ export class Api {
     return this.call(`/api/tasks/${encodeURIComponent(taskId)}/stop`, { method: "POST", body: JSON.stringify({ reason: "user_requested" }) });
   }
 
-  retry(taskId: string): Promise<{ taskId: string; status: string; generation: number }> {
-    return this.call(`/api/tasks/${encodeURIComponent(taskId)}/retry`, { method: "POST", body: JSON.stringify({}) });
+  retry(
+    taskId: string,
+    options?: { executorId?: string; model?: string },
+  ): Promise<{ taskId: string; status: string; generation: number }> {
+    return this.call(`/api/tasks/${encodeURIComponent(taskId)}/retry`, {
+      method: "POST",
+      body: JSON.stringify(options ?? {}),
+    });
   }
 
   dismissInbox(taskId: string, decisionKey: string): Promise<{ dismissed: boolean }> {
