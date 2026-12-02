@@ -1,5 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import {
   buildIsolatedWorkerEnv,
   type ExecutionAdapter,
@@ -137,6 +138,10 @@ export class CodexAdapter implements ExecutionAdapter {
       args.push(...this.extraArgs, resumeThreadId, request.prompt);
     } else {
       args.push("--json", "-C", request.cwd, "--sandbox", this.sandbox, "--skip-git-repo-check");
+      const worktreeGitCommonDir = resolveWorktreeGitCommonDir(request.cwd);
+      if (worktreeGitCommonDir) {
+        args.push("--add-dir", worktreeGitCommonDir);
+      }
       if (request.model && request.model !== "default" && request.model !== "pending") {
         args.push("-m", request.model);
       }
@@ -321,6 +326,25 @@ export class CodexAdapter implements ExecutionAdapter {
       }
     }, 2_000);
     escalate.unref?.();
+  }
+}
+
+function resolveWorktreeGitCommonDir(cwd: string): string | null {
+  try {
+    const dotGit = join(cwd, ".git");
+    if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return null;
+    const raw = readFileSync(dotGit, "utf8");
+    const match = raw.match(/^gitdir:\s*(.+)$/m);
+    if (!match?.[1]) return null;
+    const gitdir = resolve(cwd, match[1].trim());
+    const commondirFile = join(gitdir, "commondir");
+    if (existsSync(commondirFile)) {
+      const rel = readFileSync(commondirFile, "utf8").trim();
+      if (rel) return resolve(gitdir, rel);
+    }
+    return dirname(dirname(gitdir));
+  } catch {
+    return null;
   }
 }
 

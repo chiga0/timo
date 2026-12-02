@@ -51,7 +51,7 @@ export async function executeHandoffTask(
   const { store, writer, policy, now: getNow, errors } = deps;
   const view = store.view(taskId);
   if (!view) throw errors.notFound(`task ${taskId} not found`);
-  if (isTerminal(view.task.status) || view.task.status === "stopping") {
+  if (view.task.status === "completed" || view.task.status === "stopping") {
     throw errors.conflict("task_terminated", `task ${taskId} is ${view.task.status} and cannot be handed off`);
   }
   const toExecutor = input.toExecutor.trim();
