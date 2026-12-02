@@ -504,18 +504,45 @@ export function Composer(props: {
 
         <div className="row" style={{ marginLeft: "auto", gap: 6 }}>
           {props.isStreaming && props.onStopStreaming && !hasText && attachments.length === 0 ? (
-            <button type="button" className="btn btn-danger btn-sm" onClick={props.onStopStreaming}>
-              停止
+            <button
+              type="button"
+              className="compose-send-btn is-stop"
+              aria-label="停止"
+              title="停止"
+              onClick={props.onStopStreaming}
+            >
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                <rect x="1.5" y="1.5" width="9" height="9" rx="2" />
+              </svg>
+            </button>
+          ) : props.submitLabel && props.submitLabel !== "发送" ? (
+            <button
+              type="button"
+              id={props.inline ? undefined : "composer-submit"}
+              className="compose-send-pill"
+              disabled={!canSubmit}
+              onClick={submit}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 19V5" />
+                <path d="m6 11 6-6 6 6" />
+              </svg>
+              <span>{props.submitLabel}</span>
             </button>
           ) : (
             <button
               type="button"
               id={props.inline ? undefined : "composer-submit"}
-              className="btn btn-primary btn-sm"
+              className="compose-send-btn"
+              aria-label="发送"
+              title="发送"
               disabled={!canSubmit}
               onClick={submit}
             >
-              {props.submitLabel ?? "发送"}
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 19V5" />
+                <path d="m6 11 6-6 6 6" />
+              </svg>
             </button>
           )}
         </div>
