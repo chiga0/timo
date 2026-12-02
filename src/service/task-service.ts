@@ -1633,15 +1633,22 @@ function isValidUtf8(bytes: Uint8Array): boolean {
   }
 }
 
+const GENERIC_HEADING_RE =
+  /^#{1,6}\s*(goal|objective|task|summary|background|context|目标|任务|需求|背景)\s*:?$/i;
+
 function summarizeTaskTitle(raw: string, kind: TaskKind, taskId: string): string {
   const firstLine = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.length > 0);
+    .find((line) => line.length > 0 && !GENERIC_HEADING_RE.test(line));
   if (!firstLine) {
     return kind === "sse_log" ? `日志诊断 · ${taskId.slice(0, 8)}` : `开发任务 · ${taskId.slice(0, 8)}`;
   }
-  return firstLine.length > 48 ? `${firstLine.slice(0, 47)}…` : firstLine;
+  const cleaned = firstLine.replace(/^#{1,6}\s+/, "").replace(/^[-*]\s+/, "").trim();
+  if (!cleaned) {
+    return kind === "sse_log" ? `日志诊断 · ${taskId.slice(0, 8)}` : `开发任务 · ${taskId.slice(0, 8)}`;
+  }
+  return cleaned.length > 48 ? `${cleaned.slice(0, 47)}…` : cleaned;
 }
 
 export { RequestConflictError };

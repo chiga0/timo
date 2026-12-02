@@ -204,6 +204,11 @@ export class QwenCodeAdapter implements ExecutionAdapter {
     }
     if (request.timeoutMs && request.timeoutMs > 0) {
       args.push("--max-wall-time", `${Math.max(1, Math.ceil(request.timeoutMs / 1000))}s`);
+    } else {
+      // Override qwen-code CLI's built-in 600s headless wall-clock default so
+      // long-running tasks are governed by Timo's Watchdog rather than aborting
+      // with exit code 55 mid-verification.
+      args.push("--max-wall-time", "4h");
     }
 
     const workerEnv = buildIsolatedWorkerEnv(process.env, {
