@@ -1,9 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import type { ExecutorDescriptor, InboxItem, Proposal, RunStreamEvent, TaskDetail, TaskEvent, UserSettings } from "../api.js";
+import type {
+  ExecutorDescriptor,
+  ExecutorProviderCatalog,
+  InboxItem,
+  Proposal,
+  RunStreamEvent,
+  SkillRecord,
+  TaskDetail,
+  TaskEvent,
+  UserSettings,
+} from "../api.js";
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
+import { Composer, EMPTY_COMPOSER_DRAFT, type ComposerDraft } from "./Composer.js";
 import { TaskTimeline, type LocalSteerItem } from "./TaskTimeline.js";
 import { ScrollToBottomButton, useAutoScroll } from "./ScrollNav.js";
-import { PlainTextInput } from "./PlainTextInput.js";
 import { formatTaskStatus } from "../status.js";
 import { useImeGuard } from "./ime.js";
 
@@ -20,6 +30,8 @@ export function TaskDetailView(props: {
   detail: TaskDetail | null;
   events: TaskEvent[];
   executors: ExecutorDescriptor[];
+  executorProviders?: Record<string, ExecutorProviderCatalog>;
+  skills?: SkillRecord[];
   settings?: UserSettings | null;
   runIds: string[];
   activeRunId: string | null;
@@ -56,16 +68,14 @@ export function TaskDetailView(props: {
   const [showProof, setShowProof] = useState(false);
   const [copiedConclusion, setCopiedConclusion] = useState(false);
   const [goal, setGoal] = useState("");
-  const [steerText, setSteerText] = useState("");
+  const [composerDraft, setComposerDraft] = useState<ComposerDraft>(EMPTY_COMPOSER_DRAFT);
   const [selectedExecutor, setSelectedExecutor] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
-  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [localSteers, setLocalSteers] = useState<LocalSteerItem[]>([]);
   const [showRawLog, setShowRawLog] = useState(false);
   const pageScrollRef = useRef<HTMLDivElement | null>(null);
   const pageInnerRef = useRef<HTMLDivElement | null>(null);
   const rawLogRef = useRef<HTMLDivElement | null>(null);
-  const agentMenuRef = useRef<HTMLDivElement | null>(null);
   const ime = useImeGuard();
 
   const detail = props.detail;
@@ -81,7 +91,7 @@ export function TaskDetailView(props: {
     setShowProof(false);
     setLocalSteers([]);
     setShowRawLog(false);
-    setAgentMenuOpen(false);
+    setComposerDraft(EMPTY_COMPOSER_DRAFT);
   }, [detail?.taskId]);
 
   useEffect(() => {
@@ -90,17 +100,6 @@ export function TaskDetailView(props: {
     const saved = nextExec ? props.settings?.assistant.executorModels[nextExec] ?? "" : "";
     setSelectedModel(saved);
   }, [detail?.taskId, detail?.executorId]);
-
-  useEffect(() => {
-    if (!agentMenuOpen) return;
-    const onDocClick = (event: MouseEvent) => {
-      if (agentMenuRef.current && !agentMenuRef.current.contains(event.target as Node)) {
-        setAgentMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
-  }, [agentMenuOpen]);
 
   // Auto-scroll task detail timeline to bottom when opening/switching task or run, and while live events stream.
   const assistantLen =
@@ -167,34 +166,30 @@ export function TaskDetailView(props: {
   const wantsSwitch = providerSwitched || modelSwitched;
   const canInteract = detail.status !== "completed" && detail.status !== "stopping";
 
-  const submitTaskComposer = () => {
-    const msg = steerText.trim();
+  const submitTaskComposer = (msg: string) => {
+    const trimmed = msg.trim();
     if (isRunning) {
       if (wantsSwitch) {
-        setSteerText("");
-        const reason = msg || `任务页切换至 ${agentLabel(activeExecutorId)}${effectiveModel ? ` (${effectiveModel})` : ""}`;
+        const reason = trimmed || `切换至 ${agentLabel(activeExecutorId)}${effectiveModel ? ` (${effectiveModel})` : ""}`;
         props.onHandoff(detail.taskId, activeExecutorId, reason, effectiveModel || undefined);
         return;
       }
-      if (!msg) return;
-      setSteerText("");
+      if (!trimmed) return;
       const id = `steer-${Date.now()}`;
       pageScroll.scrollToBottom("smooth");
-      void props.onSteer(detail.taskId, msg).then((res) => {
-        setLocalSteers((prev) => [...prev, { id, text: msg, at: Date.now(), accepted: res.accepted, reason: res.reason }]);
+      void props.onSteer(detail.taskId, trimmed).then((res) => {
+        setLocalSteers((prev) => [...prev, { id, text: trimmed, at: Date.now(), accepted: res.accepted, reason: res.reason }]);
         pageScroll.scrollToBottom("smooth");
       });
       return;
     }
 
-    // Stopped / Failed / Waiting: amend (if new instruction provided) + retry with chosen provider/model.
     const opts = {
       ...(activeExecutorId ? { executorId: activeExecutorId } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
     };
-    if (msg && props.onAmendAndRetry) {
-      setSteerText("");
-      const nextGoal = detail.requestText ? `${detail.requestText}\n\n[补充变更要求]\n${msg}` : msg;
+    if (trimmed && props.onAmendAndRetry) {
+      const nextGoal = detail.requestText ? `${detail.requestText}\n\n[补充变更要求]\n${trimmed}` : trimmed;
       props.onAmendAndRetry(detail.taskId, detail.briefVersion, nextGoal, opts);
     } else {
       props.onRetry(detail.taskId, opts);
@@ -544,94 +539,33 @@ export function TaskDetailView(props: {
                   )}
 
                   {canInteract && (
-                    <div className="task-composer" data-testid="task-composer">
-                      <PlainTextInput
-                        className="task-composer-input"
-                        placeholder={
-                          isRunning
-                            ? wantsSwitch
-                              ? "交接说明（可选）…"
-                              : "输入纠偏指令…"
-                            : "补充要求，或直接继续…"
-                        }
-                        value={steerText}
-                        onChange={(next) => setSteerText(next)}
-                        {...ime.compositionProps}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" && !event.shiftKey && !ime.isImeEvent(event)) {
-                            const canSend = isRunning ? (wantsSwitch || steerText.trim() !== "") : true;
-                            if (canSend) {
-                              event.preventDefault();
-                              submitTaskComposer();
-                            }
-                          }
-                        }}
-                      />
-                      <div className="task-composer-bar">
-                        <div className="task-composer-left" ref={agentMenuRef}>
-                          {readyExecutors.length > 0 && (
-                            <>
-                              <button
-                                type="button"
-                                className="task-composer-picker"
-                                aria-label="切换任务执行器与模型"
-                                onClick={() => setAgentMenuOpen((v) => !v)}
-                              >
-                                <AgentLogo id={activeExecutorId} size={13} />
-                                <span>{agentLabel(activeExecutorId)}</span>
-                                {effectiveModel && <span className="mono muted">{effectiveModel}</span>}
-                                <span className="muted">▾</span>
-                              </button>
-                              {agentMenuOpen && (
-                                <div className="task-composer-popover" role="menu">
-                                  {readyExecutors.map((exec) => (
-                                    <button
-                                      key={exec.id}
-                                      type="button"
-                                      className={`task-composer-popover-item${exec.id === activeExecutorId ? " active" : ""}`}
-                                      onClick={() => {
-                                        setSelectedExecutor(exec.id);
-                                        setSelectedModel(props.settings?.assistant.executorModels[exec.id] ?? "");
-                                      }}
-                                    >
-                                      <span className="row" style={{ gap: 7 }}>
-                                        <AgentLogo id={exec.id} size={14} />
-                                        <span>{agentLabel(exec.id)}</span>
-                                      </span>
-                                      {exec.id === detail.executorId && <span className="muted small">当前</span>}
-                                    </button>
-                                  ))}
-                                  <div className="task-composer-model-row">
-                                    <label className="small muted" htmlFor="task-composer-model">
-                                      模型
-                                    </label>
-                                    <input
-                                      id="task-composer-model"
-                                      type="text"
-                                      className="input mono"
-                                      style={{ fontSize: 12, padding: "5px 8px" }}
-                                      placeholder="默认"
-                                      value={selectedModel}
-                                      onChange={(event) => setSelectedModel(event.target.value)}
-                                    />
-                                  </div>
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </div>
-                        <div className="task-composer-right">
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            disabled={isRunning && !wantsSwitch && steerText.trim() === ""}
-                            onClick={submitTaskComposer}
-                          >
-                            {isRunning ? (wantsSwitch ? "切换交接" : "发送") : "继续"}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                    <Composer
+                      inline
+                      disabled={false}
+                      draft={composerDraft}
+                      onDraftChange={setComposerDraft}
+                      placeholder={
+                        isRunning
+                          ? wantsSwitch
+                            ? "交接说明（可选）…"
+                            : "输入纠偏指令…"
+                          : "补充要求，或直接继续…"
+                      }
+                      submitLabel={isRunning ? (wantsSwitch ? "切换交接" : "发送") : "继续"}
+                      allowEmptySubmit={!isRunning || wantsSwitch}
+                      executors={props.executors}
+                      executorProviders={props.executorProviders}
+                      skills={props.skills}
+                      settings={props.settings ?? null}
+                      selectedExecutorId={activeExecutorId}
+                      selectedModel={selectedModel}
+                      onSelectExecutor={(id) => {
+                        setSelectedExecutor(id);
+                        setSelectedModel(props.settings?.assistant.executorModels[id] ?? "");
+                      }}
+                      onSelectModel={setSelectedModel}
+                      onSubmit={(submission) => submitTaskComposer(submission.text)}
+                    />
                   )}
                 </div>
               </section>

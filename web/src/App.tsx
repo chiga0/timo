@@ -941,6 +941,8 @@ export function App(): React.JSX.Element {
                 detail={state.detail}
                 events={state.events}
                 executors={state.executors}
+                executorProviders={state.executorProviders}
+                skills={state.skillsPayload?.skills ?? []}
                 settings={state.settings}
                 runIds={state.runIds}
                 activeRunId={state.activeRunId}
