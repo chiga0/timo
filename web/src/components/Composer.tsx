@@ -268,8 +268,8 @@ export function Composer(props: {
       {(attachments.length > 0 || uploadingCount > 0 || attachError) && (
         <div className="compose-attachments">
           {attachments.map((att) => (
-            <div key={att.id} className={`attach-chip${att.kind === "image" ? " is-image" : ""}`}>
-              {att.kind === "image" ? (
+            <div key={att.id} className={`attach-chip${att.isImage ? " is-image" : ""}`}>
+              {att.isImage ? (
                 <img className="attach-thumb" src={withAuthToken(att.url)} alt={att.name} />
               ) : (
                 <span className="attach-file-icon" aria-hidden="true">📄</span>

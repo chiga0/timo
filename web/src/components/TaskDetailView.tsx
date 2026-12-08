@@ -8,7 +8,7 @@ import type {
   SkillRecord,
   TaskDetail,
   TaskEvent,
-  UserSettings,
+  TimoUserSettings,
 } from "../api.js";
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
 import { Composer, EMPTY_COMPOSER_DRAFT, type ComposerDraft } from "./Composer.js";
@@ -32,7 +32,7 @@ export function TaskDetailView(props: {
   executors: ExecutorDescriptor[];
   executorProviders?: Record<string, ExecutorProviderCatalog>;
   skills?: SkillRecord[];
-  settings?: UserSettings | null;
+  settings?: TimoUserSettings | null;
   runIds: string[];
   activeRunId: string | null;
   runEvents: RunStreamEvent[];

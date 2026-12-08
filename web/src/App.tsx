@@ -943,7 +943,7 @@ export function App(): React.JSX.Element {
                 executors={state.executors}
                 executorProviders={state.executorProviders}
                 skills={state.skillsPayload?.skills ?? []}
-                settings={state.settings}
+                settings={state.settingsPayload?.settings ?? null}
                 runIds={state.runIds}
                 activeRunId={state.activeRunId}
                 runEvents={state.runEvents}
