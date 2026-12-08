@@ -39,9 +39,9 @@ timo/
 │   ├── store/           # SQLite 迁移、TaskStore、ChatStore、ArtifactStore 与 AttachmentStore
 │   ├── verify/          # 声明式独立验收管线（command_check / platform_mr / log_citation / human_signoff）
 │   ├── watchdog/        # 一级 0-Token 活性/循环/漂移检测与二级总助理会诊
-│   └── workspace/       # 多仓 git worktree 管理、不可变交接（g1 -> g2）与 RunStreamStore
+│   └── workspace/       # 平铺分支复用（branches/<repo>/<branch-slug> + 租约锁）、并发隔离兜底、不可变交接（g1 -> g2）与 RunStreamStore
 ├── web/                 # React 19 + Vite Web 工作台源码
-├── test/                # node:test 自动化测试套件（223 项，覆盖工程契约与产品不变量）
+├── test/                # node:test 自动化测试套件（覆盖工程契约与产品不变量）
 └── docs/                # 架构、领域模型、PRD 原型 HTML、里程碑与验收剧本
 ```
 

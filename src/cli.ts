@@ -15,8 +15,8 @@ const USAGE = `用法：
   timo serve                          前台启动任务服务（Unix socket，可加 TIMO_HTTP_PORT 开 Web）
   timo create --request-id ID --log FILE [--request TEXT]
                                       提交一份 SSE 日志诊断
-  timo create --request-id ID --repo PATH[:BASE[:NAME]]... --request TEXT [--executor ID] [--check CMD]... [--model MODEL] [--max-repair N]
-                                      提交一个多仓代码交付任务（独立 worktree + 声明式验收）
+  timo create --request-id ID --repo PATH[:BASE[:NAME]]... --request TEXT [--branch BRANCH] [--isolated] [--executor ID] [--check CMD]... [--model MODEL] [--max-repair N]
+                                      提交一个多仓代码交付任务（默认按分支复用平铺 worktree，并发自动隔离 + 声明式验收）
   timo get TASK_ID                    查询任务
   timo list [--status STATUS] [--limit N]
                                       列出任务，最新在前
@@ -104,11 +104,20 @@ function fail(code: number, message: string): number {
 }
 
 async function runCreate(args: string[]): Promise<number> {
+  let isolated = false;
+  const filteredArgs: string[] = [];
+  for (const arg of args) {
+    if (arg === "--isolated") {
+      isolated = true;
+    } else {
+      filteredArgs.push(arg);
+    }
+  }
   let flags: Map<string, string[]>;
   try {
     flags = parseFlags(
-      args,
-      new Set(["request-id", "log", "request", "repo", "executor", "model", "check", "max-repair"]),
+      filteredArgs,
+      new Set(["request-id", "log", "request", "repo", "branch", "executor", "model", "check", "max-repair"]),
       new Set(["repo", "check"]),
     );
     if (!first(flags, "request-id")) throw new UsageError("缺少 --request-id");
@@ -123,9 +132,16 @@ async function runCreate(args: string[]): Promise<number> {
   if (repoSpecs.length > 0) {
     const requestText = first(flags, "request")?.trim() ?? "";
     if (!requestText) return fail(EXIT_INVALID_INPUT, "代码交付任务必须提供 --request TEXT");
+    const explicitBranch = first(flags, "branch")?.trim();
     const repos = repoSpecs.map((spec) => {
       const [sourcePath, baseRef = "main", name] = spec.split(":");
-      return { sourcePath: sourcePath!, baseRef, ...(name ? { name } : {}) };
+      return {
+        sourcePath: sourcePath!,
+        baseRef,
+        ...(name ? { name } : {}),
+        ...(explicitBranch ? { branch: explicitBranch } : {}),
+        ...(isolated ? { workspaceMode: "isolated" as const } : {}),
+      };
     });
     const checks = flags.get("check") ?? ["npm run typecheck && npm test"];
     const maxRepairRaw = first(flags, "max-repair");

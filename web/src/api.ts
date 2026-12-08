@@ -162,6 +162,10 @@ export interface RepoDeliveryState {
   headSha?: string | null;
   worktreePath?: string | null;
   branch?: string | null;
+  workspaceMode?: "branch" | "isolated";
+  branchKey?: string;
+  reused?: boolean;
+  fallbackReason?: string;
   mrId?: string | null;
   mrUrl?: string | null;
   mrHeadSha?: string | null;
@@ -444,6 +448,25 @@ export interface TimoUserSettings {
   connections: PlatformConnectionConfig[];
 }
 
+export interface BranchWorktree {
+  branchKey: string;
+  name: string;
+  sourcePath: string;
+  branch: string;
+  baseRef: string;
+  worktreePath: string;
+  headSha: string | null;
+  dirty: boolean;
+  untrackedCount: number;
+  lease: { taskId: string; generation: number; acquiredAt: string } | null;
+  leaseTaskTitle?: string | null;
+  leaseTaskStatus?: string | null;
+  lastTaskId: string | null;
+  lastTaskTitle?: string | null;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
 export interface ManagedWorktree {
   taskId: string;
   taskTitle: string;
@@ -453,11 +476,13 @@ export interface ManagedWorktree {
   repos: Array<{
     name: string;
     sourcePath: string;
+    worktreePath?: string;
     branch: string;
     baseRef: string;
     baseSha: string;
     headSha: string | null;
     dirty: boolean;
+    workspaceMode?: "branch" | "isolated";
   }>;
 }
 
@@ -827,11 +852,11 @@ export class Api {
     });
   }
 
-  listWorkspaces(): Promise<{ worktrees: ManagedWorktree[] }> {
+  listWorkspaces(): Promise<{ branchWorktrees?: BranchWorktree[]; worktrees: ManagedWorktree[] }> {
     return this.call("/api/workspaces");
   }
 
-  cleanupWorkspaces(input?: { taskId?: string; generation?: number; force?: boolean }): Promise<{ removed: number; skipped: number }> {
+  cleanupWorkspaces(input?: { taskId?: string; generation?: number; branchKey?: string; force?: boolean }): Promise<{ removed: number; skipped: number }> {
     return this.call("/api/workspaces/cleanup", {
       method: "POST",
       body: JSON.stringify(input ?? {}),

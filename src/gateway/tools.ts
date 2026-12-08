@@ -338,11 +338,16 @@ export function registerWorkspaceTools(
 
   gateway.registerTool({
     name: "timo_worktree_list",
-    description: "List all Timo-managed isolated task worktrees currently on disk.",
+    description: "List all Timo-managed reusable branch worktrees and task generation worktrees currently on disk.",
     requiredAction: "read_worktree",
     inputSchema: { type: "object", properties: {} },
     handler: async () => {
-      return { data: { worktrees: deps.workspaces.listWorkspaces() } };
+      return {
+        data: {
+          branchWorktrees: deps.workspaces.listBranchWorktrees(),
+          worktrees: deps.workspaces.listWorkspaces(),
+        },
+      };
     },
   });
 }

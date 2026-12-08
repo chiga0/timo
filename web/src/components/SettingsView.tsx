@@ -9,6 +9,7 @@ import {
   type ExecutorDescriptor,
   type ExecutorProviderCatalog,
   type InspectedFolder,
+  type BranchWorktree,
   type ManagedWorktree,
   type MemoryEntryMeta,
   type OutboxMessageRecord,
@@ -80,8 +81,8 @@ export function SettingsView(props: {
   onPickFolder: () => Promise<{ cancelled: boolean; folder?: InspectedFolder; error?: string }>;
   onInspectFolder: (path: string) => Promise<{ folder: InspectedFolder }>;
   onScanRoot: (path?: string) => Promise<{ cancelled: boolean; rootPath?: string; folders: InspectedFolder[]; error?: string }>;
-  onListWorkspaces: () => Promise<{ worktrees: ManagedWorktree[] }>;
-  onCleanupWorkspaces: (input?: { taskId?: string; generation?: number; force?: boolean }) => Promise<{ removed: number; skipped: number }>;
+  onListWorkspaces: () => Promise<{ branchWorktrees?: BranchWorktree[]; worktrees: ManagedWorktree[] }>;
+  onCleanupWorkspaces: (input?: { taskId?: string; generation?: number; branchKey?: string; force?: boolean }) => Promise<{ removed: number; skipped: number }>;
   onSaveSettings: (next: TimoUserSettings) => Promise<void>;
   onSaveCredential: (key: string, value: string) => Promise<void>;
   onTestConnection: (connectionId: string) => Promise<{ ok: boolean; message: string }>;
@@ -92,6 +93,7 @@ export function SettingsView(props: {
   const [pickingFolder, setPickingFolder] = useState(false);
   const [showManualFolder, setShowManualFolder] = useState(false);
   const [manualFolderPath, setManualFolderPath] = useState("");
+  const [branchWorktrees, setBranchWorktrees] = useState<BranchWorktree[]>([]);
   const [worktrees, setWorktrees] = useState<ManagedWorktree[]>([]);
   const [loadingWorktrees, setLoadingWorktrees] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
@@ -203,6 +205,7 @@ export function SettingsView(props: {
     setLoadingWorktrees(true);
     try {
       const res = await props.onListWorkspaces();
+      setBranchWorktrees(res.branchWorktrees ?? []);
       setWorktrees(res.worktrees ?? []);
     } catch {
       // ignore if older server
@@ -751,71 +754,134 @@ export function SettingsView(props: {
 
               <section className="card">
                 <header className="card-head">
-                  <span>Timo 托管的 Worktree（{worktrees.length}）</span>
+                  <span>可复用分支 Worktree（平铺缓存 · {branchWorktrees.length}）</span>
                   <div className="row" style={{ gap: 8 }}>
                     <button type="button" className="btn-link" disabled={loadingWorktrees} onClick={() => void loadWorktrees()}>
                       {loadingWorktrees ? "刷新中…" : "刷新"}
                     </button>
-                    {worktrees.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          void props.onCleanupWorkspaces().then(
-                            (res) => {
-                              setNotice(`已清理 ${res.removed} 个已结束 Worktree${res.skipped > 0 ? `（保留 ${res.skipped} 个进行中或未提交目录）` : ""}`);
-                              void loadWorktrees();
-                            },
-                            (err) => setErrorMsg(formatError(err)),
-                          );
-                        }}
-                      >
-                        回收已结束 Worktree
-                      </button>
-                    )}
                   </div>
                 </header>
                 <div className="card-body stack small">
                   <div className="muted">
-                    所有代码修改都在 Timo 管理的独立隔离 Worktree 中完成，绝不污染你本机原目录。
+                    同一分支的顺序任务默认复用固定目录（保留构建缓存与 IDE 路径），并通过单任务租约锁防止互相踩踏；并发冲突时自动派生临时隔离 Worktree。
                   </div>
-                  {worktrees.length === 0 ? (
-                    <div className="empty-box">当前没有残留的 Worktree</div>
+                  {branchWorktrees.length === 0 ? (
+                    <div className="empty-box">当前没有已缓存的分支 Worktree</div>
                   ) : (
-                    worktrees.map((ws) => (
-                      <div key={`${ws.taskId}:g${ws.generation}`} className="card-box stack" style={{ gap: 4 }}>
-                        <div className="row" style={{ flexWrap: "wrap" }}>
-                          <strong>{ws.taskTitle}</strong>
-                          <span className="badge-pill mono">g{ws.generation}</span>
-                          <span className="badge-pill">{ws.taskStatus}</span>
+                    branchWorktrees.map((bw) => (
+                      <div key={bw.branchKey} className="card-box stack" style={{ gap: 4 }}>
+                        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                          <strong>{bw.name}</strong>
+                          <span className="badge-pill mono">{bw.branch}</span>
+                          {bw.lease ? (
+                            <span className="badge-pill">占用中 · {bw.leaseTaskTitle ?? bw.lease.taskId.slice(0, 8)}</span>
+                          ) : (
+                            <span className="badge-pill">空闲可复用</span>
+                          )}
+                          {bw.dirty && <span className="badge-pill">有未提交改动</span>}
                           <button
                             type="button"
                             className="btn-link"
-                            style={{ marginLeft: "auto", color: "var(--error)" }}
+                            disabled={Boolean(bw.lease)}
+                            style={{ marginLeft: "auto", color: bw.lease ? "var(--muted)" : "var(--error)" }}
                             onClick={() => {
-                              void props.onCleanupWorkspaces({ taskId: ws.taskId, generation: ws.generation, force: true }).then(
-                                () => {
-                                  setNotice(`已回收 ${ws.taskTitle} (g${ws.generation}) 的 Worktree`);
+                              if (bw.dirty && !window.confirm(`分支工作区 ${bw.name} (${bw.branch}) 有未提交改动，确认丢弃改动并回收吗？`)) {
+                                return;
+                              }
+                              void props.onCleanupWorkspaces({ branchKey: bw.branchKey, force: bw.dirty }).then(
+                                (res) => {
+                                  if (res.removed > 0) {
+                                    setNotice(`已回收分支缓存 ${bw.name} (${bw.branch})`);
+                                  } else {
+                                    setNotice(`分支缓存 ${bw.name} (${bw.branch}) 未被移除（可能已不存在或正被占用）`);
+                                  }
                                   void loadWorktrees();
                                 },
                                 (err) => setErrorMsg(formatError(err)),
                               );
                             }}
                           >
-                            回收
+                            {bw.lease ? "运行中" : "回收"}
                           </button>
                         </div>
-                        {ws.repos.map((r) => (
-                          <div key={r.name} className="mono muted" style={{ fontSize: 11 }}>
-                            {r.name} · {r.branch} · {r.headSha ? r.headSha.slice(0, 8) : r.baseSha.slice(0, 8)}
-                            {r.dirty ? " · 有未提交改动" : ""}
-                          </div>
-                        ))}
+                        <div className="mono muted" style={{ fontSize: 11 }}>
+                          {bw.worktreePath} · {bw.headSha ? bw.headSha.slice(0, 8) : "—"}
+                        </div>
                       </div>
                     ))
                   )}
                 </div>
               </section>
+
+              {(() => {
+                const isolatedWorktrees = worktrees.filter((ws) => ws.repos.some((r) => r.workspaceMode !== "branch"));
+                return (
+                  <section className="card">
+                    <header className="card-head">
+                      <span>临时隔离 Worktree（并发兜底 / 换代交接 · {isolatedWorktrees.length}）</span>
+                      <div className="row" style={{ gap: 8 }}>
+                        {isolatedWorktrees.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              void props.onCleanupWorkspaces().then(
+                                (res) => {
+                                  setNotice(`已清理 ${res.removed} 个已结束 Worktree${res.skipped > 0 ? `（保留 ${res.skipped} 个进行中或未提交目录）` : ""}`);
+                                  void loadWorktrees();
+                                },
+                                (err) => setErrorMsg(formatError(err)),
+                              );
+                            }}
+                          >
+                            回收已结束 Worktree
+                          </button>
+                        )}
+                      </div>
+                    </header>
+                    <div className="card-body stack small">
+                      <div className="muted">
+                        当分支正被占用、源仓库已检出该分支或执行器换代交接（g1 → g2）时，Timo 会自动开出独立隔离 Worktree，绝不污染原目录。
+                      </div>
+                      {isolatedWorktrees.length === 0 ? (
+                        <div className="empty-box">当前没有临时隔离 Worktree</div>
+                      ) : (
+                        isolatedWorktrees.map((ws) => (
+                          <div key={`${ws.taskId}:g${ws.generation}`} className="card-box stack" style={{ gap: 4 }}>
+                            <div className="row" style={{ flexWrap: "wrap" }}>
+                              <strong>{ws.taskTitle}</strong>
+                              <span className="badge-pill mono">g{ws.generation}</span>
+                              <span className="badge-pill">{ws.taskStatus}</span>
+                              <button
+                                type="button"
+                                className="btn-link"
+                                style={{ marginLeft: "auto", color: "var(--error)" }}
+                                onClick={() => {
+                                  void props.onCleanupWorkspaces({ taskId: ws.taskId, generation: ws.generation, force: true }).then(
+                                    () => {
+                                      setNotice(`已回收 ${ws.taskTitle} (g${ws.generation}) 的 Worktree`);
+                                      void loadWorktrees();
+                                    },
+                                    (err) => setErrorMsg(formatError(err)),
+                                  );
+                                }}
+                              >
+                                回收
+                              </button>
+                            </div>
+                            {ws.repos.map((r) => (
+                              <div key={r.name} className="mono muted" style={{ fontSize: 11 }}>
+                                {r.name} · {r.branch} · {r.headSha ? r.headSha.slice(0, 8) : r.baseSha.slice(0, 8)}
+                                {r.dirty ? " · 有未提交改动" : ""}
+                              </div>
+                            ))}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </section>
+                );
+              })()}
             </>
           )}
 

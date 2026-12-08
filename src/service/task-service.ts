@@ -333,6 +333,8 @@ export class TaskService {
         name: repo.name?.trim() || basename(repo.sourcePath),
         sourcePath: repo.sourcePath,
         baseRef: repo.baseRef,
+        ...(repo.branch?.trim() ? { branch: repo.branch.trim() } : {}),
+        ...(repo.workspaceMode ? { workspaceMode: repo.workspaceMode } : {}),
       };
     });
     const verificationPlan: VerificationPlan = request.verificationPlan ?? {
@@ -1246,6 +1248,7 @@ export class TaskService {
 
     let removedWorktrees = 0;
     if (options.workspaces) {
+      options.workspaces.releaseLease(taskId);
       for (const ws of options.workspaces.listWorkspaces()) {
         if (ws.taskId !== taskId) continue;
         try {

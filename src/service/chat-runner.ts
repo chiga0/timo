@@ -24,6 +24,8 @@ export interface SendChatInput {
   mode?: "auto" | "repo_delivery" | "sse_log";
   sourcePath?: string;
   baseRef?: string;
+  branch?: string;
+  workspaceMode?: "branch" | "isolated";
   checkCommand?: string;
   maxRepairRounds?: number;
   attachmentIds?: string[];
@@ -177,6 +179,8 @@ export class MainChatRunner {
           sourcePath: explicitSource,
           baseRef: input.baseRef?.trim() || resolveValidBaseRef(explicitSource),
           name: explicitSource.replace(/\/+$/, "").split("/").at(-1) || "repo",
+          ...(input.branch?.trim() ? { branch: input.branch.trim() } : {}),
+          ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
         },
       ];
 

@@ -998,19 +998,30 @@ export class TaskRunner {
         if (!prepared) {
           prepared = workspaces.prepare(
             taskId,
-            task.repos.map((r) => ({ sourcePath: r.sourcePath, baseRef: r.baseRef, name: r.name })),
+            task.repos.map((r) => ({
+              sourcePath: r.sourcePath,
+              baseRef: r.baseRef,
+              name: r.name,
+              ...(r.branch ? { branch: r.branch } : {}),
+              ...(r.workspaceMode ? { workspaceMode: r.workspaceMode } : {}),
+            })),
             generation,
           );
         }
         const updatedRepos: RepoDeliveryState[] = task.repos.map((repo) => {
           const match = prepared!.repos.find((p) => p.name === repo.name);
           if (!match) return repo;
+          const { workspaceMode: _wm, branchKey: _bk, reused: _ru, fallbackReason: _fr, ...baseRepo } = repo;
           return {
-            ...repo,
+            ...baseRepo,
             baseSha: match.baseSha,
             headSha: workspaces.headSha(match.worktreePath),
             worktreePath: match.worktreePath,
             branch: match.branch,
+            ...(match.workspaceMode ? { workspaceMode: match.workspaceMode } : {}),
+            ...(match.branchKey ? { branchKey: match.branchKey } : {}),
+            ...(match.reused !== undefined ? { reused: match.reused } : {}),
+            ...(match.fallbackReason ? { fallbackReason: match.fallbackReason } : {}),
           };
         });
         service.updateRepoStates(taskId, updatedRepos);
@@ -1268,6 +1279,10 @@ export class TaskRunner {
       currentPrompt = `${basePrompt}\n\n${formatRepairFeedback(outcome, round + 1, maxRounds)}`;
     }
     } finally {
+      const settled = store.get(taskId);
+      if (settled && isTerminal(settled.status)) {
+        workspaces?.releaseLease(taskId);
+      }
       if (reviewTmpDir) {
         try {
           rmSync(reviewTmpDir, { recursive: true, force: true });

@@ -11,7 +11,7 @@ import type { TypedEventBus } from "../events/bus.js";
 import type { TaskEvent } from "../events/types.js";
 import type { ExecutorRegistry, RunStreamEvent } from "../adapters/execution.js";
 import type { RunStreamStore } from "../workspace/run-stream.js";
-import type { RepoRequest, WorkspaceManager } from "../workspace/manager.js";
+import { WorkspaceError, type RepoRequest, type WorkspaceManager } from "../workspace/manager.js";
 import type { VerificationPlan } from "../verify/pipeline.js";
 import type { SettingsStore } from "../settings.js";
 import { EnterpriseGitPlatformAdapter } from "../platform/adapter.js";
@@ -190,8 +190,27 @@ export function registerApi(router: Router, deps: ApiDeps): void {
 
   router.add("GET", "/api/workspaces", () => {
     if (!deps.workspaces) {
-      return { body: { worktrees: [] } };
+      return { body: { branchWorktrees: [], worktrees: [] } };
     }
+    const taskMeta = (id: string | null | undefined): { title: string; status: string } | null => {
+      if (!id) return null;
+      try {
+        const task = deps.service.getTask(id);
+        return { title: task.title ?? id.slice(0, 8), status: task.status };
+      } catch {
+        return null;
+      }
+    };
+    const branchWorktrees = deps.workspaces.listBranchWorktrees().map((bw) => {
+      const leaseTask = taskMeta(bw.lease?.taskId);
+      const lastTask = taskMeta(bw.lastTaskId);
+      return {
+        ...bw,
+        leaseTaskTitle: leaseTask?.title ?? null,
+        leaseTaskStatus: leaseTask?.status ?? null,
+        lastTaskTitle: lastTask?.title ?? null,
+      };
+    });
     const items = deps.workspaces.listWorkspaces().map((ws) => {
       let taskStatus = "unknown";
       let taskTitle = ws.taskId.slice(0, 8);
@@ -204,7 +223,7 @@ export function registerApi(router: Router, deps: ApiDeps): void {
       }
       return { ...ws, taskStatus, taskTitle };
     });
-    return { body: { worktrees: items } };
+    return { body: { branchWorktrees, worktrees: items } };
   });
 
   router.add("POST", "/api/workspaces/cleanup", (context) => {
@@ -213,25 +232,60 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     }
     const body = asRecord(context.body);
     const force = body.force === true;
-    const targetTaskId = optionalString(body.taskId);
+    const rawBranchKey = body.branchKey;
+    const rawTaskId = body.taskId;
     const targetGen = typeof body.generation === "number" ? body.generation : undefined;
 
-    if (targetTaskId) {
+    if (rawBranchKey !== undefined) {
+      if (typeof rawBranchKey !== "string" || !/^[0-9a-f]{16}$/.test(rawBranchKey.trim())) {
+        throw new RouteError(400, "invalid_input", "branchKey must be a 16-character hex key");
+      }
+      const branchKey = rawBranchKey.trim();
+      try {
+        const res = deps.workspaces.removeBranchWorktree(branchKey, { force });
+        if (!res.removed && res.reason === "not_found") {
+          throw new RouteError(404, "not_found", `branch worktree ${branchKey} not found`);
+        }
+        return { body: { removed: res.removed ? 1 : 0, skipped: res.removed ? 0 : 1, details: [{ branchKey, ...res }] } };
+      } catch (error) {
+        if (error instanceof RouteError) throw error;
+        const code = error instanceof WorkspaceError ? error.code : "cleanup_failed";
+        throw new RouteError(409, code, error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    if (rawTaskId !== undefined) {
+      if (typeof rawTaskId !== "string" || rawTaskId.trim() === "") {
+        throw new RouteError(400, "invalid_input", "taskId must be a non-empty string");
+      }
+      const targetTaskId = rawTaskId.trim();
       const gen = targetGen ?? 1;
+      if (!force) {
+        try {
+          const task = deps.service.getTask(targetTaskId);
+          if (!["completed", "failed", "stopped"].includes(task.status)) {
+            throw new RouteError(409, "task_active", `task ${targetTaskId} is ${task.status}; stop it first or pass force=true`);
+          }
+        } catch (error) {
+          if (error instanceof RouteError) throw error;
+        }
+      }
       try {
         const res = deps.workspaces.teardown(targetTaskId, gen, { force });
         return { body: { removed: res.removed ? 1 : 0, skipped: res.removed ? 0 : 1, details: [{ taskId: targetTaskId, generation: gen, ...res }] } };
       } catch (error) {
-        throw new RouteError(409, "dirty_workspace", error instanceof Error ? error.message : String(error));
+        const code = error instanceof WorkspaceError ? error.code : "dirty_workspace";
+        throw new RouteError(409, code, error instanceof Error ? error.message : String(error));
       }
     }
 
     // Reclaim all worktrees belonging to terminal (or unknown/orphaned) tasks.
+    // Flat reusable branch worktrees are preserved unless `includeBranches: true` is passed.
     const terminalStatuses = new Set(["completed", "failed", "stopped", "unknown"]);
     const all = deps.workspaces.listWorkspaces();
     let removed = 0;
     let skipped = 0;
-    const details: Array<{ taskId: string; generation: number; removed: boolean; reason?: string }> = [];
+    const details: Array<{ taskId?: string; generation?: number; branchKey?: string; removed: boolean; reason?: string }> = [];
     for (const ws of all) {
       let status = "unknown";
       try {
@@ -252,6 +306,19 @@ export function registerApi(router: Router, deps: ApiDeps): void {
       } catch (error) {
         skipped += 1;
         details.push({ taskId: ws.taskId, generation: ws.generation, removed: false, reason: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (body.includeBranches === true) {
+      for (const bw of deps.workspaces.listBranchWorktrees()) {
+        try {
+          const res = deps.workspaces.removeBranchWorktree(bw.branchKey, { force });
+          if (res.removed) removed += 1;
+          else skipped += 1;
+          details.push({ branchKey: bw.branchKey, ...res });
+        } catch (error) {
+          skipped += 1;
+          details.push({ branchKey: bw.branchKey, removed: false, reason: error instanceof Error ? error.message : String(error) });
+        }
       }
     }
     return { body: { removed, skipped, details } };
@@ -628,6 +695,8 @@ export function registerApi(router: Router, deps: ApiDeps): void {
         model: optionalString(body.model),
         sourcePath: optionalString(body.sourcePath),
         baseRef: optionalString(body.baseRef),
+        branch: optionalString(body.branch),
+        workspaceMode: body.workspaceMode === "branch" || body.workspaceMode === "isolated" ? body.workspaceMode : undefined,
         checkCommand: optionalString(body.checkCommand),
         maxRepairRounds: typeof body.maxRepairRounds === "number" ? body.maxRepairRounds : undefined,
         attachmentIds,
@@ -673,18 +742,33 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     const kind =
       body.kind === "assistant_chat"
         ? "assistant_chat"
-        : body.kind === "repo_delivery" || Array.isArray(body.repos)
-          ? "repo_delivery"
-          : "sse_log";
-    if (kind === "assistant_chat") {
+        : body.kind === "review"
+          ? "review"
+          : body.kind === "repo_delivery" || Array.isArray(body.repos)
+            ? "repo_delivery"
+            : "sse_log";
+    if (kind === "assistant_chat" || kind === "review") {
       const userSettings = deps.settingsStore?.load();
+      let repos: RepoRequest[] | undefined;
+      if (kind === "review" && body.repos !== undefined) {
+        if (!Array.isArray(body.repos)) {
+          throw new RouteError(400, "invalid_input", "repos must be an array");
+        }
+        repos = body.repos.map((entry, index) => {
+          if (!entry || typeof entry !== "object" || typeof (entry as { sourcePath?: unknown }).sourcePath !== "string" || (entry as { sourcePath: string }).sourcePath.trim() === "") {
+            throw new RouteError(400, "invalid_input", `repos[${index}].sourcePath must be a non-empty string`);
+          }
+          return entry as RepoRequest;
+        });
+      }
       const created = withMappedErrors(() =>
         deps.service.createTask({
           requestId,
-          kind: "assistant_chat",
+          kind,
           requestText: typeof body.requestText === "string" ? body.requestText : undefined,
           executorId: typeof body.executorId === "string" ? body.executorId : userSettings?.assistant.defaultExecutor,
           model: typeof body.model === "string" ? body.model : undefined,
+          ...(repos ? { repos } : {}),
         }),
       );
       return { status: 201, body: { taskId: created.taskId, status: created.status, reused: created.reused } };

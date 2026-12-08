@@ -614,13 +614,20 @@ export function TaskDetailView(props: {
                         <div className="row">
                           <span className={ciDot(repo.ciStatus)} />
                           <span className="mono" style={{ fontWeight: 600 }}>{repo.name}</span>
+                          {repo.reused && <span className="badge-pill">复用分支</span>}
+                          {repo.fallbackReason === "branch_leased" && <span className="badge-pill">并发已隔离</span>}
                           <span className="muted mono" style={{ marginLeft: "auto", fontSize: 11 }}>
-                            {repo.baseRef}
+                            {repo.branch || repo.baseRef}
                           </span>
                         </div>
                         <div className="muted mono" style={{ fontSize: 11 }}>
                           {shortSha(repo.baseSha)} → {shortSha(repo.headSha)}
                         </div>
+                        {repo.worktreePath && (
+                          <div className="muted mono" style={{ fontSize: 11, wordBreak: "break-all" }}>
+                            {repo.worktreePath}
+                          </div>
+                        )}
                         {(repo.mrId || repo.ciStatus) && (
                           <div className="row mono" style={{ fontSize: 11 }}>
                             <span>

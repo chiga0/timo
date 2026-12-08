@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { T3Config } from "./adapters/t3.js";
-import type { RepoRequest } from "./workspace/manager.js";
+import type { RepoRequest, WorkspaceMode } from "./workspace/manager.js";
 import type { VerificationPlan } from "./verify/pipeline.js";
 
 export interface ServiceConfig {
@@ -56,6 +56,10 @@ export interface RepoDeliveryState {
   headSha?: string | null;
   worktreePath?: string | null;
   branch?: string | null;
+  workspaceMode?: WorkspaceMode;
+  branchKey?: string;
+  reused?: boolean;
+  fallbackReason?: string;
   mrId?: string | null;
   mrUrl?: string | null;
   mrHeadSha?: string | null;

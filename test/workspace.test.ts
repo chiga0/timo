@@ -50,7 +50,22 @@ function fixture(): Fixture {
     workspaceHome,
     repoA,
     repoB,
-    manager: new WorkspaceManager({ home: workspaceHome }),
+    manager: new WorkspaceManager({ home: workspaceHome, defaultMode: "isolated" }),
+    dispose: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function branchFixture(options: { isTaskActive?: (taskId: string) => boolean } = {}): Fixture {
+  const root = mkdtempSync(join(tmpdir(), "timo-ws-branch-"));
+  const workspaceHome = join(root, "workspaces");
+  const repoA = makeRepo(root, "repo-a");
+  const repoB = makeRepo(root, "repo-b");
+  return {
+    root,
+    workspaceHome,
+    repoA,
+    repoB,
+    manager: new WorkspaceManager({ home: workspaceHome, ...options }),
     dispose: () => rmSync(root, { recursive: true, force: true }),
   };
 }
@@ -308,5 +323,308 @@ test("linkNodeModules rewrites monorepo workspace symlinks to target checkout wh
     assert.equal(readFileSync(join(dst, "node_modules/third-party/index.js"), "utf8"), "export const lib = 1;\n");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branch mode defaults to flat path, uses feature directly and timo/main when main is checked out in source", () => {
+  const f = branchFixture();
+  try {
+    const wsFeature = f.manager.prepare("task-feat", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    assert.equal(wsFeature.repos[0]!.workspaceMode, "branch");
+    assert.equal(wsFeature.repos[0]!.branch, "feature");
+    assert.equal(wsFeature.repos[0]!.reused, false);
+    assert.equal(wsFeature.repos[0]!.worktreePath, join(f.workspaceHome, "branches", "repo-b", "feature"));
+    assert.ok(existsSync(wsFeature.repos[0]!.worktreePath));
+
+    const wsMain = f.manager.prepare("task-main", [{ sourcePath: f.repoA, baseRef: "main" }]);
+    assert.equal(wsMain.repos[0]!.workspaceMode, "branch");
+    assert.equal(wsMain.repos[0]!.branch, "timo/main");
+    assert.equal(wsMain.repos[0]!.worktreePath, join(f.workspaceHome, "branches", "repo-a", "timo-main"));
+  } finally {
+    f.dispose();
+  }
+});
+
+test("branch mode reuses the same flat worktree, preserves build cache, and tracks new baseSha", () => {
+  const f = branchFixture();
+  try {
+    const ws1 = f.manager.prepare("task-1", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    const wt1 = ws1.repos[0]!.worktreePath;
+    writeFileSync(join(wt1, ".gitignore"), "target/\n");
+    mkdirSync(join(wt1, "target"), { recursive: true });
+    writeFileSync(join(wt1, "target", "cache.bin"), "cached-artifact");
+    writeFileSync(join(wt1, "step1.txt"), "one\n");
+    git(["add", ".gitignore", "step1.txt"], wt1);
+    git(["commit", "-qm", "step 1"], wt1);
+    const task1Head = f.manager.headSha(wt1);
+
+    assert.equal(f.manager.releaseLease("task-1"), 1);
+
+    const ws2 = f.manager.prepare("task-2", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    assert.equal(ws2.repos[0]!.reused, true);
+    assert.equal(ws2.repos[0]!.worktreePath, wt1);
+    assert.equal(ws2.repos[0]!.branch, "feature");
+    assert.equal(ws2.repos[0]!.baseSha, task1Head);
+    assert.equal(readFileSync(join(wt1, "target", "cache.bin"), "utf8"), "cached-artifact");
+
+    writeFileSync(join(wt1, "step2.txt"), "two\n");
+    git(["add", "step2.txt"], wt1);
+    git(["commit", "-qm", "step 2"], wt1);
+    const task2Head = f.manager.headSha(wt1);
+    assert.equal(f.manager.hasCommittedChanges(wt1, ws2.repos[0]!.baseSha, task2Head), true);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("concurrent task on a leased branch automatically falls back to isolated worktree", () => {
+  const f = branchFixture();
+  try {
+    const ws1 = f.manager.prepare("task-active", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    const ws2 = f.manager.prepare("task-concurrent", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+
+    assert.equal(ws1.repos[0]!.workspaceMode, "branch");
+    assert.equal(ws2.repos[0]!.workspaceMode, "isolated");
+    assert.equal(ws2.repos[0]!.fallbackReason, "branch_leased");
+    assert.equal(ws2.repos[0]!.worktreePath, join(f.workspaceHome, "task-concurrent", "g1", "repo-b"));
+
+    writeFileSync(join(ws1.repos[0]!.worktreePath, "active.txt"), "a\n");
+    assert.equal(existsSync(join(ws2.repos[0]!.worktreePath, "active.txt")), false);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("stale lease is automatically reclaimed when isTaskActive returns false", () => {
+  const activeSet = new Set(["task-1"]);
+  const f = branchFixture({ isTaskActive: (id) => activeSet.has(id) });
+  try {
+    const ws1 = f.manager.prepare("task-1", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    activeSet.delete("task-1");
+
+    const ws2 = f.manager.prepare("task-2", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    assert.equal(ws2.repos[0]!.workspaceMode, "branch");
+    assert.equal(ws2.repos[0]!.reused, true);
+    assert.equal(ws2.repos[0]!.worktreePath, ws1.repos[0]!.worktreePath);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("clean derived timo/main worktree fast-forwards when source main advances", () => {
+  const f = branchFixture();
+  try {
+    const ws1 = f.manager.prepare("task-ff-1", [{ sourcePath: f.repoA, baseRef: "main" }]);
+    const wt = ws1.repos[0]!.worktreePath;
+    f.manager.releaseLease("task-ff-1");
+
+    writeFileSync(join(f.repoA, "upstream.txt"), "new upstream commit\n");
+    git(["add", "upstream.txt"], f.repoA);
+    git(["commit", "-qm", "upstream advance"], f.repoA);
+    const upstreamSha = git(["rev-parse", "HEAD"], f.repoA);
+
+    const ws2 = f.manager.prepare("task-ff-2", [{ sourcePath: f.repoA, baseRef: "main" }]);
+    assert.equal(ws2.repos[0]!.reused, true);
+    assert.equal(ws2.repos[0]!.baseSha, upstreamSha);
+    assert.equal(readFileSync(join(wt, "upstream.txt"), "utf8"), "new upstream commit\n");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("explicit branch name, multi-repo symlinks, teardown lease release, and removeBranchWorktree lifecycle", () => {
+  const f = branchFixture();
+  try {
+    const ws = f.manager.prepare("task-multi-branch", [
+      { sourcePath: f.repoA, baseRef: "main", branch: "feat/custom-ui" },
+      { sourcePath: f.repoB, baseRef: "feature" },
+    ]);
+    assert.equal(ws.repos[0]!.branch, "feat/custom-ui");
+    assert.equal(ws.repos[0]!.worktreePath, join(f.workspaceHome, "branches", "repo-a", "feat-custom-ui"));
+    assert.ok(existsSync(join(ws.root, "repo-a", "readme.txt")));
+    assert.ok(existsSync(join(ws.root, "repo-b", "readme.txt")));
+
+    const listed = f.manager.listBranchWorktrees();
+    assert.equal(listed.length, 2);
+    assert.ok(listed.every((b) => b.lease?.taskId === "task-multi-branch"));
+
+    // Active lease cannot be removed without force.
+    assert.throws(
+      () => f.manager.removeBranchWorktree(ws.repos[0]!.branchKey!),
+      (err: Error) => err instanceof WorkspaceError && err.code === "branch_leased",
+    );
+
+    // Teardown releases leases and removes generation symlinks, while preserving flat branch worktrees.
+    const td = f.manager.teardown("task-multi-branch");
+    assert.equal(td.removed, true);
+    assert.equal(existsSync(ws.root), false);
+    assert.ok(existsSync(ws.repos[0]!.worktreePath));
+    assert.ok(existsSync(ws.repos[1]!.worktreePath));
+    assert.ok(f.manager.listBranchWorktrees().every((b) => b.lease === null));
+
+    // Removing branch worktree preserves non-timo user branch.
+    const rmRes = f.manager.removeBranchWorktree(ws.repos[0]!.branchKey!);
+    assert.equal(rmRes.removed, true);
+    assert.equal(rmRes.branchPreserved, true);
+    assert.equal(existsSync(ws.repos[0]!.worktreePath), false);
+    const localBranches = git(["branch", "--list", "feat/custom-ui"], f.repoA);
+    assert.equal(localBranches.includes("feat/custom-ui"), true);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("diverged baseRef falls back to isolated worktree instead of silently reusing outdated branch", () => {
+  const f = branchFixture();
+  try {
+    const oldSha = git(["rev-parse", "HEAD"], f.repoA);
+    const ws1 = f.manager.prepare("task-base-1", [{ sourcePath: f.repoA, baseRef: oldSha, branch: "feat/pinned" }]);
+    assert.equal(ws1.repos[0]!.workspaceMode, "branch");
+    f.manager.releaseLease("task-base-1");
+
+    // Advance source main so new baseRef is ahead of feat/pinned (explicit branch does not auto-ff).
+    writeFileSync(join(f.repoA, "ahead.txt"), "new\n");
+    git(["add", "ahead.txt"], f.repoA);
+    git(["commit", "-qm", "ahead"], f.repoA);
+    const newSha = git(["rev-parse", "HEAD"], f.repoA);
+
+    const ws2 = f.manager.prepare("task-base-2", [{ sourcePath: f.repoA, baseRef: newSha, branch: "feat/pinned" }]);
+    assert.equal(ws2.repos[0]!.workspaceMode, "isolated");
+    assert.equal(ws2.repos[0]!.fallbackReason, "base_ref_diverged");
+    assert.equal(ws2.repos[0]!.baseSha, newSha);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("dirty flat branch worktree falls back to isolated instead of leaking WIP to next task", () => {
+  const f = branchFixture();
+  try {
+    const ws1 = f.manager.prepare("task-dirty-1", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    writeFileSync(join(ws1.repos[0]!.worktreePath, "wip.txt"), "uncommitted\n");
+    f.manager.releaseLease("task-dirty-1");
+
+    const ws2 = f.manager.prepare("task-dirty-2", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    assert.equal(ws2.repos[0]!.workspaceMode, "isolated");
+    assert.equal(ws2.repos[0]!.fallbackReason, "branch_dirty");
+    assert.equal(existsSync(join(ws2.repos[0]!.worktreePath, "wip.txt")), false);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("handoff refuses when shared branch worktree was already taken by another task, and releases lease on success", () => {
+  const f = branchFixture();
+  try {
+    const wsA = f.manager.prepare("task-a", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    writeFileSync(join(wsA.repos[0]!.worktreePath, "a-wip.txt"), "a\n");
+
+    const snap = f.manager.handoff("task-a", 1, 2);
+    assert.equal(snap.repos.length, 1);
+    assert.ok(f.manager.listBranchWorktrees().every((b) => b.lease === null));
+
+    // Clean flat worktree and let task-b reuse it.
+    rmSync(join(wsA.repos[0]!.worktreePath, "a-wip.txt"));
+    const wsB = f.manager.prepare("task-b", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    assert.equal(wsB.repos[0]!.workspaceMode, "branch");
+
+    // Task A must not hand off from g1 again now that task B owns the flat path.
+    assert.throws(
+      () => f.manager.handoff("task-a", 1, 3),
+      (err: Error) => err instanceof WorkspaceError && err.code === "branch_leased",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("linkIgnoredNodeModules keeps trailing-slash gitignored node_modules clean without touching source info/exclude", () => {
+  const f = branchFixture();
+  try {
+    writeFileSync(join(f.repoA, ".gitignore"), "node_modules/\n");
+    git(["add", ".gitignore"], f.repoA);
+    git(["commit", "-qm", "ignore node_modules/"], f.repoA);
+    mkdirSync(join(f.repoA, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(f.repoA, "node_modules", "pkg", "index.js"), "export const ok = true;\n");
+
+    const excludePath = join(f.repoA, ".git", "info", "exclude");
+    const excludeBefore = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+
+    const ws = f.manager.prepare("task-nm", [{ sourcePath: f.repoA, baseRef: "main" }]);
+    const wt = ws.repos[0]!.worktreePath;
+    assert.ok(existsSync(join(wt, "node_modules", "pkg", "index.js")));
+    assert.equal(git(["status", "--porcelain"], wt), "");
+    const excludeAfter = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+    assert.equal(excludeAfter, excludeBefore);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("removeBranchWorktree preserves pre-existing user timo/ branch when createdBranch is false", () => {
+  const f = branchFixture();
+  try {
+    git(["branch", "timo/user-owned"], f.repoA);
+    const ws = f.manager.prepare("task-user-timo", [{ sourcePath: f.repoA, baseRef: "main", branch: "timo/user-owned" }]);
+    f.manager.releaseLease("task-user-timo");
+
+    const rmRes = f.manager.removeBranchWorktree(ws.repos[0]!.branchKey!);
+    assert.equal(rmRes.removed, true);
+    assert.equal(rmRes.branchPreserved, true);
+    const branches = git(["branch", "--list", "timo/user-owned"], f.repoA);
+    assert.equal(branches.includes("timo/user-owned"), true);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("distinct tags with punctuation (release+1 vs release-1) do not collide", () => {
+  const f = branchFixture();
+  try {
+    git(["tag", "release+1"], f.repoA);
+    writeFileSync(join(f.repoA, "r2.txt"), "r2\n");
+    git(["add", "r2.txt"], f.repoA);
+    git(["commit", "-qm", "r2"], f.repoA);
+    git(["tag", "release-1"], f.repoA);
+
+    const ws1 = f.manager.prepare("task-tag-1", [{ sourcePath: f.repoA, baseRef: "release+1" }]);
+    const ws2 = f.manager.prepare("task-tag-2", [{ sourcePath: f.repoA, baseRef: "release-1" }]);
+    assert.notEqual(ws1.repos[0]!.branch, ws2.repos[0]!.branch);
+    assert.notEqual(ws1.repos[0]!.branchKey, ws2.repos[0]!.branchKey);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("active branch lock dir and unmanaged dir under branches/ safely avoid hijacking", () => {
+  const f = branchFixture();
+  try {
+    // 1. Pre-existing unmanaged directory at branches/repo-b/feature is never hijacked or overwritten.
+    const unmanagedDir = join(f.workspaceHome, "branches", "repo-b", "feature");
+    mkdirSync(unmanagedDir, { recursive: true });
+    writeFileSync(join(unmanagedDir, "keep.txt"), "keep\n");
+
+    const ws1 = f.manager.prepare("task-unmanaged", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    assert.equal(readFileSync(join(unmanagedDir, "keep.txt"), "utf8"), "keep\n");
+    assert.notEqual(ws1.repos[0]!.worktreePath, unmanagedDir);
+
+    // 2. If meta JSON is missing for an existing flat worktree, prepare falls back to isolated instead of hijacking.
+    f.manager.releaseLease("task-unmanaged");
+    rmSync(join(f.workspaceHome, ".branches", `${ws1.repos[0]!.branchKey}.json`), { force: true });
+    const wsNoMeta = f.manager.prepare("task-no-meta", [{ sourcePath: f.repoB, baseRef: "feature" }]);
+    assert.equal(wsNoMeta.repos[0]!.workspaceMode, "isolated");
+    assert.equal(wsNoMeta.repos[0]!.fallbackReason, "branch_checked_out_elsewhere");
+
+    // 3. Active lock dir forces concurrent prepare to fall back to isolated.
+    const ws2 = f.manager.prepare("task-lock-1", [{ sourcePath: f.repoA, baseRef: "main" }]);
+    f.manager.releaseLease("task-lock-1");
+    const lockDir = join(f.workspaceHome, ".branches", `.${ws2.repos[0]!.branchKey}.lock`);
+    mkdirSync(lockDir, { recursive: true });
+    const ws3 = f.manager.prepare("task-lock-2", [{ sourcePath: f.repoA, baseRef: "main" }]);
+    assert.equal(ws3.repos[0]!.workspaceMode, "isolated");
+    assert.equal(ws3.repos[0]!.fallbackReason, "branch_leased");
+    rmSync(lockDir, { recursive: true, force: true });
+  } finally {
+    f.dispose();
   }
 });

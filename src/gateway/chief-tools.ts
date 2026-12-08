@@ -321,6 +321,17 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           description:
             "Optional Git base branch/ref override for repo_delivery (e.g. a feature branch name or commit SHA). Defaults to the folder's configured baseRef.",
         },
+        branch: {
+          type: "string",
+          description:
+            "Optional target branch name for reusable flat branch worktree mode (e.g. feat/my-feature).",
+        },
+        workspaceMode: {
+          type: "string",
+          enum: ["branch", "isolated"],
+          description:
+            "Workspace allocation mode: 'branch' (default, reusable flat worktree) or 'isolated' (fresh per-task worktree).",
+        },
         checkCommand: { type: "string", description: "Optional custom verification command (repo_delivery only)" },
         requiredCapabilities: {
           type: "array",
@@ -408,6 +419,9 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         };
       }
       const explicitBaseRef = typeof args.baseRef === "string" ? args.baseRef.trim() : "";
+      const explicitBranch = typeof args.branch === "string" ? args.branch.trim() : "";
+      const workspaceMode: "branch" | "isolated" | undefined =
+        args.workspaceMode === "branch" || args.workspaceMode === "isolated" ? args.workspaceMode : undefined;
       const repos = selectedFolders.map((folder) => ({
         sourcePath: folder.path,
         baseRef:
@@ -415,6 +429,8 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
             ? resolveValidBaseRef(folder.path, explicitBaseRef || folder.baseRef)
             : explicitBaseRef || folder.baseRef || "HEAD",
         name: folder.name,
+        ...(explicitBranch ? { branch: explicitBranch } : {}),
+        ...(workspaceMode ? { workspaceMode } : {}),
       }));
 
       const created =

@@ -303,10 +303,7 @@ export function Thread(props: {
                 )}
                 <div className="msg-assistant-body">
                   {msg.content ? (
-                    <>
-                      <Markdown content={msg.content} />
-                      {isActivelyStreaming && <span className="stream-caret" aria-hidden="true" />}
-                    </>
+                    <Markdown content={msg.content} />
                   ) : isActivelyStreaming ? (
                     <div className="thinking-line">
                       <span className="dot dot-warning dot-pulse" />

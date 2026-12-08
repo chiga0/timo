@@ -6,7 +6,7 @@ import { defaultConfig } from "../config.js";
 import { ensureHome, resolveHome } from "../home.js";
 import { loadPolicyFile, resolveT3Config, SettingsStore } from "../settings.js";
 import { TaskService } from "./task-service.js";
-import { TaskStore } from "../store/tasks.js";
+import { TaskStore, isTerminal } from "../store/tasks.js";
 import { ArtifactStore } from "../store/artifacts.js";
 import { TaskRunner } from "./runner.js";
 import { createMcpT3Client } from "../adapters/t3.js";
@@ -75,7 +75,19 @@ export async function serve(): Promise<void> {
 
   const store = new TaskStore(db);
   const artifacts = ArtifactStore.create(home);
-  const workspaces = new WorkspaceManager({ home: join(home, "workspaces") });
+  const workspaces = new WorkspaceManager({
+    home: join(home, "workspaces"),
+    defaultMode: "branch",
+    isTaskActive: (id) => {
+      const row = store.get(id);
+      return Boolean(row && !isTerminal(row.status));
+    },
+  });
+  bus.on("*", (event) => {
+    if (event.type === "task_completed" || event.type === "task_failed" || event.type === "task_stopped") {
+      workspaces.releaseLease(event.taskId);
+    }
+  });
   const runStreams = new RunStreamStore(home);
   const chatStore = new ChatStore(db);
   chatStore.settleOrphanedStreaming();
