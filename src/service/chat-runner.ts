@@ -6,6 +6,8 @@ import type { CapabilityMcpGateway } from "../gateway/mcp-gateway.js";
 import { assembleTaskContext } from "../knowledge/context.js";
 import type { SettingsStore } from "../settings.js";
 import { parseSlashSkillInvocation, type SkillRegistry } from "../skills/registry.js";
+import type { MemoryStore } from "../memory/store.js";
+import type { EventInboxStore } from "../always-on/event-inbox.js";
 import { MAX_ATTACHMENTS_PER_MESSAGE, type AttachmentStore, type ChatAttachment } from "../store/attachments.js";
 import { ChatSessionNotFoundError, type ChatMessage, type ChatStore, type ChatStreamBus } from "../store/chat.js";
 import type { TaskService } from "./task-service.js";
@@ -52,6 +54,9 @@ interface QueuedChatTurn {
   model?: string;
   readOnlyCwd?: string;
   attachments: ChatAttachment[];
+  inboxEventIds?: string[];
+  contextBeforeMessageId?: string;
+  rawUserTexts?: string[];
 }
 
 export class MainChatRunner {
@@ -61,6 +66,7 @@ export class MainChatRunner {
     sessionId: string;
     nonce?: string;
     cancelled: boolean;
+    inboxEventIds?: string[];
   }>();
   private readonly pendingTurns: QueuedChatTurn[] = [];
 
@@ -76,6 +82,8 @@ export class MainChatRunner {
       skillRegistry?: SkillRegistry;
       attachments?: AttachmentStore;
       mcpGateway?: CapabilityMcpGateway;
+      memoryStore?: MemoryStore;
+      eventInbox?: EventInboxStore;
       /** Optional per-turn wall-clock timeout in ms for Main Chat; undefined = unlimited (recommended). */
       chatTimeoutMs?: number;
       /** First-level Watchdog silence threshold for Main Chat turns (default 4 min; 0 disables). */
@@ -245,6 +253,25 @@ export class MainChatRunner {
       readOnlyCwd: readOnlyFolder?.path,
       attachments: resolvedAttachments,
     };
+    if (this.deps.eventInbox) {
+      const persisted = this.deps.eventInbox.enqueue({
+        inboxKey: `session:${sessionId}`,
+        source: "main_chat",
+        sourceEventId: userMessage.messageId,
+        eventType: "chat_user_message",
+        sessionId,
+        payload: {
+          messageId: assistantMessage.messageId,
+          userMessageId: userMessage.messageId,
+          userText: text,
+          executorId: chosenExecutor,
+          model: chosenModel ?? null,
+          readOnlyCwd: readOnlyFolder?.path ?? null,
+          attachments: resolvedAttachments,
+        },
+      });
+      turn.inboxEventIds = [persisted.event.eventId];
+    }
     this.pendingTurns.push(turn);
     const sameSessionBusy = this.hasActiveTurn(sessionId);
     if (sameSessionBusy || this.activeTurns.size >= CHAT_CONCURRENCY) {
@@ -288,7 +315,13 @@ export class MainChatRunner {
         });
         if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
       }
+      if (queued.inboxEventIds?.length) {
+        this.deps.eventInbox?.completeBatch(queued.inboxEventIds);
+      }
       stopped += 1;
+    }
+    if (sessionId && !messageId) {
+      this.deps.eventInbox?.cancelBySession(sessionId, { eventTypes: ["chat_user_message"] });
     }
 
     const targets = [...this.activeTurns.entries()].filter(
@@ -296,6 +329,9 @@ export class MainChatRunner {
     );
     for (const [id, turn] of targets) {
       turn.cancelled = true;
+      if (turn.inboxEventIds?.length) {
+        this.deps.eventInbox?.completeBatch(turn.inboxEventIds);
+      }
       if (turn.nonce) this.deps.mcpGateway?.revokeChief(turn.nonce);
       try {
         if (this.deps.executors?.has(turn.executorId)) {
@@ -328,20 +364,175 @@ export class MainChatRunner {
     while (this.activeTurns.size < CHAT_CONCURRENCY) {
       const nextIndex = this.pendingTurns.findIndex((turn) => !this.hasActiveTurn(turn.sessionId));
       if (nextIndex < 0) return;
-      const [next] = this.pendingTurns.splice(nextIndex, 1);
-      if (next) void this.runStreamingTurn(next);
+      const targetSessionId = this.pendingTurns[nextIndex]!.sessionId;
+      // Same-session batching: coalesce all queued turns for `targetSessionId` into a single LLM run.
+      const sessionTurns: QueuedChatTurn[] = [];
+      for (let i = 0; i < this.pendingTurns.length; ) {
+        if (this.pendingTurns[i]!.sessionId === targetSessionId) {
+          sessionTurns.push(this.pendingTurns.splice(i, 1)[0]!);
+        } else {
+          i += 1;
+        }
+      }
+      if (sessionTurns.length === 0) continue;
+      if (sessionTurns.length === 1) {
+        void this.runStreamingTurn(sessionTurns[0]!);
+        continue;
+      }
+      const last = sessionTurns[sessionTurns.length - 1]!;
+      const now = toIso(new Date());
+      for (let i = 0; i < sessionTurns.length - 1; i += 1) {
+        const superseded = sessionTurns[i]!;
+        const existing = this.deps.chatStore.get(superseded.messageId);
+        if (existing && existing.status === "streaming") {
+          const settled = this.deps.chatStore.update(superseded.messageId, {
+            content: "（已与后续消息合并回复）",
+            status: "done",
+            now,
+          });
+          if (settled) this.deps.chatBus.publish({ event: "chat_done", data: settled });
+        }
+      }
+      const batchedTurn: QueuedChatTurn = {
+        ...last,
+        contextBeforeMessageId: sessionTurns[0]!.userMessageId,
+        rawUserTexts: sessionTurns.map((t) => t.userText),
+        userText: sessionTurns
+          .map((t, idx) => `[连续消息 ${idx + 1}]\n${t.userText}`)
+          .join("\n\n"),
+        attachments: sessionTurns.flatMap((t) => t.attachments).slice(0, MAX_ATTACHMENTS_PER_MESSAGE),
+        readOnlyCwd: last.readOnlyCwd ?? sessionTurns.find((t) => t.readOnlyCwd)?.readOnlyCwd,
+        inboxEventIds: sessionTurns.flatMap((t) => t.inboxEventIds ?? []),
+      };
+      void this.runStreamingTurn(batchedTurn);
     }
+  }
+
+  /**
+   * Graceful daemon shutdown: interrupts active turns (completing their inbox events)
+   * while preserving queued `pendingTurns` in `event_inbox` so they recover on restart.
+   */
+  async shutdown(): Promise<void> {
+    this.pendingTurns.length = 0;
+    const targets = [...this.activeTurns.entries()];
+    for (const [id, turn] of targets) {
+      turn.cancelled = true;
+      if (turn.inboxEventIds?.length) {
+        this.deps.eventInbox?.completeBatch(turn.inboxEventIds);
+      }
+      if (turn.nonce) this.deps.mcpGateway?.revokeChief(turn.nonce);
+      try {
+        if (this.deps.executors?.has(turn.executorId)) {
+          await this.deps.executors.require(turn.executorId).interrupt(turn.runId);
+        }
+      } catch {
+        // ignore interrupt errors
+      }
+      const existing = this.deps.chatStore.get(id);
+      if (existing && existing.status === "streaming") {
+        const updated = this.deps.chatStore.update(id, {
+          content: existing.content || "（服务重启，上次回复已结束）",
+          status: "done",
+          now: toIso(new Date()),
+        });
+        if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
+      }
+      this.activeTurns.delete(id);
+    }
+  }
+
+  /**
+   * Recovers any `chat_user_message` events persisted in `event_inbox` before a crash/restart
+   * and re-queues them so user messages are never lost across restarts.
+   */
+  recoverPendingTurns(): number {
+    if (!this.deps.eventInbox) return 0;
+    const alreadyQueued = new Set<string>();
+    for (const t of this.pendingTurns) {
+      for (const id of t.inboxEventIds ?? []) alreadyQueued.add(id);
+    }
+    for (const t of this.activeTurns.values()) {
+      for (const id of t.inboxEventIds ?? []) alreadyQueued.add(id);
+    }
+    const pending = this.deps.eventInbox.listPendingByTypes(["chat_user_message"]);
+    let recovered = 0;
+    for (const evt of pending) {
+      if (alreadyQueued.has(evt.eventId)) continue;
+      if (!evt.sessionId || !this.deps.chatStore.getSession(evt.sessionId)) {
+        this.deps.eventInbox.completeBatch([evt.eventId]);
+        continue;
+      }
+      const body = evt.payload && typeof evt.payload === "object" ? (evt.payload as Record<string, unknown>) : {};
+      const userText = typeof body.userText === "string" ? body.userText.trim() : "";
+      const userMessageId = typeof body.userMessageId === "string" ? body.userMessageId : evt.sourceEventId ?? evt.eventId;
+      if (!userText) {
+        this.deps.eventInbox.completeBatch([evt.eventId]);
+        continue;
+      }
+      const executorId = typeof body.executorId === "string" ? body.executorId : "qwen-code";
+      const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+      const readOnlyCwd = typeof body.readOnlyCwd === "string" && body.readOnlyCwd.trim() ? body.readOnlyCwd.trim() : undefined;
+      const attachments = Array.isArray(body.attachments) ? (body.attachments as ChatAttachment[]) : [];
+
+      let assistantMessage: ChatMessage | undefined;
+      if (typeof body.messageId === "string" && body.messageId.trim()) {
+        const existing = this.deps.chatStore.get(body.messageId);
+        if (existing && existing.sessionId === evt.sessionId) {
+          const isPlaceholder =
+            !existing.content.trim() || existing.content.trim() === "（服务重启，上次回复已结束）";
+          if (!isPlaceholder && existing.status === "done") {
+            this.deps.eventInbox.completeBatch([evt.eventId]);
+            continue;
+          }
+          if (isPlaceholder) {
+            assistantMessage = this.deps.chatStore.update(existing.messageId, {
+              content: "",
+              status: "streaming",
+            });
+          }
+        }
+      }
+      if (!assistantMessage) {
+        assistantMessage = this.deps.chatStore.append({
+          sessionId: evt.sessionId,
+          role: "assistant",
+          content: "",
+          executorId,
+          model: model ?? null,
+          status: "streaming",
+        });
+        this.deps.chatBus.publish({ event: "chat_message", data: assistantMessage });
+      }
+      this.pendingTurns.push({
+        messageId: assistantMessage.messageId,
+        sessionId: evt.sessionId,
+        userMessageId,
+        userText,
+        executorId,
+        model,
+        readOnlyCwd,
+        attachments,
+        inboxEventIds: [evt.eventId],
+      });
+      recovered += 1;
+    }
+    if (recovered > 0) this.drainQueue();
+    return recovered;
   }
 
   private async runStreamingTurn(turn: QueuedChatTurn): Promise<void> {
     const { messageId, sessionId, executorId, model, readOnlyCwd } = turn;
-    if (!this.deps.chatStore.getSession(sessionId)) return;
+    if (!this.deps.chatStore.getSession(sessionId)) {
+      if (turn.inboxEventIds?.length) this.deps.eventInbox?.completeBatch(turn.inboxEventIds);
+      return;
+    }
     if (!this.deps.executors || !this.deps.executors.has(executorId)) {
       const updated = this.deps.chatStore.update(messageId, {
         content: `执行器 \`${executorId}\` 不可用，请在设置中检查代理状态或切换其他代理。`,
         status: "error",
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
+      if (turn.inboxEventIds?.length) this.deps.eventInbox?.completeBatch(turn.inboxEventIds);
       return;
     }
 
@@ -354,6 +545,7 @@ export class MainChatRunner {
         status: "error",
       });
       if (updated) this.deps.chatBus.publish({ event: "chat_done", data: updated });
+      if (turn.inboxEventIds?.length) this.deps.eventInbox?.completeBatch(turn.inboxEventIds);
       return;
     }
 
@@ -366,7 +558,14 @@ export class MainChatRunner {
     const hasHttpBridge = Boolean(chiefToken && !hasNativeMcp);
     const prompt = this.buildChatPrompt(turn, { hasNativeMcp, hasHttpBridge });
 
-    const activeTurn = { executorId: adapter.id, runId, sessionId, nonce: chiefToken?.nonce, cancelled: false };
+    const activeTurn = {
+      executorId: adapter.id,
+      runId,
+      sessionId,
+      nonce: chiefToken?.nonce,
+      cancelled: false,
+      inboxEventIds: turn.inboxEventIds,
+    };
     this.activeTurns.set(messageId, activeTurn);
     let activeRunId = runId;
     let accumulated = "";
@@ -582,6 +781,9 @@ export class MainChatRunner {
     } finally {
       if (stallTimer) clearInterval(stallTimer);
       if (chiefToken) this.deps.mcpGateway?.revokeChief(chiefToken.nonce);
+      if (turn.inboxEventIds?.length) {
+        this.deps.eventInbox?.completeBatch(turn.inboxEventIds);
+      }
       this.activeTurns.delete(messageId);
       this.drainQueue();
     }
@@ -591,10 +793,20 @@ export class MainChatRunner {
     turn: QueuedChatTurn,
     chiefAccess: { hasNativeMcp: boolean; hasHttpBridge: boolean },
   ): string {
-    const { userText, sessionId, userMessageId, executorId, readOnlyCwd, attachments } = turn;
+    const { userText, sessionId, userMessageId, contextBeforeMessageId, rawUserTexts, executorId, readOnlyCwd, attachments } = turn;
     const settings = this.deps.settingsStore?.load();
     const allSkills = this.deps.skillRegistry ? this.deps.skillRegistry.list(settings) : undefined;
-    const slashMatch = allSkills ? parseSlashSkillInvocation(userText, allSkills) : null;
+    let slashMatch: ReturnType<typeof parseSlashSkillInvocation> = null;
+    if (allSkills) {
+      const candidates = rawUserTexts && rawUserTexts.length > 0 ? [...rawUserTexts].reverse() : [userText];
+      for (const candidate of candidates) {
+        const hit = parseSlashSkillInvocation(candidate, allSkills);
+        if (hit) {
+          slashMatch = hit;
+          break;
+        }
+      }
+    }
     const invokedSkillBody =
       slashMatch && this.deps.skillRegistry ? this.deps.skillRegistry.readFull(slashMatch.skill.id, settings)?.body : undefined;
 
@@ -639,7 +851,9 @@ export class MainChatRunner {
             "- 查询任意任务详情/验收日志/实时进展 → `timo_get_task_detail` / `timo_list_tasks` / `timo_list_inbox`；",
             "- 发现、查看、导入或保存 Timo 统一 Skill → `timo_discover_external_skills` / `timo_import_skills` / `timo_list_skills` / `timo_read_skill` / `timo_save_skill`；",
             "- 修改进行中任务的目标（两阶段 Diff 确认）→ `timo_propose_task_change`；",
-            "- 重试失败任务或切换执行器交接（`g1 → g2`）→ `timo_retry_or_handoff_task`。",
+            "- 重试失败任务或切换执行器交接（`g1 → g2`）→ `timo_retry_or_handoff_task`；",
+            "- 持久化用户准则与偏好记忆（按需读写）→ `timo_memory_write` / `timo_memory_read` / `timo_memory_list`；",
+            "- 设置一次性跟进闹钟或周期巡检定时任务 → `timo_set_timer` / `timo_list_timers` / `timo_cancel_timer`。",
           ].join("\n"),
         );
       }
@@ -671,6 +885,7 @@ export class MainChatRunner {
         : [];
       const assembled = assembleTaskContext(settings, readOnlyCwd ? [readOnlyCwd] : [], {
         maxTotalBytes: 14 * 1024,
+        inlineThresholdBytes: 8 * 1024,
         maxFileBytes: 4 * 1024,
         maxFilesPerSource: 6,
         skills: allSkills,
@@ -692,8 +907,24 @@ export class MainChatRunner {
           .join("\n\n");
         sections.push(`## 本地知识库上下文（自动脱敏与限长装配）\n${docs}`);
       }
+      const overflowDocs = assembled.knowledgeIndex.filter((e) => !e.inlined);
+      if (overflowDocs.length > 0) {
+        const idxLines = overflowDocs.map((e) => `- ${e.filePath} (${e.sizeBytes} bytes, path: \`${e.fullPath}\`)`);
+        sections.push(`## 本地知识库索引（按需调用 \`timo_read_knowledge\` 读取）\n${idxLines.join("\n")}`);
+      }
       if (assembled.skillsCatalog) {
         sections.push(assembled.skillsCatalog);
+      }
+    }
+
+    const activeTasks = this.deps.service.listTasks(15, undefined, { archived: "exclude" });
+    if (this.deps.memoryStore) {
+      const memSection = this.deps.memoryStore.buildIndexPromptSection({
+        activeTaskIds: activeTasks.map((t) => t.taskId),
+        readOnly: false,
+      });
+      if (memSection) {
+        sections.push(`## 持久记忆（分层索引，按需调用 \`timo_memory_read\` / \`timo_memory_write\`）\n${memSection}`);
       }
     }
 
@@ -703,7 +934,6 @@ export class MainChatRunner {
       );
     }
 
-    const activeTasks = this.deps.service.listTasks(15, undefined, { archived: "exclude" });
     const inbox = this.deps.service.listInbox();
     if (activeTasks.length > 0 || inbox.length > 0) {
       const taskLines = activeTasks
@@ -720,7 +950,7 @@ export class MainChatRunner {
     // Recent multi-turn Main Chat memory: preserve the latest 3 turns generously
     // (up to 2,400 chars each), earlier turns compactly (up to 600 chars), plus
     // a 1-line marker for delegated Task Cards so Timo retains full conversational continuity.
-    const history = this.deps.chatStore.contextBefore(sessionId, userMessageId);
+    const history = this.deps.chatStore.contextBefore(sessionId, contextBeforeMessageId ?? userMessageId);
     if (history.length > 0) {
       const total = history.length;
       sections.push(

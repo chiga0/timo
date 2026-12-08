@@ -14,16 +14,27 @@ export interface KnowledgeSnippet {
   truncated: boolean;
 }
 
+export interface KnowledgeIndexEntry {
+  sourceName: string;
+  filePath: string;
+  fullPath: string;
+  sizeBytes: number;
+  inlined: boolean;
+}
+
 export interface AssembledTaskContext {
   systemPrompt: string;
   projectSummary: string;
   serviceCatalog: string;
   knowledgeSnippets: KnowledgeSnippet[];
+  knowledgeIndex: KnowledgeIndexEntry[];
   skillsCatalog: string;
 }
 
 export interface AssembleOptions {
   maxTotalBytes?: number;
+  /** Cumulative knowledge bytes up to this limit are inlined verbatim; overflow files are indexed for on-demand reads. */
+  inlineThresholdBytes?: number;
   maxFileBytes?: number;
   maxFilesPerSource?: number;
   skills?: SkillRecord[];
@@ -42,6 +53,7 @@ export function assembleTaskContext(
   options: AssembleOptions = {},
 ): AssembledTaskContext {
   const maxTotalBytes = options.maxTotalBytes ?? 24 * 1024;
+  const inlineThresholdBytes = options.inlineThresholdBytes ?? 8 * 1024;
   const maxFileBytes = options.maxFileBytes ?? 6 * 1024;
   const maxFilesPerSource = options.maxFilesPerSource ?? 8;
 
@@ -106,25 +118,54 @@ export function assembleTaskContext(
   }
 
   const snippets: KnowledgeSnippet[] = [];
+  const knowledgeIndex: KnowledgeIndexEntry[] = [];
   let remainingBytes = maxTotalBytes;
+  let inlinedBytes = 0;
 
   for (const source of [...relevantSources.map((s) => ({ name: s.name, path: s.path })), ...extraDocSources]) {
-    if (remainingBytes <= 256) break;
+    if (knowledgeIndex.length >= 40) break;
     const files = collectReadableFiles(source.path, maxFilesPerSource);
     for (const file of files) {
-      if (remainingBytes <= 256) break;
-      const cap = Math.min(maxFileBytes, remainingBytes);
-      const loaded = readBoundedText(file, cap);
-      if (!loaded) continue;
-      const safe = redactLogText(loaded.text);
+      if (knowledgeIndex.length >= 40) break;
+      let fileSize = 0;
+      try {
+        fileSize = statSync(file).size;
+      } catch {
+        continue;
+      }
       const displayPath = file === source.path ? file : `${source.name}/${relative(source.path, file)}`;
-      snippets.push({
-        sourceName: source.name,
-        filePath: displayPath,
-        content: safe.text,
-        truncated: loaded.truncated,
-      });
-      remainingBytes -= Buffer.byteLength(safe.text, "utf8");
+      const inlineLeft = inlineThresholdBytes - inlinedBytes;
+      const canInline = remainingBytes > 256 && inlineLeft > 256;
+      if (canInline) {
+        const cap = Math.min(maxFileBytes, remainingBytes, inlineLeft);
+        const loaded = readBoundedText(file, cap);
+        if (!loaded) continue;
+        const safe = redactLogText(loaded.text);
+        const used = Buffer.byteLength(safe.text, "utf8");
+        snippets.push({
+          sourceName: source.name,
+          filePath: displayPath,
+          content: safe.text,
+          truncated: loaded.truncated,
+        });
+        knowledgeIndex.push({
+          sourceName: source.name,
+          filePath: displayPath,
+          fullPath: file,
+          sizeBytes: fileSize,
+          inlined: true,
+        });
+        remainingBytes -= used;
+        inlinedBytes += used;
+      } else {
+        knowledgeIndex.push({
+          sourceName: source.name,
+          filePath: displayPath,
+          fullPath: file,
+          sizeBytes: fileSize,
+          inlined: false,
+        });
+      }
     }
   }
 
@@ -139,6 +180,7 @@ export function assembleTaskContext(
     projectSummary: [...projectLines, ...folderRefLines].join("\n"),
     serviceCatalog: connectionLines.join("\n"),
     knowledgeSnippets: snippets,
+    knowledgeIndex,
     skillsCatalog,
   };
 }
@@ -160,6 +202,11 @@ export function formatAssembledContext(context: AssembledTaskContext): string {
       .map((s) => `### ${s.filePath}${s.truncated ? " (truncated)" : ""}\n${s.content}`)
       .join("\n\n");
     sections.push(`[Knowledge Base]\n${docs}`);
+  }
+  const deferredDocs = context.knowledgeIndex.filter((e) => !e.inlined);
+  if (deferredDocs.length > 0) {
+    const lines = deferredDocs.map((e) => `- ${e.filePath} (${e.sizeBytes} bytes, path: ${e.fullPath})`);
+    sections.push(`[Knowledge Index (read on demand)]\n${lines.join("\n")}`);
   }
   if (context.skillsCatalog) {
     sections.push(context.skillsCatalog);

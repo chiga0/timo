@@ -5,6 +5,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { TaskService } from "../service/task-service.js";
 import { AuthorizationEvaluator } from "../auth/evaluator.js";
+import type { DeferredCallStore } from "../auth/deferred.js";
+import type { RiskClassifier } from "../auth/risk-classifier.js";
 
 /**
  * Local Capability MCP Gateway (Step 4.1).
@@ -46,11 +48,33 @@ export interface GatewayToolDefinition {
   handler: (args: Record<string, unknown>, ctx: GatewayCallContext) => Promise<GatewayToolResult>;
 }
 
-interface ChiefSession {
+export interface ProactiveSessionState {
+  noopCalled: boolean;
+  outboxIds: string[];
+}
+
+export interface ChiefSession {
   sessionId?: string;
   executorId?: string;
   model?: string;
+  readOnly?: boolean;
+  proactiveState?: ProactiveSessionState;
 }
+
+const READ_ONLY_CHIEF_TOOLS = new Set([
+  "timo_list_tasks",
+  "timo_get_task_detail",
+  "timo_list_inbox",
+  "timo_list_capabilities",
+  "timo_list_skills",
+  "timo_read_skill",
+  "timo_memory_list",
+  "timo_memory_read",
+  "timo_read_knowledge",
+  "timo_list_timers",
+  "timo_proactive_noop",
+  "timo_outbox_send",
+]);
 
 export interface ChiefToolContext {
   nonce: string;
@@ -81,6 +105,8 @@ export interface CapabilityMcpGatewayOptions {
   credentials?: Record<string, string | undefined>;
   /** Dynamic credentials resolver (overrides static credentials on every tool call). */
   credentialsProvider?: () => Record<string, string | undefined>;
+  deferredCalls?: DeferredCallStore;
+  riskClassifier?: RiskClassifier;
   onError?: (error: unknown) => void;
 }
 
@@ -318,6 +344,16 @@ export class CapabilityMcpGateway {
           res.end(JSON.stringify({ error: { code: "SESSION_REVOKED", message: "chief session expired" } }));
           return;
         }
+        if (session.readOnly && !READ_ONLY_CHIEF_TOOLS.has(name)) {
+          res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              isError: true,
+              data: { code: "PERMISSION_DENIED", message: `tool ${name} is disabled in read-only webhook session` },
+            }),
+          );
+          return;
+        }
         const result = await tool.handler(args, {
           nonce,
           session,
@@ -396,8 +432,10 @@ export class CapabilityMcpGateway {
     );
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
+      const session = this.chiefSessions.get(nonce);
+      const allowed = [...this.chiefTools.values()].filter((tool) => !session?.readOnly || READ_ONLY_CHIEF_TOOLS.has(tool.name));
       return {
-        tools: [...this.chiefTools.values()].map((tool) => ({
+        tools: allowed.map((tool) => ({
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object>; required?: string[] },
@@ -412,6 +450,17 @@ export class CapabilityMcpGateway {
         return {
           isError: true,
           content: [{ type: "text", text: JSON.stringify({ code: "SESSION_REVOKED", message: "chief session expired" }) }],
+        };
+      }
+      if (session.readOnly && !READ_ONLY_CHIEF_TOOLS.has(name)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ code: "PERMISSION_DENIED", message: `tool ${name} is disabled in read-only webhook session` }),
+            },
+          ],
         };
       }
       const tool = this.chiefTools.get(name);
@@ -501,6 +550,90 @@ export class CapabilityMcpGateway {
       }
 
       const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
+
+      // Auto-mode RiskClassifier defense-in-depth (never weakens Tier 2 red lines).
+      if (this.options.riskClassifier && name !== "timo_request_grant") {
+        const verdict = this.options.riskClassifier.evaluate({
+          toolName: name,
+          action: tool.requiredAction,
+          environment: tool.requiredEnvironment ?? null,
+          resource: typeof args.repo === "string" ? args.repo : typeof args.resource === "string" ? args.resource : null,
+          args,
+        });
+        if (verdict.decision === "block_with_guidance") {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  code: "RISK_BLOCKED",
+                  tool: name,
+                  reason: verdict.reason,
+                  saferAlternative: verdict.saferAlternative,
+                }),
+              },
+            ],
+          };
+        }
+        if (verdict.decision === "escalate_tier2") {
+          const targetEnv = verdict.targetEnvironment ?? "prod";
+          const action =
+            name === "timo_read_logs" && targetEnv === "prod"
+              ? "read_prod_logs"
+              : tool.requiredAction ?? name;
+          const resource = typeof args.repo === "string" ? args.repo : typeof args.resource === "string" ? args.resource : null;
+          const view = this.options.service.getTaskView(scope.taskId);
+          const nowMs = Date.now();
+          const hasUserGrant =
+            view?.grants.some((g) => {
+              if (g.identity !== "user" || g.action !== action) return false;
+              if (g.expiresAt && Date.parse(g.expiresAt) <= nowMs) return false;
+              if (g.environment && g.environment !== targetEnv) return false;
+              return true;
+            }) === true;
+          const hasApprovedDeferred =
+            this.options.deferredCalls?.hasApprovedOrResumedCall(scope.taskId, name, args) === true;
+
+          if (!hasUserGrant && !hasApprovedDeferred) {
+            const outcome = this.options.service.requestAuthorization(
+              scope.taskId,
+              { action, environment: targetEnv, resource },
+              { forceTier2: true, reason: verdict.reason },
+            );
+            const deferred =
+              outcome.decision === "needs_human"
+                ? this.options.deferredCalls?.create({
+                    taskId: scope.taskId,
+                    generation: scope.generation,
+                    toolName: name,
+                    action,
+                    environment: targetEnv,
+                    resource,
+                    args,
+                    callerRunId: view?.task.runId ?? null,
+                    callerThreadId: view?.task.threadId ?? null,
+                  })
+                : undefined;
+            return {
+              isError: outcome.decision === "deny",
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    ...outcome,
+                    paused: outcome.decision === "needs_human",
+                    deferredCallId: deferred?.callId ?? null,
+                    escalatedByRiskClassifier: true,
+                    reason: verdict.reason,
+                  }),
+                },
+              ],
+            };
+          }
+        }
+      }
+
       try {
         const result = await tool.handler(args, {
           taskId: scope.taskId,
@@ -539,6 +672,8 @@ export class CapabilityMcpGateway {
           action: { type: "string", description: "Action identifier, e.g. open_pull_request, read_logs, read_prod_logs, deploy_prod" },
           environment: { type: "string", description: "Target environment: dev, staging, or prod" },
           resource: { type: "string", description: "Target resource or repository" },
+          toolName: { type: "string", description: "Optional tool name to resume once approved" },
+          toolArgs: { type: "object", description: "Optional tool arguments to resume once approved" },
         },
         required: ["action"],
       },
@@ -550,11 +685,33 @@ export class CapabilityMcpGateway {
         const environment = typeof args.environment === "string" ? args.environment : null;
         const resource = typeof args.resource === "string" ? args.resource : null;
         const outcome = ctx.service.requestAuthorization(ctx.taskId, { action, environment, resource });
+        let deferredCallId: string | null = null;
+        if (outcome.decision === "needs_human" && this.options.deferredCalls) {
+          const toolName = typeof args.toolName === "string" && args.toolName.trim() ? args.toolName.trim() : action;
+          const toolArgs =
+            args.toolArgs && typeof args.toolArgs === "object" && !Array.isArray(args.toolArgs)
+              ? (args.toolArgs as Record<string, unknown>)
+              : {};
+          const view = ctx.service.getTaskView(ctx.taskId);
+          const created = this.options.deferredCalls.create({
+            taskId: ctx.taskId,
+            generation: ctx.generation,
+            toolName,
+            action,
+            environment,
+            resource,
+            args: toolArgs,
+            callerRunId: view?.task.runId ?? null,
+            callerThreadId: view?.task.threadId ?? null,
+          });
+          deferredCallId = created.callId;
+        }
         return {
           isError: outcome.decision === "deny",
           data: {
             ...outcome,
             paused: outcome.decision === "needs_human",
+            ...(deferredCallId ? { deferredCallId } : {}),
             visibleTools: this.visibleTools(ctx.taskId).map((t) => t.name),
           },
         };

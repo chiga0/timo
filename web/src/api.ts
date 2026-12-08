@@ -44,6 +44,8 @@ export interface ChatContextSummary {
   connectionCount: number;
   chiefMcpTools: string[];
   capabilities?: CapabilitySnapshot;
+  memoryCount?: number;
+  activeTimerCount?: number;
 }
 
 export interface SkillRecord {
@@ -358,6 +360,74 @@ export interface InspectedFolder {
   detectedCheckCommand?: string;
 }
 
+export interface NotificationPreferences {
+  proactiveEnabled: boolean;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  digestIntervalMinutes: number;
+  webhookSecretKey?: string;
+}
+
+export interface MemoryEntryMeta {
+  memoryKey: string;
+  category: "instructions" | "note" | "past_reports" | "task_progress";
+  title: string;
+  summary: string;
+  filePath: string;
+  version: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface TimerRecord {
+  timerId: string;
+  kind: "followup" | "schedule";
+  name: string;
+  prompt: string;
+  cronExpr: string | null;
+  intervalMs: number | null;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  sessionId: string | null;
+  taskId: string | null;
+  executorId: string | null;
+  model: string | null;
+  enabled: boolean;
+  status: "active" | "done" | "cancelled";
+  runCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutboxMessageRecord {
+  outboxId: string;
+  channel: string;
+  targetSessionId: string | null;
+  taskId: string | null;
+  category: string;
+  urgency: "low" | "normal" | "urgent";
+  dedupeKey: string | null;
+  title: string;
+  body: string;
+  status: "pending" | "deferred_quiet" | "sent" | "suppressed" | "failed";
+  deliverAfter: string;
+  attempts: number;
+  maxAttempts: number;
+  lastError: string | null;
+  createdAt: string;
+  sentAt: string | null;
+  updatedAt: string;
+}
+
+export interface AlwaysOnEvalReport {
+  total: number;
+  passed: number;
+  failed: number;
+  durationMs: number;
+  cases: Array<{ id: string; description: string; passed: boolean; detail: string }>;
+}
+
 export interface TimoUserSettings {
   version: 1;
   assistant: AssistantSettings;
@@ -368,6 +438,7 @@ export interface TimoUserSettings {
   autoCleanupWorktrees?: boolean;
   skillDirs?: string[];
   skillConfigs?: Record<string, { enabled?: boolean; scope?: string }>;
+  notifications?: NotificationPreferences;
   projects: ProjectRepoConfig[];
   knowledge: KnowledgeSourceConfig[];
   connections: PlatformConnectionConfig[];
@@ -826,6 +897,86 @@ export class Api {
       `/api/tasks/${encodeURIComponent(taskId)}/events?afterSeq=${afterSeq}&format=json`,
     );
     return res.events;
+  }
+
+  listMemory(category?: string): Promise<{ entries: MemoryEntryMeta[] }> {
+    const q = category ? `?category=${encodeURIComponent(category)}` : "";
+    return this.call(`/api/memory${q}`);
+  }
+
+  readMemory(key: string): Promise<{ meta: MemoryEntryMeta; content: string }> {
+    return this.call(`/api/memory/${encodeURIComponent(key)}`);
+  }
+
+  saveMemory(
+    key: string,
+    input: { category?: string; title?: string; summary?: string; content: string },
+  ): Promise<{ meta: MemoryEntryMeta }> {
+    return this.call(`/api/memory/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  deleteMemory(key: string): Promise<{ deleted: boolean }> {
+    return this.call(`/api/memory/${encodeURIComponent(key)}`, { method: "DELETE" });
+  }
+
+  runMemoryDream(): Promise<{
+    ranAt: string;
+    summary: string;
+    prunedTaskMemories: string[];
+    dedupedPastReports: number;
+    updatedPatternsNote: boolean;
+    synthesizedNotes: string[];
+  }> {
+    return this.call("/api/memory/dream", { method: "POST", body: JSON.stringify({}) });
+  }
+
+  listTimers(includeDone = true): Promise<{ timers: TimerRecord[] }> {
+    return this.call(`/api/timers?includeDone=${includeDone ? "1" : "0"}`);
+  }
+
+  createTimer(input: {
+    kind: "followup" | "schedule";
+    name: string;
+    prompt: string;
+    cronExpr?: string;
+    delayMs?: number;
+    intervalMs?: number;
+  }): Promise<{ timer: TimerRecord }> {
+    return this.call("/api/timers", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  updateTimer(timerId: string, patch: { enabled?: boolean }): Promise<{ timer: TimerRecord }> {
+    return this.call(`/api/timers/${encodeURIComponent(timerId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  cancelTimer(timerId: string): Promise<{ cancelled: boolean; timerId: string }> {
+    return this.call(`/api/timers/${encodeURIComponent(timerId)}/cancel`, { method: "POST", body: JSON.stringify({}) });
+  }
+
+  deleteTimer(timerId: string): Promise<{ deleted: boolean }> {
+    return this.call(`/api/timers/${encodeURIComponent(timerId)}`, { method: "DELETE" });
+  }
+
+  triggerTimer(timerId: string): Promise<{ eventId: string }> {
+    return this.call(`/api/timers/${encodeURIComponent(timerId)}/trigger`, { method: "POST", body: JSON.stringify({}) });
+  }
+
+  listOutbox(): Promise<{ messages: OutboxMessageRecord[] }> {
+    return this.call("/api/outbox");
+  }
+
+  flushOutbox(): Promise<{ delivered: number; coalescedDigests: number }> {
+    return this.call("/api/outbox/flush", { method: "POST", body: JSON.stringify({ forceAll: true }) });
+  }
+
+  runAlwaysOnEvals(): Promise<AlwaysOnEvalReport> {
+    return this.call("/api/evals/always-on");
   }
 }
 

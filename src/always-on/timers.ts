@@ -1,0 +1,511 @@
+import type { Database } from "../store/database.js";
+import type { EventInboxStore } from "./event-inbox.js";
+import { newId, toIso } from "../util.js";
+
+export type TimerKind = "followup" | "schedule";
+export type TimerStatus = "active" | "done" | "cancelled";
+
+export interface TimerRecord {
+  timerId: string;
+  kind: TimerKind;
+  name: string;
+  prompt: string;
+  cronExpr: string | null;
+  intervalMs: number | null;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  sessionId: string | null;
+  taskId: string | null;
+  executorId: string | null;
+  model: string | null;
+  enabled: boolean;
+  status: TimerStatus;
+  runCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateTimerInput {
+  kind: TimerKind;
+  name: string;
+  prompt: string;
+  cronExpr?: string | null;
+  intervalMs?: number | null;
+  nextRunAt?: string;
+  delayMs?: number;
+  sessionId?: string | null;
+  taskId?: string | null;
+  executorId?: string | null;
+  model?: string | null;
+  enabled?: boolean;
+  now?: string;
+}
+
+interface TimerRow {
+  timer_id: string;
+  kind: TimerKind;
+  name: string;
+  prompt: string;
+  cron_expr: string | null;
+  interval_ms: number | null;
+  next_run_at: string;
+  last_run_at: string | null;
+  session_id: string | null;
+  task_id: string | null;
+  executor_id: string | null;
+  model: string | null;
+  enabled: number;
+  status: TimerStatus;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function toTimer(row: TimerRow): TimerRecord {
+  return {
+    timerId: row.timer_id,
+    kind: row.kind,
+    name: row.name,
+    prompt: row.prompt,
+    cronExpr: row.cron_expr,
+    intervalMs: row.interval_ms !== null ? Number(row.interval_ms) : null,
+    nextRunAt: row.next_run_at,
+    lastRunAt: row.last_run_at,
+    sessionId: row.session_id,
+    taskId: row.task_id,
+    executorId: row.executor_id,
+    model: row.model,
+    enabled: Number(row.enabled) === 1,
+    status: row.status,
+    runCount: Number(row.run_count),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency 5-field Cron parser (minute hour dom month dow)
+// ---------------------------------------------------------------------------
+
+interface ParsedCron {
+  minutes: Set<number>;
+  hours: Set<number>;
+  doms: Set<number>;
+  months: Set<number>;
+  dows: Set<number>;
+  domWildcard: boolean;
+  dowWildcard: boolean;
+}
+
+function parseCronField(token: string, min: number, max: number, normalizeDow = false): { values: Set<number>; wildcard: boolean } {
+  const raw = token.trim();
+  if (!raw) throw new Error("empty cron field");
+  const wildcard = raw === "*";
+  const values = new Set<number>();
+
+  for (const part of raw.split(",")) {
+    const seg = part.trim();
+    if (!seg) throw new Error(`invalid cron segment '${token}'`);
+    const [rangePart = "", stepPart] = seg.split("/");
+    if (seg.split("/").length > 2) throw new Error(`invalid cron step '${seg}'`);
+    if (stepPart !== undefined && stepPart.trim() === "") throw new Error(`invalid cron step '${seg}'`);
+    const step = stepPart !== undefined ? Number(stepPart) : 1;
+    if (!Number.isInteger(step) || step <= 0) throw new Error(`invalid cron step '${seg}'`);
+
+    let start: number;
+    let end: number;
+    if (rangePart === "*") {
+      start = min;
+      end = max;
+    } else if (rangePart.includes("-")) {
+      const bounds = rangePart.split("-");
+      if (bounds.length !== 2 || !bounds[0]?.trim() || !bounds[1]?.trim()) {
+        throw new Error(`invalid cron range '${seg}'`);
+      }
+      start = Number(bounds[0]);
+      end = Number(bounds[1]);
+    } else {
+      if (!rangePart.trim()) throw new Error(`invalid cron value '${seg}'`);
+      start = Number(rangePart);
+      end = Number(rangePart);
+    }
+
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < min || end > max || start > end) {
+      throw new Error(`cron value out of range [${min}..${max}] in '${seg}'`);
+    }
+    for (let v = start; v <= end; v += step) {
+      values.add(normalizeDow && v === 7 ? 0 : v);
+    }
+  }
+
+  if (values.size === 0) throw new Error(`empty cron field '${token}'`);
+  return { values, wildcard };
+}
+
+export function parseCronExpr(expr: string): ParsedCron {
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length !== 5) {
+    throw new Error(`cron expression must have 5 fields (minute hour dom month dow), got ${parts.length}`);
+  }
+  const min = parseCronField(parts[0]!, 0, 59);
+  const hour = parseCronField(parts[1]!, 0, 23);
+  const dom = parseCronField(parts[2]!, 1, 31);
+  const month = parseCronField(parts[3]!, 1, 12);
+  const dow = parseCronField(parts[4]!, 0, 7, true);
+  return {
+    minutes: min.values,
+    hours: hour.values,
+    doms: dom.values,
+    months: month.values,
+    dows: dow.values,
+    domWildcard: dom.wildcard,
+    dowWildcard: dow.wildcard,
+  };
+}
+
+export function validateCronExpr(expr: string): void {
+  parseCronExpr(expr);
+}
+
+/**
+ * Computes the next occurrence strictly after `afterDate` (minute granularity, local time).
+ */
+export function nextCronOccurrence(expr: string, afterDate: Date): Date {
+  const parsed = parseCronExpr(expr);
+  const candidate = new Date(afterDate.getTime());
+  candidate.setSeconds(0, 0);
+  candidate.setMinutes(candidate.getMinutes() + 1);
+
+  // Search up to 4 years + 4 days ahead (covers leap-year Feb 29, fails fast on impossible dates like Feb 31).
+  const maxTime = afterDate.getTime() + (4 * 366 + 4) * 86_400_000;
+  const maxIterations = 527_040;
+  for (let i = 0; i < maxIterations; i += 1) {
+    if (!Number.isFinite(candidate.getTime()) || candidate.getTime() > maxTime) {
+      break;
+    }
+    const month = candidate.getMonth() + 1;
+    if (!parsed.months.has(month)) {
+      candidate.setMonth(candidate.getMonth() + 1, 1);
+      candidate.setHours(0, 0, 0, 0);
+      continue;
+    }
+    const dom = candidate.getDate();
+    const dow = candidate.getDay();
+    const domMatch = parsed.doms.has(dom);
+    const dowMatch = parsed.dows.has(dow);
+    const dayMatches =
+      parsed.domWildcard || parsed.dowWildcard ? domMatch && dowMatch : domMatch || dowMatch;
+    if (!dayMatches) {
+      candidate.setDate(candidate.getDate() + 1);
+      candidate.setHours(0, 0, 0, 0);
+      continue;
+    }
+    const hour = candidate.getHours();
+    if (!parsed.hours.has(hour)) {
+      candidate.setHours(hour + 1, 0, 0, 0);
+      continue;
+    }
+    const minute = candidate.getMinutes();
+    if (!parsed.minutes.has(minute)) {
+      candidate.setMinutes(minute + 1, 0, 0);
+      continue;
+    }
+    return candidate;
+  }
+  throw new Error(`unable to find next cron occurrence for '${expr}' within 1 year`);
+}
+
+/**
+ * Durable timer store for both one-shot Follow-ups and recurring Schedules.
+ * Firing a timer NEVER invokes an LLM directly — it updates timer state and
+ * writes a single event into `event_inbox` inside the same SQLite transaction.
+ */
+export class TimerStore {
+  constructor(private readonly db: Database) {}
+
+  create(input: CreateTimerInput): TimerRecord {
+    const nowDate = input.now ? new Date(input.now) : new Date();
+    const nowIso = toIso(nowDate);
+    const name = input.name.trim();
+    const prompt = input.prompt.trim();
+    if (!name || !prompt) throw new Error("timer name and prompt are required");
+
+    let cronExpr: string | null = input.cronExpr?.trim() || null;
+    let intervalMs: number | null = typeof input.intervalMs === "number" && Number.isFinite(input.intervalMs) && input.intervalMs > 0 ? Math.floor(input.intervalMs) : null;
+    let nextRunAt = "";
+    if (input.nextRunAt?.trim()) {
+      const parsedMs = Date.parse(input.nextRunAt.trim());
+      if (!Number.isFinite(parsedMs)) throw new Error(`invalid nextRunAt timestamp: '${input.nextRunAt}'`);
+      nextRunAt = toIso(new Date(parsedMs));
+    }
+
+    if (input.kind === "schedule") {
+      if (!cronExpr && !intervalMs) {
+        throw new Error("schedule timer requires cronExpr or intervalMs");
+      }
+      if (cronExpr) {
+        validateCronExpr(cronExpr);
+        if (!nextRunAt) {
+          nextRunAt = toIso(nextCronOccurrence(cronExpr, nowDate));
+        }
+      } else if (intervalMs) {
+        if (intervalMs < 1_000) throw new Error("intervalMs must be >= 1000");
+        if (!nextRunAt) {
+          nextRunAt = toIso(new Date(nowDate.getTime() + intervalMs));
+        }
+      }
+    } else {
+      cronExpr = null;
+      intervalMs = null;
+      if (!nextRunAt) {
+        const delayMs = typeof input.delayMs === "number" && input.delayMs > 0 ? input.delayMs : 0;
+        if (delayMs <= 0) throw new Error("followup timer requires nextRunAt or positive delayMs");
+        nextRunAt = toIso(new Date(nowDate.getTime() + delayMs));
+      }
+    }
+
+    const timerId = `tmr-${newId()}`;
+    const enabled = input.enabled === false ? 0 : 1;
+    this.db
+      .prepare(
+        `INSERT INTO timers (
+           timer_id, kind, name, prompt, cron_expr, interval_ms, next_run_at, last_run_at,
+           session_id, task_id, executor_id, model, enabled, status, run_count, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`,
+      )
+      .run(
+        timerId,
+        input.kind,
+        name,
+        prompt,
+        cronExpr,
+        intervalMs,
+        nextRunAt,
+        input.sessionId ?? null,
+        input.taskId ?? null,
+        input.executorId ?? null,
+        input.model ?? null,
+        enabled,
+        nowIso,
+        nowIso,
+      );
+    return this.get(timerId)!;
+  }
+
+  get(timerId: string): TimerRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM timers WHERE timer_id = ?").get(timerId) as TimerRow | undefined;
+    return row ? toTimer(row) : undefined;
+  }
+
+  list(options: { status?: TimerStatus; includeDone?: boolean } = {}): TimerRecord[] {
+    let where = "";
+    const params: Array<string | number | null> = [];
+    if (options.status) {
+      where = "WHERE status = ?";
+      params.push(options.status);
+    } else if (!options.includeDone) {
+      where = "WHERE status = 'active'";
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM timers ${where} ORDER BY next_run_at ASC, created_at DESC`)
+      .all(...params) as TimerRow[];
+    return rows.map(toTimer);
+  }
+
+  update(
+    timerId: string,
+    patch: { name?: string; prompt?: string; enabled?: boolean; cronExpr?: string; intervalMs?: number; nextRunAt?: string; now?: string },
+  ): TimerRecord | undefined {
+    const existing = this.get(timerId);
+    if (!existing) return undefined;
+    const nowDate = patch.now ? new Date(patch.now) : new Date();
+    const nowIso = toIso(nowDate);
+    const nextCron = patch.cronExpr !== undefined ? patch.cronExpr.trim() || null : existing.cronExpr;
+    if (nextCron) validateCronExpr(nextCron);
+    let nextInterval = existing.intervalMs;
+    if (patch.intervalMs !== undefined) {
+      if (!Number.isFinite(patch.intervalMs) || patch.intervalMs < 1_000) {
+        throw new Error("intervalMs must be a finite number >= 1000");
+      }
+      nextInterval = Math.floor(patch.intervalMs);
+    }
+
+    let nextRunAt = existing.nextRunAt;
+    if (patch.nextRunAt !== undefined && patch.nextRunAt.trim() !== "") {
+      const parsedMs = Date.parse(patch.nextRunAt.trim());
+      if (!Number.isFinite(parsedMs)) throw new Error(`invalid nextRunAt timestamp: '${patch.nextRunAt}'`);
+      nextRunAt = toIso(new Date(parsedMs));
+    } else if (existing.kind === "schedule" && (patch.cronExpr !== undefined || patch.intervalMs !== undefined)) {
+      if (nextCron) {
+        nextRunAt = toIso(nextCronOccurrence(nextCron, nowDate));
+      } else if (nextInterval) {
+        nextRunAt = toIso(new Date(nowDate.getTime() + nextInterval));
+      }
+    }
+
+    this.db
+      .prepare(
+        `UPDATE timers
+         SET name = ?, prompt = ?, enabled = ?, cron_expr = ?, interval_ms = ?, next_run_at = ?, updated_at = ?
+         WHERE timer_id = ?`,
+      )
+      .run(
+        patch.name?.trim() || existing.name,
+        patch.prompt?.trim() || existing.prompt,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        nextCron,
+        nextInterval,
+        nextRunAt,
+        nowIso,
+        timerId,
+      );
+    return this.get(timerId);
+  }
+
+  cancel(timerId: string, now = toIso(new Date())): boolean {
+    const res = this.db
+      .prepare("UPDATE timers SET status = 'cancelled', enabled = 0, updated_at = ? WHERE timer_id = ? AND status = 'active'")
+      .run(now, timerId) as { changes?: number };
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  delete(timerId: string): boolean {
+    const res = this.db.prepare("DELETE FROM timers WHERE timer_id = ?").run(timerId) as { changes?: number };
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  scanDue(now = new Date()): TimerRecord[] {
+    const nowIso = toIso(now);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM timers
+         WHERE status = 'active' AND enabled = 1 AND next_run_at <= ?
+         ORDER BY next_run_at ASC`,
+      )
+      .all(nowIso) as TimerRow[];
+    return rows.map(toTimer);
+  }
+
+  /**
+   * Fires a timer atomically: updates its next run / done status and enqueues
+   * a single `timer_fired` event into `event_inbox`.
+   * For `schedule` timers, `nextRunAt` always advances strictly past `now` so
+   * an offline/asleep machine never triggers a backlog storm on wake.
+   */
+  fireTimer(
+    timerId: string,
+    eventInbox: EventInboxStore,
+    now = new Date(),
+    options: { force?: boolean } = {},
+  ): { timer: TimerRecord; eventId: string; deduplicated: boolean } | null {
+    const nowIso = toIso(now);
+    return this.db.transaction(() => {
+      const timer = this.get(timerId);
+      if (!timer || timer.status !== "active") return null;
+      if (!options.force && (!timer.enabled || timer.nextRunAt > nowIso)) return null;
+
+      let nextStatus: TimerStatus = timer.status;
+      let nextRunAt = timer.nextRunAt;
+      if (timer.kind === "followup") {
+        nextStatus = "done";
+      } else if (timer.cronExpr) {
+        nextRunAt = toIso(nextCronOccurrence(timer.cronExpr, now));
+      } else if (timer.intervalMs) {
+        nextRunAt = toIso(new Date(now.getTime() + timer.intervalMs));
+      }
+
+      const nextCount = timer.runCount + 1;
+      this.db
+        .prepare(
+          `UPDATE timers
+           SET status = ?, next_run_at = ?, last_run_at = ?, run_count = ?, updated_at = ?
+           WHERE timer_id = ?`,
+        )
+        .run(nextStatus, nextRunAt, nowIso, nextCount, nowIso, timerId);
+
+      const enqueued = eventInbox.enqueue({
+        inboxKey: `timer:${timerId}`,
+        source: "timer",
+        sourceEventId: `${timerId}:run:${nextCount}`,
+        eventType: "timer_fired",
+        sessionId: timer.sessionId,
+        taskId: timer.taskId,
+        payload: {
+          timerId: timer.timerId,
+          kind: timer.kind,
+          name: timer.name,
+          prompt: timer.prompt,
+          executorId: timer.executorId,
+          model: timer.model,
+          runCount: nextCount,
+          firedAt: nowIso,
+        },
+        now: nowIso,
+      });
+
+      return {
+        timer: this.get(timerId)!,
+        eventId: enqueued.event.eventId,
+        deduplicated: enqueued.deduplicated,
+      };
+    });
+  }
+}
+
+export interface TimerSchedulerOptions {
+  timerStore: TimerStore;
+  eventInbox: EventInboxStore;
+  pollIntervalMs?: number;
+  now?: () => Date;
+  onFired?: (count: number) => void;
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * 0-Token background scheduler that polls due timers and pushes `timer_fired`
+ * events into `EventInboxStore`.
+ */
+export class TimerScheduler {
+  private interval: NodeJS.Timeout | null = null;
+  private started = false;
+  private readonly pollIntervalMs: number;
+  private readonly now: () => Date;
+
+  constructor(private readonly options: TimerSchedulerOptions) {
+    this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.interval = setInterval(() => {
+      this.tick();
+    }, this.pollIntervalMs);
+    this.interval.unref?.();
+    this.tick();
+  }
+
+  stop(): void {
+    this.started = false;
+    if (this.interval) {
+      clearInterval(this.interval);
+      this.interval = null;
+    }
+  }
+
+  tick(at = this.now()): number {
+    let fired = 0;
+    try {
+      const due = this.options.timerStore.scanDue(at);
+      for (const timer of due) {
+        const res = this.options.timerStore.fireTimer(timer.timerId, this.options.eventInbox, at);
+        if (res) fired += 1;
+      }
+      if (fired > 0) this.options.onFired?.(fired);
+    } catch (error) {
+      this.options.onError?.(error);
+    }
+    return fired;
+  }
+}

@@ -345,6 +345,107 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string }> = [
       UPDATE chat_messages SET session_id = 'default' WHERE session_id IS NULL;
     `,
   },
+  {
+    // Always-on primitives: durable event inbox, follow-up/schedule timers,
+    // user-facing message outbox, structured deferred tool calls, and layered memory metadata.
+    id: "0012-always-on-primitives",
+    sql: `
+      CREATE TABLE event_inbox (
+        event_id TEXT PRIMARY KEY,
+        inbox_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        source_event_id TEXT,
+        event_type TEXT NOT NULL,
+        session_id TEXT,
+        task_id TEXT,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        lease_until TEXT,
+        lease_owner TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX event_inbox_source_dedupe ON event_inbox (source, source_event_id) WHERE source_event_id IS NOT NULL;
+      CREATE INDEX event_inbox_claim ON event_inbox (status, inbox_key, created_at);
+
+      CREATE TABLE timers (
+        timer_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        cron_expr TEXT,
+        interval_ms INTEGER,
+        next_run_at TEXT NOT NULL,
+        last_run_at TEXT,
+        session_id TEXT,
+        task_id TEXT,
+        executor_id TEXT,
+        model TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'active',
+        run_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX timers_due ON timers (status, enabled, next_run_at);
+
+      CREATE TABLE message_outbox (
+        outbox_id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL DEFAULT 'main_chat',
+        target_session_id TEXT,
+        task_id TEXT,
+        category TEXT NOT NULL,
+        urgency TEXT NOT NULL DEFAULT 'normal',
+        dedupe_key TEXT,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        deliver_after TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX message_outbox_pending_dedupe ON message_outbox (dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'deferred_quiet');
+      CREATE INDEX message_outbox_deliver ON message_outbox (status, deliver_after);
+
+      CREATE TABLE deferred_calls (
+        call_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        generation INTEGER NOT NULL DEFAULT 1,
+        tool_name TEXT NOT NULL,
+        action TEXT NOT NULL,
+        environment TEXT,
+        resource TEXT,
+        args_json TEXT NOT NULL,
+        caller_run_id TEXT,
+        caller_thread_id TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        resolution_note TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX deferred_calls_task ON deferred_calls (task_id, status, created_at);
+
+      CREATE TABLE memory_meta (
+        memory_key TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_by TEXT NOT NULL DEFAULT 'user',
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX memory_meta_cat ON memory_meta (category, updated_at DESC);
+    `,
+  },
 ];
 
 export interface MigrationResult {

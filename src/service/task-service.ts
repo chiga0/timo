@@ -23,6 +23,8 @@ import { AuthorizationEvaluator } from "../auth/evaluator.js";
 import { DEFAULT_POLICY, describePolicy, type LoadedPolicy, type StandingPolicy } from "../auth/policy.js";
 import { Inbox, type InboxItem } from "../auth/inbox.js";
 import { ProposalStore, ProposalConflictError, type Proposal, type ProposalChange } from "../auth/proposals.js";
+import { DeferredCallStore, type DeferredCallRecord } from "../auth/deferred.js";
+import type { EventInboxStore } from "../always-on/event-inbox.js";
 import {
   VerifierRegistry,
   computeRepoCandidateDigest,
@@ -75,6 +77,8 @@ export class TaskService {
   private readonly evaluator: AuthorizationEvaluator;
   private readonly proposalStore: ProposalStore;
   private readonly inboxStore: Inbox;
+  private readonly deferredCalls: DeferredCallStore;
+  private eventInbox: EventInboxStore | null = null;
   private readonly verifierRegistry: VerifierRegistry;
 
   constructor(private readonly deps: TaskServiceDeps) {
@@ -87,6 +91,7 @@ export class TaskService {
     this.evaluator = new AuthorizationEvaluator(this.loadedPolicy.policy);
     this.proposalStore = new ProposalStore(this.db);
     this.inboxStore = new Inbox(this.db);
+    this.deferredCalls = new DeferredCallStore(this.db);
     this.verifierRegistry = deps.verifiers ?? new VerifierRegistry();
   }
 
@@ -111,6 +116,11 @@ export class TaskService {
     const service = new TaskService({ db, store, artifacts, config, writer, now: options.now, policy: options.policy });
     service.attachInbox(bus);
     return { service, db, bus, writer };
+  }
+
+  /** Attaches the durable EventInboxStore for deferred call resolution audit events. */
+  attachEventInbox(inbox: EventInboxStore): void {
+    this.eventInbox = inbox;
   }
 
   /**
@@ -1262,7 +1272,11 @@ export class TaskService {
    * - Tier 2: the task parks in `waiting(needs_human_decision)` and one inbox
    *   card is upserted for the user.
    */
-  requestAuthorization(taskId: string, request: { action: string; environment?: string | null; resource?: string | null }): {
+  requestAuthorization(
+    taskId: string,
+    request: { action: string; environment?: string | null; resource?: string | null },
+    options?: { forceTier2?: boolean; reason?: string },
+  ): {
     decision: "allow" | "auto_grant" | "needs_human" | "deny";
     tier: number;
     grantVersion?: number;
@@ -1270,7 +1284,13 @@ export class TaskService {
   } {
     const view = this.store.view(taskId);
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    const decision = this.evaluator.classify(request);
+    const decision = options?.forceTier2
+      ? {
+          kind: "needs_human" as const,
+          tier: 2 as const,
+          reason: options.reason ?? `${request.action} escalated to Tier 2 for human approval`,
+        }
+      : this.evaluator.classify(request);
     const now = toIso(this.now());
 
     if (decision.kind === "allow") {
@@ -1423,10 +1443,25 @@ export class TaskService {
           this.store.setStatus(taskId, "failed", null, now);
           this.store.setFailure(taskId, `user declined ${input.action}`, now);
         }
+        this.deferredCalls.resolveForTaskActionInTx(taskId, input.action, input.approved, input.reason, now);
       },
     });
     this.audit(taskId, { action: input.action }, 2, "user", input.approved ? "user approved" : "user declined", now, grantVersion);
+    this.eventInbox?.enqueue({
+      inboxKey: `task:${taskId}`,
+      source: "authorization",
+      sourceEventId: `auth-resolve:${taskId}:${input.action}:${nextGrantVersion}`,
+      eventType: "deferred_call_resolved",
+      taskId,
+      payload: { action: input.action, approved: input.approved, reason: input.reason ?? null, grantVersion },
+      now,
+    });
     return { status: this.store.get(taskId)!.status };
+  }
+
+  /** Lists structured deferred tool calls recorded for a task. */
+  listDeferredCalls(taskId: string): DeferredCallRecord[] {
+    return this.deferredCalls.listByTask(taskId);
   }
 
   /** Pending proposals for one task so the UI can render Amendment Diff cards. */

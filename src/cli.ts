@@ -28,6 +28,10 @@ const USAGE = `用法：
   timo stop TASK_ID [--reason TEXT]   停止任务并作废当前执行代次
   timo executors                      查看已探测就绪的执行器列表
   timo metrics [TASK_ID]              查看 M4 交付与注意力防火墙效率度量
+  timo timers [list|add|cancel|trigger]
+                                      管理 Follow-up 与 Schedule 定时器
+  timo memory [list|read|dream]       查看或整理分层持久记忆（Dreaming）
+  timo outbox [list|flush]            查看或立即投递消息 Outbox
 
 退出码：0 成功，1 服务或其他错误，2 参数或日志输入无效，3 任务不存在，4 请求冲突。
 成功时 JSON 只写 stdout；诊断写 stderr。`;
@@ -58,6 +62,9 @@ async function main(argv: string[]): Promise<number> {
   if (command === "stop") return runStop(rest);
   if (command === "executors") return emit(await call("GET", "/api/executors"));
   if (command === "metrics") return runMetrics(rest);
+  if (command === "timers") return runTimers(rest);
+  if (command === "memory") return runMemory(rest);
+  if (command === "outbox") return runOutbox(rest);
   process.stderr.write(`未知命令：${command}\n\n${USAGE}\n`);
   return EXIT_INVALID_INPUT;
 }
@@ -270,6 +277,66 @@ async function runMetrics(args: string[]): Promise<number> {
   return emit(await call("GET", path));
 }
 
+async function runTimers(args: string[]): Promise<number> {
+  const [sub = "list", ...rest] = args;
+  if (sub === "list") return emit(await call("GET", "/api/timers?includeDone=1"));
+  if (sub === "cancel") {
+    const id = rest[0]?.trim();
+    if (!id) return fail(EXIT_INVALID_INPUT, "用法：timo timers cancel TIMER_ID");
+    return emit(await call("POST", `/api/timers/${encodeURIComponent(id)}/cancel`, {}));
+  }
+  if (sub === "trigger") {
+    const id = rest[0]?.trim();
+    if (!id) return fail(EXIT_INVALID_INPUT, "用法：timo timers trigger TIMER_ID");
+    return emit(await call("POST", `/api/timers/${encodeURIComponent(id)}/trigger`, {}));
+  }
+  if (sub === "add") {
+    let flags: Map<string, string[]>;
+    try {
+      flags = parseFlags(rest, new Set(["kind", "name", "prompt", "cron", "delay-min", "interval-min", "task"]));
+    } catch (error) {
+      return fail(EXIT_INVALID_INPUT, error instanceof Error ? error.message : String(error));
+    }
+    const kind = first(flags, "kind") ?? "followup";
+    const name = first(flags, "name");
+    const prompt = first(flags, "prompt");
+    if (!name || !prompt) return fail(EXIT_INVALID_INPUT, "缺少 --name 或 --prompt");
+    const delayMin = Number(first(flags, "delay-min"));
+    const intervalMin = Number(first(flags, "interval-min"));
+    return emit(
+      await call("POST", "/api/timers", {
+        kind,
+        name,
+        prompt,
+        ...(first(flags, "cron") ? { cronExpr: first(flags, "cron") } : {}),
+        ...(Number.isFinite(delayMin) && delayMin > 0 ? { delayMs: Math.round(delayMin * 60_000) } : {}),
+        ...(Number.isFinite(intervalMin) && intervalMin > 0 ? { intervalMs: Math.round(intervalMin * 60_000) } : {}),
+        ...(first(flags, "task") ? { taskId: first(flags, "task") } : {}),
+      }),
+    );
+  }
+  return fail(EXIT_INVALID_INPUT, `未知 timers 子命令：${sub}`);
+}
+
+async function runMemory(args: string[]): Promise<number> {
+  const [sub = "list", ...rest] = args;
+  if (sub === "list") return emit(await call("GET", "/api/memory"));
+  if (sub === "read") {
+    const key = rest[0]?.trim();
+    if (!key) return fail(EXIT_INVALID_INPUT, "用法：timo memory read KEY");
+    return emit(await call("GET", `/api/memory/${encodeURIComponent(key)}`));
+  }
+  if (sub === "dream") return emit(await call("POST", "/api/memory/dream", {}));
+  return fail(EXIT_INVALID_INPUT, `未知 memory 子命令：${sub}`);
+}
+
+async function runOutbox(args: string[]): Promise<number> {
+  const [sub = "list"] = args;
+  if (sub === "list") return emit(await call("GET", "/api/outbox"));
+  if (sub === "flush") return emit(await call("POST", "/api/outbox/flush", { forceAll: true }));
+  return fail(EXIT_INVALID_INPUT, `未知 outbox 子命令：${sub}`);
+}
+
 /**
  * Splits `args` into positional values and flags. Flag values are consumed by
  * `parseFlags`, so a value like `99` in `--version 99` is never mistaken for a
@@ -299,7 +366,7 @@ function splitPositional(args: string[], known: Set<string>, repeatable = new Se
  * Talks to the service over the Unix socket using `node:http`. The task is
  * durable once the service answers, so the CLI returns only after a response.
  */
-async function call(method: "GET" | "POST", path: string, body?: unknown): Promise<CliResponse> {
+async function call(method: "GET" | "POST" | "PATCH", path: string, body?: unknown): Promise<CliResponse> {
   const home = resolveHome(process.env);
   const config = defaultConfig(process.env, home);
   return new Promise<CliResponse>((resolve) => {

@@ -28,10 +28,19 @@ import { registerChiefTools } from "../gateway/chief-tools.js";
 import {
   createPlatformMrVerifier,
   reconcileMrOperation,
+  registerMemoryWorkerTools,
   registerPlatformTools,
   registerWorkspaceTools,
   resolveMrOperation,
 } from "../gateway/tools.js";
+import { MemoryStore } from "../memory/store.js";
+import { MemoryDreamer } from "../memory/dreamer.js";
+import { EventInboxStore } from "../always-on/event-inbox.js";
+import { TimerScheduler, TimerStore } from "../always-on/timers.js";
+import { MessageOutboxDispatcher, MessageOutboxStore } from "../always-on/message-outbox.js";
+import { ProactiveEventRunner } from "../always-on/proactive-runner.js";
+import { DeferredCallStore } from "../auth/deferred.js";
+import { RiskClassifier } from "../auth/risk-classifier.js";
 import { DynamicPlatformAdapter, EnterpriseGitPlatformAdapter, resolveEnterpriseGitConnection } from "../platform/adapter.js";
 import { acquireServiceLock, ServiceUnavailableError } from "../ipc.js";
 import { Router, newSessionToken, startListener, type RunningListener } from "../http/server.js";
@@ -97,6 +106,24 @@ export async function serve(): Promise<void> {
   const skillRegistry = new SkillRegistry(home, env);
   const attachments = new AttachmentStore(home);
 
+  // Always-on primitives: layered memory, dreamer, durable event inbox, timers,
+  // message outbox, deferred tool calls, and risk classifier.
+  const memoryStore = new MemoryStore(home, db);
+  const memoryDreamer = new MemoryDreamer({ memoryStore, taskStore: store, db });
+  const eventInbox = new EventInboxStore(db);
+  service.attachEventInbox(eventInbox);
+  const timerStore = new TimerStore(db);
+  const messageOutbox = new MessageOutboxStore(db, { settingsStore, memoryStore });
+  const outboxDispatcher = new MessageOutboxDispatcher({
+    outboxStore: messageOutbox,
+    chatStore,
+    chatBus,
+    memoryStore,
+    onError: (error) => log(`outbox dispatcher: ${String(error)}`),
+  });
+  const deferredCalls = new DeferredCallStore(db);
+  const riskClassifier = new RiskClassifier();
+
   // Local Capability MCP Gateway (Step 4.1 + 4.2): holds platform credentials
   // strictly inside the gateway process, never exposed to Worker subprocesses.
   const platform = new DynamicPlatformAdapter((repo) => {
@@ -116,10 +143,13 @@ export async function serve(): Promise<void> {
     service,
     port: Number.isInteger(mcpPort) && mcpPort > 0 ? mcpPort : 0,
     credentialsProvider: () => settingsStore.resolveGatewayCredentials(),
+    deferredCalls,
+    riskClassifier,
     onError: (error) => log(`mcp gateway: ${String(error)}`),
   });
   registerPlatformTools(mcpGateway, { store, service, platform });
   registerWorkspaceTools(mcpGateway, { settingsStore, workspaces });
+  registerMemoryWorkerTools(mcpGateway, { memoryStore });
   const mcpBound = await mcpGateway.start();
   log(`capability mcp gateway listening on http://${mcpBound.host}:${mcpBound.port}/mcp/:taskId/:generation/:nonce`);
 
@@ -135,7 +165,30 @@ export async function serve(): Promise<void> {
     skillRegistry,
     attachments,
     mcpGateway,
+    memoryStore,
+    eventInbox,
     log,
+  });
+
+  const proactiveRunner = new ProactiveEventRunner({
+    home,
+    eventInbox,
+    service,
+    executors,
+    settingsStore,
+    memoryStore,
+    memoryDreamer,
+    messageOutbox,
+    outboxDispatcher,
+    chatStore,
+    mcpGateway,
+    log,
+  });
+  const timerScheduler = new TimerScheduler({
+    timerStore,
+    eventInbox,
+    onFired: () => proactiveRunner.wake(),
+    onError: (error) => log(`timer scheduler: ${String(error)}`),
   });
 
   const runner = new TaskRunner({
@@ -158,6 +211,8 @@ export async function serve(): Promise<void> {
     enableWatchdogTriage: true,
     settingsStore,
     skillRegistry,
+    memoryStore,
+    deferredCalls,
     log,
   });
 
@@ -182,6 +237,10 @@ export async function serve(): Promise<void> {
     chatStore,
     chatBus,
     runStreams,
+    memoryStore,
+    memoryDreamer,
+    timerStore,
+    messageOutbox,
     handoff: handoffTask,
   });
   log(`chief-of-staff mcp tools mounted: ${mcpGateway.listChiefToolNames().join(", ")}`);
@@ -204,6 +263,13 @@ export async function serve(): Promise<void> {
     attachments,
     chatBus,
     chatRunner,
+    memoryStore,
+    memoryDreamer,
+    eventInbox,
+    timerStore,
+    messageOutbox,
+    outboxDispatcher,
+    proactiveRunner,
     interruptActive: (id: string) => runner.interruptTask(id),
     steer: (taskId: string, message: string) => runner.steerTask(taskId, message),
     reconcileOperation: (operationId: string) =>
@@ -255,6 +321,10 @@ export async function serve(): Promise<void> {
   }
 
   runner.start();
+  chatRunner.recoverPendingTurns();
+  timerScheduler.start();
+  proactiveRunner.start();
+  outboxDispatcher.start();
 
   let closing = false;
   const shutdown = async (signal: string) => {
@@ -275,7 +345,10 @@ export async function serve(): Promise<void> {
     const withTimeout = <T>(promise: Promise<T>, ms: number) =>
       Promise.race([promise.catch(() => undefined), new Promise<void>((resolve) => setTimeout(resolve, ms))]);
 
-    await withTimeout(chatRunner.stop(), 1_000);
+    timerScheduler.stop();
+    await withTimeout(proactiveRunner.stop(1_000), 1_200);
+    outboxDispatcher.stop();
+    await withTimeout(chatRunner.shutdown(), 1_000);
     await withTimeout(runner.stop(2_500), 2_800);
     await withTimeout(mcpGateway.close(), 500);
     for (const listener of listeners.reverse()) {

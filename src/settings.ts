@@ -132,6 +132,19 @@ export interface SkillConfigOverride {
   scope?: string;
 }
 
+export interface NotificationPreferences {
+  proactiveEnabled: boolean;
+  quietHoursEnabled: boolean;
+  /** 24h HH:MM local time, e.g. "22:00" */
+  quietHoursStart: string;
+  /** 24h HH:MM local time, e.g. "08:00" */
+  quietHoursEnd: string;
+  /** Minutes to coalesce low-urgency proactive updates into a digest (0 = immediate). */
+  digestIntervalMinutes: number;
+  /** Logical credential key in credentials.json for verifying incoming webhooks. */
+  webhookSecretKey?: string;
+}
+
 export interface TimoUserSettings {
   version: 1;
   assistant: AssistantSettings;
@@ -146,10 +159,20 @@ export interface TimoUserSettings {
   skillDirs?: string[];
   /** Per-skill enable/scope overrides keyed by skill id. */
   skillConfigs?: Record<string, SkillConfigOverride>;
+  /** Proactive delivery pacing, quiet hours, and webhook verification settings. */
+  notifications?: NotificationPreferences;
   projects: ProjectRepoConfig[];
   knowledge: KnowledgeSourceConfig[];
   connections: PlatformConnectionConfig[];
 }
+
+export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  proactiveEnabled: true,
+  quietHoursEnabled: false,
+  quietHoursStart: "22:00",
+  quietHoursEnd: "08:00",
+  digestIntervalMinutes: 60,
+};
 
 export interface CredentialStatus {
   key: string;
@@ -171,6 +194,7 @@ export function defaultUserSettings(): TimoUserSettings {
     folders: [],
     workspaceRules: "",
     autoCleanupWorktrees: true,
+    notifications: { ...DEFAULT_NOTIFICATION_PREFERENCES },
     projects: [],
     knowledge: [],
     connections: [],
@@ -397,6 +421,29 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
     }
   }
 
+  const notifRaw = asRecord(obj.notifications);
+  const hhmm = (v: unknown, fallback: string) => {
+    const s = cleanString(v);
+    return /^([01]\d|2[0-3]):[0-5]\d$/.test(s) ? s : fallback;
+  };
+  const digestRaw =
+    typeof notifRaw.digestIntervalMinutes === "number"
+      ? notifRaw.digestIntervalMinutes
+      : cleanString(notifRaw.digestIntervalMinutes) !== ""
+        ? Number(cleanString(notifRaw.digestIntervalMinutes))
+        : NaN;
+  const notifications: NotificationPreferences = {
+    proactiveEnabled: notifRaw.proactiveEnabled !== false,
+    quietHoursEnabled: notifRaw.quietHoursEnabled === true,
+    quietHoursStart: hhmm(notifRaw.quietHoursStart, DEFAULT_NOTIFICATION_PREFERENCES.quietHoursStart),
+    quietHoursEnd: hhmm(notifRaw.quietHoursEnd, DEFAULT_NOTIFICATION_PREFERENCES.quietHoursEnd),
+    digestIntervalMinutes:
+      Number.isFinite(digestRaw) && digestRaw >= 0 && digestRaw <= 1440
+        ? Math.floor(digestRaw)
+        : DEFAULT_NOTIFICATION_PREFERENCES.digestIntervalMinutes,
+    ...(cleanString(notifRaw.webhookSecretKey) ? { webhookSecretKey: cleanString(notifRaw.webhookSecretKey) } : {}),
+  };
+
   return {
     version: 1,
     assistant: {
@@ -412,6 +459,7 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
     autoCleanupWorktrees: obj.autoCleanupWorktrees !== false,
     skillDirs,
     skillConfigs,
+    notifications,
     projects,
     knowledge,
     connections,
@@ -491,6 +539,7 @@ export class SettingsStore {
       "ENTERPRISE_GIT_TOKEN",
       ...Object.keys(fromFile),
       ...settings.connections.map((c) => c.credentialKey).filter(Boolean),
+      ...(settings.notifications?.webhookSecretKey ? [settings.notifications.webhookSecretKey] : []),
     ]);
     for (const key of knownKeys) {
       const envVal = this.env[key]?.trim();
@@ -532,6 +581,7 @@ export class SettingsStore {
       "ENTERPRISE_GIT_TOKEN",
       "GITLAB_TOKEN",
       ...settings.connections.map((c) => c.credentialKey).filter(Boolean),
+      ...(settings.notifications?.webhookSecretKey ? [settings.notifications.webhookSecretKey] : []),
       ...Object.keys(fileMap),
     ]);
     return [...keys].sort().map((key) => this.credentialStatus(key));

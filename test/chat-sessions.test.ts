@@ -101,7 +101,7 @@ test("migration adopts every legacy chat message into one default session titled
     `);
 
     const result = migrate(legacy);
-    assert.deepEqual(result.applied, ["0011-chat-sessions"]);
+    assert.equal(result.applied[0], "0011-chat-sessions");
 
     const store = new ChatStore(legacy);
     const sessions = store.listSessions();

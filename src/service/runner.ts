@@ -28,6 +28,8 @@ import {
 import type { RepoDeliveryState } from "../config.js";
 import type { SettingsStore } from "../settings.js";
 import type { SkillRegistry } from "../skills/registry.js";
+import type { MemoryStore } from "../memory/store.js";
+import { formatResolvedDeferredCallsBlock, type DeferredCallStore } from "../auth/deferred.js";
 import { buildNativeAdapterPrompt, extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 
 export { extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
@@ -79,6 +81,10 @@ export interface RunnerOptions {
   settingsStore?: SettingsStore;
   /** Optional Timo Unified Skills registry (`~/.timo/skills`). */
   skillRegistry?: SkillRegistry;
+  /** Optional layered MemoryStore. */
+  memoryStore?: MemoryStore;
+  /** Optional DeferredCallStore for resuming approved deferred tool calls. */
+  deferredCalls?: DeferredCallStore;
   log: (line: string) => void;
 }
 
@@ -1061,8 +1067,9 @@ export class TaskRunner {
         // best-effort POSIX mode
       }
     }
-    const basePrompt = this.buildAdapterPrompt(taskId, prepared, generation, reviewTmpDir);
+    const { prompt: basePrompt, approvedCallIds } = this.buildAdapterPromptWithDeferred(taskId, prepared, generation, reviewTmpDir);
     let currentPrompt = basePrompt;
+    let markedDeferredResumed = false;
 
     try {
     for (let round = 0; round <= maxRounds; round++) {
@@ -1149,6 +1156,11 @@ export class TaskRunner {
         );
       } finally {
         this.liveRuns.delete(taskId);
+      }
+
+      if (!markedDeferredResumed && approvedCallIds.length > 0) {
+        this.options.deferredCalls?.markResumed(approvedCallIds);
+        markedDeferredResumed = true;
       }
 
       const afterRunIso = now();
@@ -1316,17 +1328,30 @@ export class TaskRunner {
     }
   }
 
-  private buildAdapterPrompt(taskId: string, workspace: PreparedWorkspace | null, generation = 1, reviewTmpDir?: string): string {
-    return buildNativeAdapterPrompt({
+  private buildAdapterPromptWithDeferred(
+    taskId: string,
+    workspace: PreparedWorkspace | null,
+    generation = 1,
+    reviewTmpDir?: string,
+  ): { prompt: string; approvedCallIds: string[] } {
+    const approvedCalls =
+      this.options.deferredCalls
+        ?.listByTask(taskId)
+        .filter((c) => c.status === "approved") ?? [];
+    const deferredResumeBlock = formatResolvedDeferredCallsBlock(approvedCalls);
+    const prompt = buildNativeAdapterPrompt({
       store: this.options.store,
       artifacts: this.options.artifacts,
       settingsStore: this.options.settingsStore,
       skillRegistry: this.options.skillRegistry,
+      memoryStore: this.options.memoryStore,
+      deferredResumeBlock,
       taskId,
       workspace,
       generation,
       reviewTmpDir,
     });
+    return { prompt, approvedCallIds: approvedCalls.map((c) => c.callId) };
   }
 
   /**

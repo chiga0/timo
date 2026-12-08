@@ -6,6 +6,7 @@ import type { PreparedWorkspace } from "../workspace/manager.js";
 import { serializeHandoffCapsule, type HandoffCapsule } from "../workspace/handoff.js";
 import { assembleTaskContext, formatAssembledContext } from "../knowledge/context.js";
 import { buildPrompt } from "../adapters/t3.js";
+import type { MemoryStore } from "../memory/store.js";
 
 /**
  * Pure prompt builders and stream telemetry extractors for `TaskRunner`.
@@ -17,12 +18,14 @@ export function buildNativeAdapterPrompt(deps: {
   artifacts: ArtifactStore;
   settingsStore?: SettingsStore;
   skillRegistry?: SkillRegistry;
+  memoryStore?: MemoryStore;
+  deferredResumeBlock?: string;
   taskId: string;
   workspace: PreparedWorkspace | null;
   generation?: number;
   reviewTmpDir?: string;
 }): string {
-  const { store, artifacts, settingsStore, skillRegistry, taskId, workspace, generation = 1, reviewTmpDir } = deps;
+  const { store, artifacts, settingsStore, skillRegistry, memoryStore, deferredResumeBlock, taskId, workspace, generation = 1, reviewTmpDir } = deps;
   const view = store.view(taskId);
   if (!view) return "";
   if (view.task.kind === "sse_log") {
@@ -48,13 +51,16 @@ export function buildNativeAdapterPrompt(deps: {
         )
       : "";
     if (view.task.kind === "review") {
+      const memoryBlock = memoryStore?.buildIndexPromptSection({ currentTaskId: taskId, readOnly: true }) ?? "";
       return [
         settingsBlock,
+        memoryBlock,
         `Read-only Analysis Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
         `Goal: ${view.brief.goal}`,
         `Must:\n${view.brief.must.map((m) => `- ${m}`).join("\n")}`,
         `Must Not:\n${view.brief.mustNot.map((m) => `- ${m}`).join("\n")}`,
         repoPaths.length > 0 ? `Read-only Context Folders:\n${view.task.repos.map((r) => `- ${r.name}: ${r.sourcePath}`).join("\n")}` : "",
+        deferredResumeBlock ?? "",
         reviewTmpDir
           ? `Scratch Directory ($TMPDIR): ${reviewTmpDir} — place any temporary git clone, worktree, or scratch files inside $TMPDIR; Timo automatically cleans up this directory when the task finishes.`
           : "",
@@ -90,14 +96,17 @@ export function buildNativeAdapterPrompt(deps: {
         ),
       )
     : "";
+  const memoryBlock = memoryStore?.buildIndexPromptSection({ currentTaskId: taskId, readOnly: true }) ?? "";
   return [
     settingsBlock,
+    memoryBlock,
     `Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
     `Goal: ${view.brief.goal}`,
     `Must:\n${view.brief.must.map((m) => `- ${m}`).join("\n")}`,
     `Must Not:\n${view.brief.mustNot.map((m) => `- ${m}`).join("\n")}`,
     repoLines.length > 0 ? `Worktrees:\n${repoLines.join("\n")}` : "",
     capsuleBlock,
+    deferredResumeBlock ?? "",
     "Headless Execution Rule: You are running in a non-interactive background worker. NEVER call interactive prompting tools such as ask_user_question; make sound engineering decisions within the brief and commit cleanly.",
     "Hard Safety Boundary: NEVER write, edit, or temporarily mutate any file outside the assigned worktree(s) above (never touch ~/.timo, ~/.codex, ~/.qwen, ~/.claude, or the original repo checkout). Use ephemeral mkdtemp directories for all tests and verification. Never introduce internal/non-public platform codenames, personal absolute paths, or real credentials into source, tests, or docs.",
     "Commit your changes cleanly inside each modified worktree before finishing.",

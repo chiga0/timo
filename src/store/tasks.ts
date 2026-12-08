@@ -823,6 +823,11 @@ export class TaskStore {
       this.db.prepare("DELETE FROM proposals WHERE task_id = ?").run(taskId);
       this.db.prepare("DELETE FROM authorization_audit WHERE task_id = ?").run(taskId);
       try {
+        this.db.prepare("DELETE FROM deferred_calls WHERE task_id = ?").run(taskId);
+      } catch {
+        // Older test DBs before migration 0012
+      }
+      try {
         this.db.prepare("DELETE FROM chat_messages WHERE task_id = ?").run(taskId);
       } catch {
         // Older test DBs before migration 0009

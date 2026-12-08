@@ -14,11 +14,11 @@
   <a href="README.md">中文</a> · <strong>English</strong>
 </p>
 
-> **Timo — Your personal agent**
+> **Timo — Your local-first personal task manager for CLI coding agents**
 
-Timo is a local-first personal agent. Use one conversation to ask questions, delegate work, and check progress. Timo follows up, asks when a decision needs you, and reports the result and its supporting evidence.
+If you already use Codex, Qwen Code, Pi, or OpenCode across multiple terminal tabs, it is easy to lose track of which agent is doing what—or which working branch just got dirtied.
 
-What your Timo can do depends on the executors, knowledge sources, skills, workspaces, connections, and permissions you configure. The current release includes background read-only analysis, Git repository delivery, and SSE log diagnosis. Engineering and operations are the first workflows used to test the product in daily work.
+Timo gives you one clean local workbench for all of them. Chat normally in one place, and when you delegate real work, Timo spins up an isolated `git worktree`, runs your installed CLI agent in the background, verifies the result in a clean checkout, and reports back—interrupting you only when a dangerous action or real blocker needs your call.
 
 > *"Timo, investigate the timeout retry bug in `order-api`, fix it with unit tests, and tell me once independent verification passes. Do not deploy to production."*
 
@@ -35,17 +35,33 @@ What your Timo can do depends on the executors, knowledge sources, skills, works
 
 ---
 
-## Core Capabilities
+## Why Timo
 
-- **Main Chat and Topic Sessions**: One Timo assistant with independent conversation history for each topic and a shared task list and inbox. Main Chat supports 0ms optimistic rendering, live token-by-token SSE streaming from native CLIs, and XSS-safe Markdown rendering. Casual Q&A and status inquiries stay in Main Chat without polluting your background task list.
-- **Single Live-Updating Task Card**: Background tasks appear inline in Main Chat as a single compact, live-updating card showing the latest step and direct controls (`Stop`, `Retry`, `Approve / Decline`), with an on-demand task detail view for the report, evidence, and execution logs.
-- **Attention Firewall (Actionable-Only Inbox)**: A pinned "Action Needed" (`待我处理`) section surfaces **only** items requiring human intervention (red-line approvals, unrecoverable failures, unknown external effects). Completed deliveries never nag you for manual sign-off.
-- **Zero Custom Agent Loop**: Reuses mature local CLIs (`pi`, `qwen-code`, `codex`, `opencode`) via `ExecutionAdapter`, auto-discovers each CLI's configured providers and models, and supports seamless cross-executor handoff (`g1 → g2`) via immutable workspace snapshots.
-- **Local-First Security & Controlled Platform Credentials**:
-  - Binds strictly to a `0600` Unix domain socket (`~/.timo/timo.sock`) and `127.0.0.1` loopback with constant-time 256-bit Session Token authentication;
-  - Reuses local Git / SSH / `gh` auth where available; stores enterprise Git/API tokens in an isolated `0600` vault (`~/.timo/credentials.json`) read only by the local Capability MCP Gateway — worker subprocesses have business tokens stripped from their environment;
-  - Dynamically prunes MCP `tools/list` per `GrantRevision` and fences stale execution generations (`403 GENERATION_REVOKED`).
-- **Autonomous Multi-Repo Worktrees & Independent Verification**: Each task runs inside isolated `git worktree` checkouts under `~/.timo/workspaces/<taskId>/g<gen>/`. Before marking any task `completed`, `VerificationPipeline` checks out the exact candidate `headSha` in a clean detached directory and runs declarative checks independently.
+- **One chat entry, isolated background work**: Quick questions and read-only lookups stay in chat without creating noise tasks. Code changes run in isolated `git worktree` checkouts and render as a single live-updating task card in your thread.
+- **Reuses your installed CLI agents**: No custom agent loop and no vendor lock-in. Timo probes `qwen-code`, `codex`, `pi`, `opencode` (and optional `t3`) on your `PATH`, and lets you hand off uncommitted work from one agent to another mid-task.
+- **Quiet by default, strict at red lines**: Verbose tool logs stay inside the task detail page, and completed tasks never nag your inbox. Git/API tokens stay in Timo's local gateway (never exposed to agent subprocesses), dangerous commands or production targets pause for your approval, and every delivery is verified independently.
+- **Remembers context and watches schedules**: Keeps lightweight cross-session instructions and notes, supports one-off follow-up timers, 5-field Cron schedules, and webhooks—staying silent when nothing needs attention and respecting quiet hours.
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart TB
+    User["You (Web UI / CLI)"] --> Timo
+    Trigger["Timers / Webhooks"] --> Timo
+
+    subgraph Timo["Timo Local Daemon"]
+        Control["Chat · Task Scheduler · Memory · Timers"]
+        Guard["Permission Gate · Verifier · Outbox Pacing"]
+    end
+
+    Timo -->|"Isolated git worktree"| Agents["Installed CLI Agents\n(Codex / Qwen Code / Pi / OpenCode)"]
+    Agents -->|"Controlled local MCP only"| Guard
+    Guard -->|"Isolated credential injection"| Ext["Git / PR / CI / Logs"]
+```
+
+> For design trade-offs and flow diagrams, see [Architecture & Runtime](docs/architecture.md).
 
 ---
 
@@ -53,7 +69,7 @@ What your Timo can do depends on the executors, knowledge sources, skills, works
 
 Timo automatically probes `PATH` on startup. Install and sign in to any one or more of the following CLIs:
 
-| Executor ID | CLI Binary | Token Streaming | Live Steer | Native Resume | Local MCP Gateway |
+| Executor ID | CLI Binary | Streaming | Live Steer | Native Resume | Local MCP Gateway |
 | --- | --- | :---: | :---: | :---: | :---: |
 | `qwen-code` | `qwen` / `qwen-code` | ✅ | ✅ | ✅ | ✅ |
 | `pi` | `pi` | ✅ | — | — | Env injection |
@@ -67,9 +83,9 @@ Timo automatically probes `PATH` on startup. Install and sign in to any one or m
 
 ### Prerequisites
 
-- **Node.js >= 24** (uses built-in `node:sqlite`, zero native C++ build dependencies)
-- **Git** (for autonomous multi-repo `git worktree` isolation)
-- At least one authenticated local CLI (`pi`, `qwen`, `codex`, or `opencode`)
+- **Node.js >= 24** (uses built-in `node:sqlite`, zero native C++ build steps)
+- **Git** (for isolated `git worktree` management)
+- At least one authenticated local CLI (`qwen`, `codex`, `pi`, or `opencode`)
 
 ### 1. Install & Build
 
@@ -83,17 +99,17 @@ npm run build
 ### 2. Start the Local Daemon & Web Workbench
 
 ```sh
-# Binds to 127.0.0.1 only; generates a random 256-bit Session Token if TIMO_SESSION_TOKEN is unset
+# Binds to 127.0.0.1 only; generates a random 256-bit token if TIMO_SESSION_TOKEN is unset
 TIMO_HTTP_PORT=8790 npm start
 ```
 
-Open the tokenized URL printed in your terminal:
+Open the URL printed in your terminal:
 
 ```text
 web http://127.0.0.1:8790/?token=<session-token>
 ```
 
-Open **Settings → Workspace** in the bottom-left to register your local code or documentation folders. Press `Ctrl+C` for graceful shutdown.
+Open **Settings** in the bottom-left to register local Git/doc folders, edit persistent instructions, or add timers. Press `Ctrl+C` for graceful shutdown.
 
 ### 3. CLI Usage
 
@@ -118,6 +134,13 @@ node dist/src/cli.js steer <TASK_ID> --message "Keep changes scoped to src/retry
 node dist/src/cli.js handoff <TASK_ID> --executor pi --reason "Switch executor"
 node dist/src/cli.js stop <TASK_ID>
 node dist/src/cli.js metrics
+
+# Manage timers, layered memory (Dreaming), and message outbox
+node dist/src/cli.js timers list
+node dist/src/cli.js timers add --kind schedule --name "Daily CI Digest" --cron "0 9 * * 1-5" --prompt "Summarize failed CI"
+node dist/src/cli.js memory list
+node dist/src/cli.js memory dream
+node dist/src/cli.js outbox list
 ```
 
 ---
@@ -128,10 +151,10 @@ See [.env.example](.env.example) for a complete template (all optional):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TIMO_HOME` | `~/.timo` | Local data directory (SQLite ledger, settings, `0600` credentials vault, worktrees, run logs) |
-| `TIMO_HTTP_PORT` | disabled | Loopback TCP port (`127.0.0.1`) serving the Web Workbench & REST/SSE API |
+| `TIMO_HOME` | `~/.timo` | Local data directory (SQLite DB, settings, memory, worktrees, run logs) |
+| `TIMO_HTTP_PORT` | disabled | Loopback TCP port (`127.0.0.1`) serving the Web Workbench & API |
 | `TIMO_SESSION_TOKEN` | random 256-bit | Optional fixed loopback token for local development |
-| `TIMO_RUN_DEADLINE_MS` | `120000` | Per-run hard wall-clock deadline in milliseconds (e.g. `600000` for large repos) |
+| `TIMO_RUN_DEADLINE_MS` | `120000` | Per-run hard wall-clock deadline in ms (e.g. `600000` for large repos) |
 | `TIMO_MCP_PORT` | random free port | Loopback port for the local Capability MCP Gateway |
 
 ---
@@ -144,11 +167,11 @@ npm run build
 npm test
 ```
 
-## Documentation & Community
+## Documentation
 
-- [Architecture & Runtime](docs/architecture.md) · [Domain Model](docs/domain-model.md) · [Technical Design](docs/technical-design.md)
-- [Product PRD & Minimal Prototype](docs/product.html) · [Milestones](docs/milestones.md) · [Acceptance Scenarios](docs/acceptance.md)
-- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
+- **Product & Roadmap**: [Product PRD & Minimal Prototype](docs/product.html) · [Milestones](docs/milestones.md)
+- **Architecture & Code**: [Architecture & Runtime](docs/architecture.md) · [Technical Design](docs/technical-design.md) · [Domain Model](docs/domain-model.md)
+- **Verification & Contributing**: [Acceptance Scenarios](docs/acceptance.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## License
 

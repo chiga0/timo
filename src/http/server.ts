@@ -20,6 +20,10 @@ export interface RouteContext {
   accept: string;
   /** True when the caller authenticated as the local CLI over the Unix socket. */
   trustedLocal: boolean;
+  /** Optional request headers (populated by HTTP listener). */
+  headers?: Record<string, string | string[] | undefined>;
+  /** Raw request body bytes (when present) for webhook HMAC verification. */
+  rawBody?: Buffer;
 }
 
 export type RouteHandler = (context: RouteContext) => Promise<RouteResult> | RouteResult;
@@ -223,18 +227,20 @@ async function handleRequest(
       return;
     }
 
-    let body: unknown;
+    let bodyResult: { parsed: unknown; raw?: Buffer } | undefined;
     if (req.method !== "GET" && req.method !== "HEAD") {
-      body = await readJsonBody(req, options.maxBodyBytes ?? 1024 * 1024);
+      bodyResult = await readJsonBody(req, options.maxBodyBytes ?? 1024 * 1024);
     }
     const result = await dispatched.route.handler({
       method: req.method ?? "GET",
       path,
       query: url.searchParams,
       params: dispatched.params,
-      body,
+      body: bodyResult?.parsed,
       accept,
       trustedLocal,
+      headers: req.headers,
+      ...(bodyResult?.raw ? { rawBody: bodyResult.raw } : {}),
     });
 
     if (result.stream) {
@@ -298,7 +304,7 @@ function constantTimeEquals(given: string, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-async function readJsonBody(req: IncomingMessage, limit: number): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, limit: number): Promise<{ parsed: unknown; raw?: Buffer }> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -307,11 +313,12 @@ async function readJsonBody(req: IncomingMessage, limit: number): Promise<unknow
     if (size > limit) throw new RouteError(413, "payload_too_large", `request body exceeds ${limit} bytes`);
     chunks.push(buffer);
   }
-  if (size === 0) return undefined;
-  const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (text === "") return undefined;
+  if (size === 0) return { parsed: undefined };
+  const raw = Buffer.concat(chunks);
+  const text = raw.toString("utf8").trim();
+  if (text === "") return { parsed: undefined, raw };
   try {
-    return JSON.parse(text);
+    return { parsed: JSON.parse(text), raw };
   } catch {
     throw new RouteError(400, "invalid_input", "request body is not valid JSON");
   }

@@ -9,6 +9,13 @@ import type { SkillRegistry } from "../skills/registry.js";
 import type { VerificationPlan } from "../verify/pipeline.js";
 import { inspectLocalFolder, resolveValidBaseRef } from "../workspace/inspect.js";
 import { newId } from "../util.js";
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import type { MemoryCategory, MemoryStore } from "../memory/store.js";
+import type { MemoryDreamer } from "../memory/dreamer.js";
+import type { TimerStore } from "../always-on/timers.js";
+import type { MessageOutboxStore, OutboxUrgency } from "../always-on/message-outbox.js";
+import { redactLogText } from "../platform/adapter.js";
 
 export interface ChiefToolsDeps {
   service: TaskService;
@@ -18,6 +25,10 @@ export interface ChiefToolsDeps {
   chatStore?: ChatStore;
   chatBus?: ChatStreamBus;
   runStreams?: RunStreamStore;
+  memoryStore?: MemoryStore;
+  memoryDreamer?: MemoryDreamer;
+  timerStore?: TimerStore;
+  messageOutbox?: MessageOutboxStore;
   handoff?: (taskId: string, input: { executorId: string; model?: string; reason?: string }) => Promise<unknown>;
 }
 
@@ -550,6 +561,353 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       return { data: res };
     },
   });
+
+  // ---- Layered Persistent Memory & On-Demand Knowledge Read ----
+
+  if (deps.memoryStore) {
+    const mem = deps.memoryStore;
+
+    gateway.registerChiefTool({
+      name: "timo_memory_list",
+      description: "List persistent memory entries (instructions, notes, past_reports, task_progress).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          category: { type: "string", enum: ["instructions", "note", "past_reports", "task_progress"] },
+        },
+      },
+      handler: async (args) => {
+        const cat = typeof args.category === "string" ? (args.category as MemoryCategory) : undefined;
+        return { data: { entries: mem.list(cat) } };
+      },
+    });
+
+    gateway.registerChiefTool({
+      name: "timo_memory_read",
+      description: "Read a persistent memory entry by memoryKey (e.g. 'instructions', 'note:slug', 'task:<id>').",
+      inputSchema: {
+        type: "object",
+        properties: {
+          key: { type: "string", description: "Memory key" },
+        },
+        required: ["key"],
+      },
+      handler: async (args) => {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        if (!key) return { isError: true, data: { code: "INVALID_INPUT", message: "key is required" } };
+        const entry = mem.read(key);
+        if (!entry) return { isError: true, data: { code: "NOT_FOUND", message: `memory '${key}' not found` } };
+        return { data: entry };
+      },
+    });
+
+    gateway.registerChiefTool({
+      name: "timo_memory_write",
+      description: "Save or update a persistent memory entry (instructions, note, or task_progress). Store pointers rather than copying large external docs.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          key: { type: "string", description: "Optional memory key (e.g. 'instructions', 'note:conventions', 'task:<id>')" },
+          category: { type: "string", enum: ["instructions", "note", "task_progress"], description: "Memory category" },
+          title: { type: "string", description: "Short human-readable title" },
+          summary: { type: "string", description: "Optional one-line index summary" },
+          content: { type: "string", description: "Markdown body content" },
+        },
+        required: ["category", "title", "content"],
+      },
+      handler: async (args) => {
+        const category = args.category;
+        if (category !== "instructions" && category !== "note" && category !== "task_progress") {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "category must be instructions, note, or task_progress" } };
+        }
+        const title = typeof args.title === "string" ? args.title.trim() : "";
+        const content = typeof args.content === "string" ? args.content.trim() : "";
+        if (!title || !content) {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "title and content are required" } };
+        }
+        try {
+          const meta = mem.write({
+            key: typeof args.key === "string" ? args.key.trim() : undefined,
+            category,
+            title,
+            summary: typeof args.summary === "string" ? args.summary.trim() : undefined,
+            content,
+            updatedBy: "chief_of_staff",
+          });
+          return { data: { meta } };
+        } catch (error) {
+          return { isError: true, data: { code: "INVALID_INPUT", message: error instanceof Error ? error.message : String(error) } };
+        }
+      },
+    });
+
+    gateway.registerChiefTool({
+      name: "timo_memory_delete",
+      description: "Delete a persistent memory entry by key.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          key: { type: "string", description: "Memory key to delete" },
+        },
+        required: ["key"],
+      },
+      handler: async (args) => {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        if (!key) return { isError: true, data: { code: "INVALID_INPUT", message: "key is required" } };
+        const deleted = mem.delete(key);
+        return { data: { deleted, key } };
+      },
+    });
+  }
+
+  if (deps.memoryDreamer) {
+    gateway.registerChiefTool({
+      name: "timo_memory_dream",
+      description: "Run a memory curation ('Dreaming') cycle: prune stale terminal task notes, dedupe past reports, and update recurring task patterns.",
+      inputSchema: { type: "object", properties: {} },
+      handler: async () => {
+        const report = await deps.memoryDreamer!.runDreamCycle();
+        return { data: report };
+      },
+    });
+  }
+
+  gateway.registerChiefTool({
+    name: "timo_read_knowledge",
+    description: "Read a registered knowledge base or docs-folder file on demand (redacted and size-capped).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "File path shown in the Knowledge Index" },
+        maxBytes: { type: "number", description: "Optional max bytes to read (default 12288)" },
+      },
+      required: ["path"],
+    },
+    handler: async (args) => {
+      const target = typeof args.path === "string" ? args.path.trim() : "";
+      if (!target) return { isError: true, data: { code: "INVALID_INPUT", message: "path is required" } };
+      const settings = deps.settingsStore?.load();
+      const allowedRoots = [
+        ...(settings?.knowledge ?? []).filter((k) => k.enabled).map((k) => resolve(k.path)),
+        ...(settings?.folders ?? []).filter((f) => f.kind === "docs").map((f) => resolve(f.path)),
+      ]
+        .filter((r) => existsSync(r))
+        .map((r) => {
+          try {
+            return realpathSync(r);
+          } catch {
+            return r;
+          }
+        });
+      const resolvedTarget = resolve(target);
+      if (!existsSync(resolvedTarget)) {
+        return { isError: true, data: { code: "NOT_FOUND", message: `file not found: ${target}` } };
+      }
+      let realTarget: string;
+      try {
+        realTarget = realpathSync(resolvedTarget);
+      } catch {
+        return { isError: true, data: { code: "NOT_FOUND", message: `file not found: ${target}` } };
+      }
+      const allowed = allowedRoots.some(
+        (root) => realTarget === root || realTarget.startsWith(root === "/" ? "/" : `${root}/`),
+      );
+      if (!allowed) {
+        return { isError: true, data: { code: "PERMISSION_DENIED", message: "path is outside configured knowledge sources" } };
+      }
+      const st = statSync(realTarget);
+      if (!st.isFile()) {
+        return { isError: true, data: { code: "NOT_FOUND", message: `file not found: ${target}` } };
+      }
+      const cap = typeof args.maxBytes === "number" && args.maxBytes > 0 ? Math.min(32 * 1024, Math.floor(args.maxBytes)) : 12 * 1024;
+      const toRead = Math.min(st.size, cap);
+      const buf = Buffer.allocUnsafe(toRead);
+      const fd = openSync(realTarget, "r");
+      let bytesRead = 0;
+      try {
+        bytesRead = toRead > 0 ? readSync(fd, buf, 0, toRead, 0) : 0;
+      } finally {
+        closeSync(fd);
+      }
+      const slice = buf.subarray(0, bytesRead);
+      if (slice.subarray(0, Math.min(slice.length, 512)).includes(0)) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "binary file is not supported" } };
+      }
+      const truncated = st.size > bytesRead;
+      const decoded = slice.toString("utf8").replace(/\uFFFD+$/, "");
+      const safe = redactLogText(decoded);
+      return { data: { path: realTarget, truncated, redacted: safe.redacted, content: safe.text } };
+    },
+  });
+
+  // ---- Always-On Timers & Proactive Outbox ----
+
+  if (deps.timerStore) {
+    const timers = deps.timerStore;
+
+    gateway.registerChiefTool({
+      name: "timo_set_timer",
+      description: "Schedule a one-shot follow-up timer (kind='followup', delayMinutes or runAt) or recurring schedule (kind='schedule', cronExpr or intervalMinutes).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["followup", "schedule"] },
+          name: { type: "string", description: "Short label for this timer" },
+          prompt: { type: "string", description: "Instruction to run when the timer fires" },
+          delayMinutes: { type: "number", description: "Minutes from now (for followup)" },
+          runAt: { type: "string", description: "ISO timestamp (for followup)" },
+          cronExpr: { type: "string", description: "5-field cron expression e.g. '0 9 * * 1-5' (for schedule)" },
+          intervalMinutes: { type: "number", description: "Repeat interval in minutes (for schedule)" },
+          taskId: { type: "string", description: "Optional related Task ID" },
+        },
+        required: ["kind", "name", "prompt"],
+      },
+      handler: async (args, { session }) => {
+        const kind = args.kind;
+        if (kind !== "followup" && kind !== "schedule") {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "kind must be followup or schedule" } };
+        }
+        const name = typeof args.name === "string" ? args.name.trim() : "";
+        const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+        if (!name || !prompt) {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "name and prompt are required" } };
+        }
+        const delayMs = typeof args.delayMinutes === "number" && args.delayMinutes > 0 ? Math.round(args.delayMinutes * 60_000) : undefined;
+        const intervalMs =
+          typeof args.intervalMinutes === "number" && args.intervalMinutes > 0 ? Math.round(args.intervalMinutes * 60_000) : undefined;
+        try {
+          const timer = timers.create({
+            kind,
+            name,
+            prompt,
+            delayMs,
+            nextRunAt: typeof args.runAt === "string" ? args.runAt.trim() : undefined,
+            cronExpr: typeof args.cronExpr === "string" ? args.cronExpr.trim() : undefined,
+            intervalMs,
+            sessionId: session.sessionId ?? null,
+            taskId: typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : null,
+            executorId: session.executorId ?? null,
+            model: session.model ?? null,
+          });
+          return { data: { timer } };
+        } catch (error) {
+          return { isError: true, data: { code: "INVALID_INPUT", message: error instanceof Error ? error.message : String(error) } };
+        }
+      },
+    });
+
+    gateway.registerChiefTool({
+      name: "timo_list_timers",
+      description: "List active (and optionally done/cancelled) follow-up and schedule timers.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          includeDone: { type: "boolean", description: "Include completed or cancelled timers (default false)" },
+        },
+      },
+      handler: async (args) => {
+        const list = timers.list({ includeDone: args.includeDone === true });
+        return { data: { count: list.length, timers: list } };
+      },
+    });
+
+    gateway.registerChiefTool({
+      name: "timo_cancel_timer",
+      description: "Cancel an active timer by timerId.",
+      inputSchema: {
+        type: "object",
+        properties: { timerId: { type: "string" } },
+        required: ["timerId"],
+      },
+      handler: async (args) => {
+        const timerId = typeof args.timerId === "string" ? args.timerId.trim() : "";
+        if (!timerId) return { isError: true, data: { code: "INVALID_INPUT", message: "timerId is required" } };
+        return { data: { cancelled: timers.cancel(timerId), timerId } };
+      },
+    });
+
+    gateway.registerChiefTool({
+      name: "timo_toggle_timer",
+      description: "Enable or disable a timer by timerId.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          timerId: { type: "string" },
+          enabled: { type: "boolean" },
+        },
+        required: ["timerId", "enabled"],
+      },
+      handler: async (args) => {
+        const timerId = typeof args.timerId === "string" ? args.timerId.trim() : "";
+        if (!timerId || typeof args.enabled !== "boolean") {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "timerId and enabled (boolean) are required" } };
+        }
+        const updated = timers.update(timerId, { enabled: args.enabled });
+        if (!updated) return { isError: true, data: { code: "NOT_FOUND", message: `timer '${timerId}' not found` } };
+        return { data: { timer: updated } };
+      },
+    });
+  }
+
+  gateway.registerChiefTool({
+    name: "timo_proactive_noop",
+    description: "Explicitly end a proactive wake-up run silently when nothing needs the user's attention.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: { type: "string", description: "Brief internal reason for staying quiet" },
+      },
+    },
+    handler: async (args, { session }) => {
+      if (session.proactiveState) {
+        session.proactiveState.noopCalled = true;
+      }
+      return {
+        data: { status: "stay_quiet", reason: typeof args.reason === "string" ? args.reason : "no_action_needed" },
+      };
+    },
+  });
+
+  if (deps.messageOutbox) {
+    const outbox = deps.messageOutbox;
+    gateway.registerChiefTool({
+      name: "timo_outbox_send",
+      description: "Queue a user-facing proactive message through Timo's Message Outbox (respects quiet hours, digest pacing, and deduplication).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          body: { type: "string" },
+          urgency: { type: "string", enum: ["low", "normal", "urgent"] },
+          dedupeKey: { type: "string" },
+          taskId: { type: "string" },
+        },
+        required: ["title", "body"],
+      },
+      handler: async (args, { session }) => {
+        const title = typeof args.title === "string" ? args.title.trim() : "";
+        const body = typeof args.body === "string" ? args.body.trim() : "";
+        if (!title || !body) {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "title and body are required" } };
+        }
+        const urgency: OutboxUrgency =
+          args.urgency === "low" || args.urgency === "urgent" ? args.urgency : "normal";
+        const res = outbox.enqueue({
+          targetSessionId: session.sessionId ?? null,
+          taskId: typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : null,
+          category: "proactive_update",
+          urgency,
+          dedupeKey: typeof args.dedupeKey === "string" ? args.dedupeKey.trim() : null,
+          title,
+          body,
+        });
+        if (session.proactiveState) {
+          session.proactiveState.outboxIds.push(res.message.outboxId);
+        }
+        return { data: res };
+      },
+    });
+  }
 }
 
 function resolveTaskId(service: TaskService, idOrPrefix: string): string | null {

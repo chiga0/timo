@@ -1,27 +1,33 @@
-import { useEffect, useState } from "react";
-import type {
-  ConnectionKind,
-  CredentialStatus,
-  EfficiencyMetricsSnapshot,
-  ExecutorDescriptor,
-  ExecutorProviderCatalog,
-  InspectedFolder,
-  ManagedWorktree,
-  PlatformConnectionConfig,
-  PolicyRuleItem,
-  PolicySnapshot,
-  ResyncReport,
-  SettingsPayload,
-  SkillRecord,
-  SkillsPayload,
-  TimoUserSettings,
-  WorkspaceFolderConfig,
+import { useEffect, useMemo, useState } from "react";
+import {
+  Api,
+  readSessionToken,
+  type AlwaysOnEvalReport,
+  type ConnectionKind,
+  type CredentialStatus,
+  type EfficiencyMetricsSnapshot,
+  type ExecutorDescriptor,
+  type ExecutorProviderCatalog,
+  type InspectedFolder,
+  type ManagedWorktree,
+  type MemoryEntryMeta,
+  type OutboxMessageRecord,
+  type PlatformConnectionConfig,
+  type PolicyRuleItem,
+  type PolicySnapshot,
+  type ResyncReport,
+  type SettingsPayload,
+  type SkillRecord,
+  type SkillsPayload,
+  type TimerRecord,
+  type TimoUserSettings,
+  type WorkspaceFolderConfig,
 } from "../api.js";
 import { CapabilityOverview } from "./CapabilityOverview.js";
 import type { CapabilitySnapshot } from "../../../src/capabilities/types.js";
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
 
-export type SettingsSection = "capabilities" | "assistant" | "folders" | "skills" | "connections" | "appearance" | "system";
+export type SettingsSection = "capabilities" | "assistant" | "always_on" | "folders" | "skills" | "connections" | "appearance" | "system";
 export type ThemePreference = "light" | "dark" | "system";
 
 const CONNECTION_KIND_LABEL: Record<ConnectionKind, string> = {
@@ -92,6 +98,73 @@ export function SettingsView(props: {
   const [activeProviderByExec, setActiveProviderByExec] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const api = useMemo(() => new Api(readSessionToken()), []);
+  const [memoryEntries, setMemoryEntries] = useState<MemoryEntryMeta[]>([]);
+  const [instructionsText, setInstructionsText] = useState("");
+  const [timers, setTimers] = useState<TimerRecord[]>([]);
+  const [outboxMsgs, setOutboxMsgs] = useState<OutboxMessageRecord[]>([]);
+  const [evalReport, setEvalReport] = useState<AlwaysOnEvalReport | null>(null);
+  const [newTimerKind, setNewTimerKind] = useState<"followup" | "schedule">("schedule");
+  const [newTimerName, setNewTimerName] = useState("");
+  const [newTimerPrompt, setNewTimerPrompt] = useState("");
+  const [newTimerSpec, setNewTimerSpec] = useState("0 9 * * 1-5");
+  const [alwaysOnBusy, setAlwaysOnBusy] = useState(false);
+
+  const DEFAULT_NOTIFICATIONS = {
+    proactiveEnabled: true,
+    quietHoursEnabled: false,
+    quietHoursStart: "22:00",
+    quietHoursEnd: "08:00",
+    digestIntervalMinutes: 60,
+  };
+
+  const patchNotifications = (patch: Partial<NonNullable<TimoUserSettings["notifications"]>>) => {
+    setDraft((d) => ({
+      ...d,
+      notifications: {
+        ...DEFAULT_NOTIFICATIONS,
+        ...d.notifications,
+        ...patch,
+      },
+    }));
+  };
+
+  const refreshAlwaysOn = async () => {
+    try {
+      const [memRes, tmrRes, outRes] = await Promise.all([
+        api.listMemory(),
+        api.listTimers(true),
+        api.listOutbox(),
+      ]);
+      setMemoryEntries(memRes.entries);
+      setTimers(tmrRes.timers);
+      setOutboxMsgs(outRes.messages);
+      if (memRes.entries.some((e) => e.memoryKey === "instructions")) {
+        const inst = await api.readMemory("instructions");
+        setInstructionsText(inst.content);
+      }
+    } catch (err) {
+      setErrorMsg(formatError(err));
+    }
+  };
+
+  const runAlwaysOnAction = async (fn: () => Promise<void>) => {
+    setAlwaysOnBusy(true);
+    setErrorMsg(null);
+    try {
+      await fn();
+    } catch (err) {
+      setErrorMsg(formatError(err));
+    } finally {
+      setAlwaysOnBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === "always_on") {
+      void refreshAlwaysOn();
+    }
+  }, [section]);
 
   // Unified Skills form state
   const [showSkillEditor, setShowSkillEditor] = useState(false);
@@ -307,6 +380,7 @@ export function SettingsView(props: {
       items: [
         ["capabilities", "当前能力"],
         ["assistant", "主助手与代理"],
+        ["always_on", "记忆与定时"],
         ["folders", `工作区 (${folders.length})`],
         ["skills", `Skills (${skills.filter((s) => s.enabled).length}/${skills.length})`],
         ["connections", "平台与凭证"],
@@ -1484,6 +1558,387 @@ export function SettingsView(props: {
                       </button>
                     </div>
                   </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {section === "always_on" && (
+            <>
+              <header className="settings-head">
+                <h2>记忆与定时（Always-On）</h2>
+                <p className="muted">
+                  分层持久记忆、定时/跟进唤醒、免打扰时段与外发节流配置。后台主动运行默认保持安静，仅在有新进展时通过 Outbox 汇报。
+                </p>
+              </header>
+
+              <section className="card">
+                <header className="card-head row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <span>行为准则记忆（instructions.md）</span>
+                  <div className="row" style={{ gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={alwaysOnBusy}
+                      onClick={() =>
+                        void runAlwaysOnAction(async () => {
+                          const report = await api.runMemoryDream();
+                          setNotice(report.summary);
+                          await refreshAlwaysOn();
+                        })
+                      }
+                    >
+                      整理记忆（Dreaming）
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={alwaysOnBusy}
+                      onClick={() =>
+                        void runAlwaysOnAction(async () => {
+                          await api.saveMemory("instructions", {
+                            category: "instructions",
+                            title: "用户行为准则",
+                            content: instructionsText,
+                          });
+                          setNotice("行为准则记忆已保存。");
+                          await refreshAlwaysOn();
+                        })
+                      }
+                    >
+                      保存准则
+                    </button>
+                  </div>
+                </header>
+                <div className="card-body stack">
+                  <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                    每次对话与主动唤醒常驻加载（上限 4KB，对后台 Worker 强制只读防注入）。
+                  </p>
+                  <textarea
+                    className="textarea"
+                    rows={4}
+                    placeholder="例如：汇报代码变更时不要贴大段 Diff，直接给结论与检查结果..."
+                    value={instructionsText}
+                    onChange={(e) => setInstructionsText(e.target.value)}
+                  />
+                  {memoryEntries.length > 0 && (
+                    <div className="stack" style={{ gap: 6 }}>
+                      <span className="field-label">记忆索引（共 {memoryEntries.length} 项）</span>
+                      {memoryEntries.slice(0, 20).map((entry) => (
+                        <div key={entry.memoryKey} className="card-box row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div>
+                              <span className="mono">{entry.memoryKey}</span>{" "}
+                              <span className="muted">· {entry.title}</span>
+                            </div>
+                            {entry.summary && <div className="muted" style={{ fontSize: 12 }}>{entry.summary}</div>}
+                          </div>
+                          {entry.memoryKey !== "instructions" && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={alwaysOnBusy}
+                              onClick={() =>
+                                void runAlwaysOnAction(async () => {
+                                  await api.deleteMemory(entry.memoryKey);
+                                  await refreshAlwaysOn();
+                                })
+                              }
+                            >
+                              删除
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="card">
+                <header className="card-head">定时与跟进（Timers）</header>
+                <div className="card-body stack">
+                  <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                    支持一次性 Follow-up 闹钟与 5 字段 Cron 周期巡检，到期后写入 Event Inbox。
+                  </p>
+                  <div className="form-grid2">
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">类型</span>
+                      <select
+                        className="input"
+                        value={newTimerKind}
+                        onChange={(e) => {
+                          const nextKind = e.target.value === "followup" ? "followup" : "schedule";
+                          setNewTimerKind(nextKind);
+                          setNewTimerSpec(nextKind === "schedule" ? "0 9 * * 1-5" : "60");
+                        }}
+                      >
+                        <option value="schedule">周期巡检（Schedule）</option>
+                        <option value="followup">一次跟进（Follow-up）</option>
+                      </select>
+                    </div>
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">定时器名称</span>
+                      <input
+                        className="input"
+                        placeholder="如：每日 CI 晨报"
+                        value={newTimerName}
+                        onChange={(e) => setNewTimerName(e.target.value)}
+                      />
+                    </div>
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">{newTimerKind === "schedule" ? "Cron 表达式" : "延迟分钟数"}</span>
+                      <input
+                        className="input"
+                        placeholder={newTimerKind === "schedule" ? "0 9 * * 1-5" : "60"}
+                        value={newTimerSpec}
+                        onChange={(e) => setNewTimerSpec(e.target.value)}
+                      />
+                    </div>
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">唤醒执行指令</span>
+                      <input
+                        className="input"
+                        placeholder="检查未处理 PR 或输入 __dream__"
+                        value={newTimerPrompt}
+                        onChange={(e) => setNewTimerPrompt(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="row" style={{ justifyContent: "flex-end" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={alwaysOnBusy}
+                      onClick={() =>
+                        void runAlwaysOnAction(async () => {
+                          if (!newTimerName.trim() || !newTimerPrompt.trim()) {
+                            setErrorMsg("请填写定时器名称与执行指令。");
+                            return;
+                          }
+                          if (newTimerKind === "schedule") {
+                            await api.createTimer({
+                              kind: "schedule",
+                              name: newTimerName.trim(),
+                              prompt: newTimerPrompt.trim(),
+                              cronExpr: newTimerSpec.trim() || "0 9 * * 1-5",
+                            });
+                          } else {
+                            const mins = Number(newTimerSpec);
+                            if (!Number.isFinite(mins) || mins <= 0) {
+                              setErrorMsg("一次跟进延迟分钟数必须大于 0。");
+                              return;
+                            }
+                            await api.createTimer({
+                              kind: "followup",
+                              name: newTimerName.trim(),
+                              prompt: newTimerPrompt.trim(),
+                              delayMs: Math.round(mins * 60_000),
+                            });
+                          }
+                          setNewTimerName("");
+                          setNewTimerPrompt("");
+                          setNotice("定时器已创建。");
+                          await refreshAlwaysOn();
+                        })
+                      }
+                    >
+                      添加定时器
+                    </button>
+                  </div>
+
+                  {timers.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12 }}>暂无定时器。</div>
+                  ) : (
+                    <div className="stack" style={{ gap: 8 }}>
+                      {timers.map((t) => (
+                        <div key={t.timerId} className="card-box row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div>
+                              <strong>{t.name}</strong>{" "}
+                              <span className="mono muted" style={{ fontSize: 12 }}>
+                                [{t.kind} · {t.status}{t.cronExpr ? ` · ${t.cronExpr}` : ""}]
+                              </span>
+                            </div>
+                            <div className="muted" style={{ fontSize: 12 }}>{t.prompt}</div>
+                          </div>
+                          <div className="row" style={{ gap: 6 }}>
+                            {t.status === "active" && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  disabled={alwaysOnBusy}
+                                  onClick={() =>
+                                    void runAlwaysOnAction(async () => {
+                                      await api.updateTimer(t.timerId, { enabled: !t.enabled });
+                                      await refreshAlwaysOn();
+                                    })
+                                  }
+                                >
+                                  {t.enabled ? "暂停" : "启用"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  disabled={alwaysOnBusy}
+                                  onClick={() =>
+                                    void runAlwaysOnAction(async () => {
+                                      await api.triggerTimer(t.timerId);
+                                      setNotice(`已手动触发 ${t.name}`);
+                                      await refreshAlwaysOn();
+                                    })
+                                  }
+                                >
+                                  立即触发
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  disabled={alwaysOnBusy}
+                                  onClick={() =>
+                                    void runAlwaysOnAction(async () => {
+                                      await api.cancelTimer(t.timerId);
+                                      await refreshAlwaysOn();
+                                    })
+                                  }
+                                >
+                                  取消
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={alwaysOnBusy}
+                              onClick={() =>
+                                void runAlwaysOnAction(async () => {
+                                  await api.deleteTimer(t.timerId);
+                                  await refreshAlwaysOn();
+                                })
+                              }
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="card">
+                <header className="card-head row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <span>免打扰与 Outbox 投递策略</span>
+                  <div className="row" style={{ gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={alwaysOnBusy}
+                      onClick={() =>
+                        void runAlwaysOnAction(async () => {
+                          const rep = await api.runAlwaysOnEvals();
+                          setEvalReport(rep);
+                        })
+                      }
+                    >
+                      运行 Always-On 评测
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={alwaysOnBusy}
+                      onClick={() =>
+                        void runAlwaysOnAction(async () => {
+                          const res = await api.flushOutbox();
+                          setNotice(`已投递 ${res.delivered} 条 Outbox 消息（合并摘要 ${res.coalescedDigests} 组）。`);
+                          await refreshAlwaysOn();
+                        })
+                      }
+                    >
+                      立即投递 ({outboxMsgs.filter((m) => m.status === "pending" || m.status === "deferred_quiet").length})
+                    </button>
+                  </div>
+                </header>
+                <div className="card-body stack">
+                  <div className="row" style={{ gap: 18, flexWrap: "wrap" }}>
+                    <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.notifications?.proactiveEnabled !== false}
+                        onChange={(e) => patchNotifications({ proactiveEnabled: e.target.checked })}
+                      />
+                      <span>启用后台主动唤醒</span>
+                    </label>
+                    <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.notifications?.quietHoursEnabled === true}
+                        onChange={(e) => patchNotifications({ quietHoursEnabled: e.target.checked })}
+                      />
+                      <span>启用免打扰时段（仅紧急告警穿透）</span>
+                    </label>
+                  </div>
+                  <div className="form-grid2">
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">免打扰开始（HH:MM）</span>
+                      <input
+                        className="input"
+                        placeholder="22:00"
+                        value={draft.notifications?.quietHoursStart ?? "22:00"}
+                        onChange={(e) => patchNotifications({ quietHoursStart: e.target.value })}
+                      />
+                    </div>
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">免打扰结束（HH:MM）</span>
+                      <input
+                        className="input"
+                        placeholder="08:00"
+                        value={draft.notifications?.quietHoursEnd ?? "08:00"}
+                        onChange={(e) => patchNotifications({ quietHoursEnd: e.target.value })}
+                      />
+                    </div>
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">低优摘要合并间隔（分钟，0 为即时）</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={0}
+                        max={1440}
+                        value={draft.notifications?.digestIntervalMinutes ?? 60}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          patchNotifications({ digestIntervalMinutes: Number.isFinite(val) ? Math.max(0, Math.min(1440, Math.floor(val))) : 60 });
+                        }}
+                      />
+                    </div>
+                    <div className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">Webhook 密钥名（credentials.json，可选）</span>
+                      <input
+                        className="input mono"
+                        placeholder="例如 WEBHOOK_SECRET"
+                        value={draft.notifications?.webhookSecretKey ?? ""}
+                        onChange={(e) => patchNotifications({ webhookSecretKey: e.target.value.trim() || undefined })}
+                      />
+                    </div>
+                  </div>
+                  <div className="row" style={{ justifyContent: "flex-end" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={saving || alwaysOnBusy}
+                      onClick={() => void persist(draft, "免打扰与外发策略已保存。")}
+                    >
+                      保存策略
+                    </button>
+                  </div>
+                  {evalReport && (
+                    <div className="card-box" style={{ fontSize: 12 }}>
+                      <strong>评测结果：{evalReport.passed}/{evalReport.total} 通过</strong>{" "}
+                      <span className="muted">（{evalReport.durationMs}ms）</span>
+                    </div>
+                  )}
                 </div>
               </section>
             </>

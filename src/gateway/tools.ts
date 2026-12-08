@@ -13,6 +13,7 @@ import { toIso } from "../util.js";
 import type { SettingsStore, WorkspaceFolderConfig } from "../settings.js";
 import type { WorkspaceManager } from "../workspace/manager.js";
 import { inspectLocalFolder } from "../workspace/inspect.js";
+import type { MemoryCategory, MemoryStore } from "../memory/store.js";
 
 export interface PlatformToolsDeps {
   store: TaskStore;
@@ -628,4 +629,70 @@ function updateRepoCi(
   if (!view) return;
   const next = view.task.repos.map((r) => (r.name === repoName ? { ...r, ...patch } : r));
   service.updateRepoStates(taskId, next);
+}
+
+/**
+ * Registers read-only personal memory tools plus a strictly self-scoped
+ * `timo_update_task_progress` tool on the Worker MCP Gateway.
+ * Workers can NEVER write `instructions`, `note:*`, or another task's progress.
+ */
+export function registerMemoryWorkerTools(gateway: CapabilityMcpGateway, deps: { memoryStore: MemoryStore }): void {
+  gateway.registerTool({
+    name: "timo_memory_list",
+    description: "List persistent memory entries (user instructions, notes index, past reports, task progress).",
+    requiredAction: "read_worktree",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", enum: ["instructions", "note", "past_reports", "task_progress"] },
+      },
+    },
+    handler: async (args) => {
+      const cat = typeof args.category === "string" ? (args.category as MemoryCategory) : undefined;
+      const entries = deps.memoryStore.list(cat).map(({ filePath: _omit, ...rest }) => rest);
+      return { data: { entries } };
+    },
+  });
+
+  gateway.registerTool({
+    name: "timo_memory_read",
+    description: "Read a persistent memory entry by memoryKey (read-only).",
+    requiredAction: "read_worktree",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: "Memory key (e.g. 'instructions', 'note:api-conventions', 'task:<id>')" },
+      },
+      required: ["key"],
+    },
+    handler: async (args) => {
+      const key = typeof args.key === "string" ? args.key.trim() : "";
+      if (!key) return { isError: true, data: { code: "INVALID_INPUT", message: "key is required" } };
+      const entry = deps.memoryStore.read(key);
+      if (!entry) return { isError: true, data: { code: "NOT_FOUND", message: `memory '${key}' not found` } };
+      const { filePath: _omit, ...safeMeta } = entry.meta;
+      return { data: { meta: safeMeta, content: entry.content } };
+    },
+  });
+
+  gateway.registerTool({
+    name: "timo_update_task_progress",
+    description: "Update the persistent progress summary for the current task only (what is done, what remains, pointers). Personal memory remains read-only.",
+    requiredAction: "write_worktree",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "Concise Markdown progress summary for this task" },
+        summary: { type: "string", description: "Optional one-line summary" },
+      },
+      required: ["content"],
+    },
+    handler: async (args, ctx) => {
+      const content = typeof args.content === "string" ? args.content.trim() : "";
+      if (!content) return { isError: true, data: { code: "INVALID_INPUT", message: "content is required" } };
+      const summary = typeof args.summary === "string" ? args.summary.trim() : undefined;
+      const meta = deps.memoryStore.writeTaskProgress(ctx.taskId, content, summary, "worker");
+      return { data: { meta } };
+    },
+  });
 }

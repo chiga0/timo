@@ -95,7 +95,8 @@
 
 ## 后续拓展（由 M4 真实使用证据触发）
 
+- [x] **Always-On 持续在线原语升级（已完成工程实现与评测闭环）**：落地分层持久 Memory（`~/.timo/memory/` + 只读防注入边界 + Dreaming 策展 + Prompt-Cache 前缀优化）、持久化 `EventInboxStore`（同会话消息合并 + 重启恢复 + Fast-Ack Webhook）、Follow-up & Schedule `TimerStore`（0-Token Scheduler + `[NO_OP]` 静默结局）、结构化 `DeferredCallStore` + `RiskClassifier` 参数级纵深防御、以及面向用户的 `MessageOutbox`（免打扰时段 + 低优摘要合并 + 7 项自动化评测 `runAlwaysOnEvals`）。
 - 按高频需求接入更多原生执行器（如 Claude Code 等）及更多外部平台（工单、告警、容器诊断、受控发布）。
 - 为项目 Runbook、个人偏好与事故经验补齐版本化知识挂载与修订路径。
-- 需要笔记本休眠期间持续监听或内网路由时，引入获准的常在线执行端 / 守护节点。
+- **云端部署与远端执行沙箱 Provider（规划中）**：支持 Timo 控制面云端常驻部署，并注册多种远端执行沙箱 Provider（在本机休眠或不可用时自动路由至可用的云端沙箱执行）。
 - 仅在实测单负责人遇到独立工作面瓶颈时引入多执行器并行，仍纳入同一任务账本、总预算与注意力防火墙。
