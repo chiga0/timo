@@ -72,10 +72,8 @@ export function TaskDetailView(props: {
   const [selectedExecutor, setSelectedExecutor] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
   const [localSteers, setLocalSteers] = useState<LocalSteerItem[]>([]);
-  const [showRawLog, setShowRawLog] = useState(false);
   const pageScrollRef = useRef<HTMLDivElement | null>(null);
   const pageInnerRef = useRef<HTMLDivElement | null>(null);
-  const rawLogRef = useRef<HTMLDivElement | null>(null);
   const ime = useImeGuard();
 
   const detail = props.detail;
@@ -90,7 +88,6 @@ export function TaskDetailView(props: {
     setEditingTitle(false);
     setShowProof(false);
     setLocalSteers([]);
-    setShowRawLog(false);
     setComposerDraft(EMPTY_COMPOSER_DRAFT);
   }, [detail?.taskId]);
 
@@ -109,13 +106,8 @@ export function TaskDetailView(props: {
   const pageScroll = useAutoScroll({
     scrollRef: pageScrollRef,
     contentRef: pageInnerRef,
-    resetKey: `${detail?.taskId ?? "loading"}:${props.activeRunId ?? "none"}:${showRawLog ? "raw" : "chat"}`,
+    resetKey: `${detail?.taskId ?? "loading"}:${props.activeRunId ?? "none"}`,
     contentVersion: `${props.runEvents.length}:${props.events.length}:${localSteers.length}:${assistantLen}:${detail?.status ?? ""}`,
-  });
-  const rawScroll = useAutoScroll({
-    scrollRef: rawLogRef,
-    resetKey: `${detail?.taskId ?? "loading"}:${props.activeRunId ?? "none"}:${showRawLog ? "raw" : "chat"}`,
-    contentVersion: props.runEvents.length,
   });
 
   if (!detail) {
@@ -473,7 +465,7 @@ export function TaskDetailView(props: {
               <section className="card">
                 <header className="card-head">
                   <span className="row" style={{ gap: 7 }}>
-                    <span>执行流</span>
+                    <span>处理过程</span>
                     {isRunning && <span className="dot dot-warning dot-pulse" />}
                   </span>
                   <div className="row" style={{ gap: 8 }}>
@@ -493,59 +485,24 @@ export function TaskDetailView(props: {
                     ) : props.activeRunId ? (
                       <span className="muted small">当前执行</span>
                     ) : null}
-                    <div className="seg">
-                      <button
-                        type="button"
-                        className={!showRawLog ? "active" : ""}
-                        onClick={() => setShowRawLog(false)}
-                      >
-                        对话视图
-                      </button>
-                      <button
-                        type="button"
-                        className={showRawLog ? "active" : ""}
-                        onClick={() => setShowRawLog(true)}
-                      >
-                        实时流
-                      </button>
-                    </div>
                   </div>
                 </header>
                 <div className="card-body stack" style={{ gap: 12 }}>
-                  {showRawLog ? (
-                    <div className="task-event-log" ref={rawLogRef}>
-                      {props.runEvents.length === 0 ? (
-                        <div className="empty-box">{isRunning ? "等待执行器输出实时步骤…" : "暂无原始事件"}</div>
-                      ) : (
-                        props.runEvents.map((ev) => (
-                          <div key={`${ev.runId}:${ev.seq}`} className="event-line" style={{ alignItems: "flex-start" }}>
-                            <span className="seq mono">{String(ev.seq).padStart(2, "0")}</span>
-                            <span className={`event-type-tag mono event-type-${ev.type}`}>{ev.type}</span>
-                            <span style={{ wordBreak: "break-word", flex: 1 }}>{ev.summary}</span>
-                            <span className="muted mono" style={{ fontSize: 10, flexShrink: 0 }}>
-                              {new Date(ev.at).toLocaleTimeString()}
-                            </span>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  ) : (
-                    <div className="task-timeline-flow">
-                      <TaskTimeline
-                        requestText={detail.requestText}
-                        status={detail.status}
-                        isRunning={isRunning}
-                        assistantText={assistantText}
-                        failureReason={!blocked ? detail.failureReason : null}
-                        runEvents={props.runEvents}
-                        taskEvents={props.events}
-                        localSteers={localSteers}
-                        hasActiveRun={Boolean(props.activeRunId)}
-                        onCopyConclusion={assistantText ? copyConclusion : undefined}
-                        copiedConclusion={copiedConclusion}
-                      />
-                    </div>
-                  )}
+                  <div className="task-timeline-flow">
+                    <TaskTimeline
+                      requestText={detail.requestText}
+                      status={detail.status}
+                      isRunning={isRunning}
+                      assistantText={assistantText}
+                      failureReason={!blocked ? detail.failureReason : null}
+                      runEvents={props.runEvents}
+                      taskEvents={props.events}
+                      localSteers={localSteers}
+                      hasActiveRun={Boolean(props.activeRunId)}
+                      onCopyConclusion={assistantText ? copyConclusion : undefined}
+                      copiedConclusion={copiedConclusion}
+                    />
+                  </div>
 
                   {canInteract && (
                     <Composer
@@ -590,7 +547,7 @@ export function TaskDetailView(props: {
                   <dl className="kv">
                     <dt>状态</dt>
                     <dd>{formatTaskStatus(detail.status, detail.waitingReason)}</dd>
-                    <dt>执行器</dt>
+                    <dt>当前代理</dt>
                     <dd className="mono">{detail.executorId ?? "—"}</dd>
                     {detail.waitingReason && (
                       <>
@@ -660,10 +617,10 @@ export function TaskDetailView(props: {
               {detail.kind !== "assistant_chat" && detail.kind !== "review" && (
                 <section className="card">
                   <header className="card-head">
-                    <span>独立验收</span>
+                    <span>结果检查</span>
                     {detail.result !== null && (
                       <button type="button" className="btn-link" onClick={() => setShowProof((open) => !open)}>
-                        {showProof ? "收起 JSON" : "查看 JSON"}
+                        {showProof ? "收起原始结果" : "原始结果"}
                       </button>
                     )}
                   </header>
@@ -749,6 +706,27 @@ export function TaskDetailView(props: {
                       <dt>run</dt>
                       <dd className="mono">{detail.runId ?? "—"}</dd>
                     </dl>
+                    <details className="small">
+                      <summary className="muted" style={{ cursor: "pointer" }}>
+                        原始实时流（调试 · {props.runEvents.length}）
+                      </summary>
+                      <div className="task-event-log" style={{ marginTop: 6 }}>
+                        {props.runEvents.length === 0 ? (
+                          <div className="empty-box">{isRunning ? "等待代理输出实时步骤…" : "暂无原始事件"}</div>
+                        ) : (
+                          props.runEvents.map((ev) => (
+                            <div key={`${ev.runId}:${ev.seq}`} className="event-line" style={{ alignItems: "flex-start" }}>
+                              <span className="seq mono">{String(ev.seq).padStart(2, "0")}</span>
+                              <span className={`event-type-tag mono event-type-${ev.type}`}>{ev.type}</span>
+                              <span style={{ wordBreak: "break-word", flex: 1 }}>{ev.summary}</span>
+                              <span className="muted mono" style={{ fontSize: 10, flexShrink: 0 }}>
+                                {new Date(ev.at).toLocaleTimeString()}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </details>
                   </div>
 
                   {!isTerminal && (
@@ -780,10 +758,9 @@ export function TaskDetailView(props: {
         </div>
       </div>
       <ScrollToBottomButton
-        visible={showRawLog ? rawScroll.showScrollButton || pageScroll.showScrollButton : pageScroll.showScrollButton}
+        visible={pageScroll.showScrollButton}
         active={isRunning}
         onClick={() => {
-          if (showRawLog) rawScroll.scrollToBottom("smooth");
           pageScroll.scrollToBottom("smooth");
         }}
       />

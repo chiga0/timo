@@ -105,8 +105,10 @@ export class WatchdogTriageEngine {
     const handoffCount = this.deps.store.getEvidence<number>(event.taskId, "triageHandoffCount") ?? 0;
     const triedActions = this.deps.store.getEvidence<string[]>(event.taskId, "triageTriedActions") ?? [];
 
-    // 范围预警仅作非破坏性纠偏；无候选超时与停滞/重复失败进入有限恢复。
+    // 范围预警：首次软警告且能 steer 时就地纠偏；若不支持 steer 且为越界写入或持续走偏（>=2 次），升级进入会诊/交接。
     if (kind === "scope_drift") {
+      const driftCount = (this.deps.store.getEvidence<number>(event.taskId, "triageScopeDriftCount") ?? 0) + 1;
+      this.deps.store.setEvidence(event.taskId, "triageScopeDriftCount", driftCount, nowIso);
       if (this.deps.steer && steerCount < this.maxAutoSteers) {
         const instruction = buildSteerInstruction(kind, detail);
         const result = await this.deps.steer(event.taskId, instruction);
@@ -118,9 +120,12 @@ export class WatchdogTriageEngine {
           return { taskId: event.taskId, signalKind: kind, decision: "steered", detail: instruction };
         }
       }
-      this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "ignored", kind, detail, at: nowIso }, nowIso);
-      this.deps.log?.(`watchdog triage: soft warning ${kind} on ${event.taskId} (${detail}); keeping live run intact`);
-      return { taskId: event.taskId, signalKind: kind, decision: "ignored", detail: `soft warning (${kind}): ${detail}` };
+      const isWhitelistViolation = /outside allowed/i.test(detail);
+      if (!isWhitelistViolation && driftCount < 2) {
+        this.deps.store.setEvidence(event.taskId, "lastTriageAction", { decision: "ignored", kind, detail, at: nowIso }, nowIso);
+        this.deps.log?.(`watchdog triage: soft warning ${kind} on ${event.taskId} (${detail}); keeping live run intact`);
+        return { taskId: event.taskId, signalKind: kind, decision: "ignored", detail: `soft warning (${kind}): ${detail}` };
+      }
     }
 
     // Consult Chief-of-Staff LLM on genuine stall/loop when wired; falls back
@@ -212,9 +217,17 @@ export class WatchdogTriageEngine {
 
     // 3. Cannot converge automatically (or Chief decided human intervention is needed):
     //    escalate ONE structured blocked help card and stop the hung process.
+    const kindHint =
+      kind === "loop"
+        ? "代理连续遇到相同错误"
+        : kind === "scope_drift"
+          ? "代理改动范围超出预期"
+          : kind === "soft_deadline"
+            ? "任务长时间未产出可用进展"
+            : "代理长时间没有响应";
     const summary = diagnosis
-      ? `Chief 会诊建议人工介入（${kind}）：${diagnosis}。已尝试：${triedActions.length > 0 ? triedActions.join(" -> ") : "无自动恢复动作"}`
-      : `自动会诊无法收敛（${kind}）：${detail}。已尝试：${triedActions.length > 0 ? triedActions.join(" -> ") : "无自动恢复动作"}`;
+      ? `Timo 尝试自动恢复未果，需要你帮忙处理：${diagnosis}${triedActions.length > 0 ? `（已尝试：${triedActions.join(" → ")}）` : ""}`
+      : `自动会诊无法收敛（${kindHint}）：${detail}${triedActions.length > 0 ? `（已尝试：${triedActions.join(" → ")}）` : ""}`;
     const escalationCount = (this.deps.store.getEvidence<number>(event.taskId, "triageEscalations") ?? 0) + 1;
     this.deps.store.setEvidence(event.taskId, "triageEscalations", escalationCount, nowIso);
     this.deps.store.setEvidence(

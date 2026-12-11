@@ -1,7 +1,7 @@
 import { CapabilityDispatchError, type CapabilityInventory } from "../capabilities/inventory.js";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { ExecutorRegistry, RunStreamEvent } from "../adapters/execution.js";
+import type { ExecutionAdapter, ExecutorRegistry, RunStreamEvent } from "../adapters/execution.js";
 import type { CapabilityMcpGateway } from "../gateway/mcp-gateway.js";
 import { assembleTaskContext } from "../knowledge/context.js";
 import type { SettingsStore } from "../settings.js";
@@ -540,7 +540,7 @@ export class MainChatRunner {
       return;
     }
 
-    let adapter;
+    let adapter: ExecutionAdapter;
     try {
       adapter = this.deps.executors.require(executorId);
     } catch (error) {
@@ -744,6 +744,54 @@ export class MainChatRunner {
           watchdogAbortReason = priorWatchdogReason;
         }
         if (activeTurn.cancelled) return;
+      }
+
+      // Automatic failover ONCE to a healthy backup executor when the primary
+      // fails or stalls before producing any reply text.
+      if (
+        !activeTurn.cancelled &&
+        accumulated.trim() === "" &&
+        ((result.status !== "succeeded" && result.status !== "interrupted") || Boolean(watchdogAbortReason))
+      ) {
+        const backupDesc = this.deps.executors
+          .snapshot()
+          .find((e) => e.available && e.id !== adapter.id && e.id !== "t3");
+        if (backupDesc && this.deps.executors.has(backupDesc.id)) {
+          this.deps.log?.(`chat turn ${messageId} failing over from ${adapter.id} to ${backupDesc.id}`);
+          this.deps.chatBus.publish({
+            event: "chat_step",
+            data: {
+              messageId,
+              type: "status",
+              summary: `当前代理暂时异常，已自动切换到 ${backupDesc.id} 继续…`,
+              at: Date.now(),
+            },
+          });
+          firstStructuredError = "";
+          lastError = "";
+          watchdogAbortReason = null;
+          recentErrors.length = 0;
+          errorsSinceProgress = 0;
+          lastActivityAt = Date.now();
+          adapter = this.deps.executors.require(backupDesc.id);
+          activeTurn.executorId = adapter.id;
+          activeRunId = `${runId}-failover`;
+          activeTurn.runId = activeRunId;
+          const backupModel = this.deps.settingsStore?.load().assistant.executorModels[adapter.id];
+          result = await adapter.spawn(
+            {
+              taskId: `chat:${messageId}`,
+              runId: activeRunId,
+              cwd: chatCwd,
+              prompt,
+              model: backupModel,
+              mcpGatewayUrl: chiefToken?.url,
+              ...(chatTimeoutMs !== undefined ? { timeoutMs: chatTimeoutMs } : {}),
+            },
+            handleEvent,
+          );
+          if (activeTurn.cancelled) return;
+        }
       }
 
       const errDetail = firstStructuredError || lastError;

@@ -1241,6 +1241,7 @@ export class TaskRunner {
       // Zero-commit conversational or deep read-only review/audit background task.
       if (task.kind === "assistant_chat" || task.kind === "review") {
         if (task.kind === "review" && !spawnResult.output?.trim()) {
+          if (await this.tryAlternateExecutor(taskId, "当前代理未产出分析报告，自动换代理继续")) return;
           this.commitFailure(taskId, { reason: "missing_report", detail: "执行器已退出，但未返回只读分析报告" });
           return;
         }

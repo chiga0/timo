@@ -46,6 +46,8 @@ import { acquireServiceLock, ServiceUnavailableError } from "../ipc.js";
 import { Router, newSessionToken, startListener, type RunningListener } from "../http/server.js";
 import { registerWeb, resolveWebDir } from "../http/web.js";
 import { registerApi } from "../http/routes.js";
+import { runStorageMaintenance } from "../store/retention.js";
+import { LocalSandboxProvider, SandboxPool } from "../sandbox/provider.js";
 
 /**
  * Foreground task service. Data lives under TIMO_HOME. Two listeners share one
@@ -113,6 +115,10 @@ export async function serve(): Promise<void> {
   }
   const probed = await executors.probeAll();
   log(`executors probed: ${probed.map((e) => `${e.id}=${e.available ? "ready" : "unavailable"}`).join(", ")}`);
+
+  const sandboxPool = new SandboxPool();
+  sandboxPool.register(new LocalSandboxProvider(executors));
+  await sandboxPool.probeAll();
 
   // Workspace, assistant, knowledge base, unified skills & isolated credentials store.
   const settingsStore = new SettingsStore(home, env);
@@ -280,6 +286,7 @@ export async function serve(): Promise<void> {
     startedAt,
     t3Configured: t3 !== null,
     executors,
+    sandboxPool,
     runStreams,
     settingsStore,
     skillRegistry,
@@ -352,6 +359,23 @@ export async function serve(): Promise<void> {
   proactiveRunner.start();
   outboxDispatcher.start();
 
+  const runMaintenance = () => {
+    try {
+      const report = runStorageMaintenance({ home, db });
+      if (report.removedRunDirs > 0 || report.trimmedServiceLog || report.prunedInboxEvents > 0 || report.prunedOutboxMessages > 0) {
+        log(
+          `storage maintenance: runs=${report.removedRunDirs} trimmedLog=${report.trimmedServiceLog} inbox=${report.prunedInboxEvents} outbox=${report.prunedOutboxMessages}`,
+        );
+      }
+    } catch (error) {
+      log(`storage maintenance failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const initialMaintenanceTimer = setTimeout(runMaintenance, 60_000);
+  initialMaintenanceTimer.unref?.();
+  const periodicMaintenanceTimer = setInterval(runMaintenance, 6 * 60 * 60 * 1000);
+  periodicMaintenanceTimer.unref?.();
+
   let closing = false;
   const shutdown = async (signal: string) => {
     if (closing) {
@@ -372,6 +396,8 @@ export async function serve(): Promise<void> {
       Promise.race([promise.catch(() => undefined), new Promise<void>((resolve) => setTimeout(resolve, ms))]);
 
     timerScheduler.stop();
+    clearTimeout(initialMaintenanceTimer);
+    clearInterval(periodicMaintenanceTimer);
     await withTimeout(proactiveRunner.stop(1_000), 1_200);
     outboxDispatcher.stop();
     await withTimeout(chatRunner.shutdown(), 1_000);

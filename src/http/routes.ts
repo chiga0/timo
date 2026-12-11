@@ -28,6 +28,7 @@ import type { TimerKind, TimerStatus, TimerStore } from "../always-on/timers.js"
 import type { MessageOutboxDispatcher, MessageOutboxStore, OutboxStatus } from "../always-on/message-outbox.js";
 import type { ProactiveEventRunner } from "../always-on/proactive-runner.js";
 import { runAlwaysOnEvals } from "../always-on/evals.js";
+import type { SandboxPool } from "../sandbox/provider.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 export interface ApiDeps {
@@ -43,6 +44,8 @@ export interface ApiDeps {
   t3Configured: boolean;
   /** Probed executor registry (Step 3.2). */
   executors?: ExecutorRegistry;
+  /** Extensible sandbox pool (local + future cloud providers). */
+  sandboxPool?: SandboxPool;
   /** Live run stream store (Step 3.2). */
   runStreams?: RunStreamStore;
   /** Workspace, assistant, knowledge & isolated credential settings store. */
@@ -159,6 +162,10 @@ export function registerApi(router: Router, deps: ApiDeps): void {
         credentials: deps.settingsStore.listCredentialStatuses(),
       },
     };
+  });
+
+  router.add("GET", "/api/sandboxes", () => {
+    return { body: { sandboxes: deps.sandboxPool?.snapshot() ?? [] } };
   });
 
   router.add("POST", "/api/fs/pick-folder", async () => {

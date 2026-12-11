@@ -378,23 +378,25 @@ export function SettingsView(props: {
 
   const navGroups: Array<{ label: string; items: Array<[SettingsSection, string]> }> = [
     {
-      label: "通用",
-      items: [["appearance", "外观"]],
+      label: "常用",
+      items: [
+        ["assistant", "助理与代理"],
+        ["folders", `工作区 (${folders.length})`],
+        ["always_on", "偏好与自动跟进"],
+        ["appearance", "外观"],
+      ],
     },
     {
-      label: "助理与能力",
+      label: "扩展",
       items: [
         ["capabilities", "当前能力"],
-        ["assistant", "主助手与代理"],
-        ["always_on", "偏好与自动跟进"],
-        ["folders", `工作区 (${folders.length})`],
-        ["skills", `Skills (${skills.filter((s) => s.enabled).length}/${skills.length})`],
+        ["skills", `技能 Skills (${skills.filter((s) => s.enabled).length}/${skills.length})`],
         ["connections", "平台与凭证"],
       ],
     },
     {
-      label: "系统",
-      items: [["system", "安全护栏与状态"]],
+      label: "高级",
+      items: [["system", "安全与运行状态"]],
     },
   ];
 
@@ -757,134 +759,143 @@ export function SettingsView(props: {
                 </div>
               </section>
 
-              <section className="card">
-                <header className="card-head">
-                  <span>可复用分支 Worktree（平铺缓存 · {branchWorktrees.length}）</span>
-                  <div className="row" style={{ gap: 8 }}>
-                    <button type="button" className="btn-link" disabled={loadingWorktrees} onClick={() => void loadWorktrees()}>
-                      {loadingWorktrees ? "刷新中…" : "刷新"}
-                    </button>
-                  </div>
-                </header>
-                <div className="card-body stack small">
-                  <div className="muted">
-                    同一分支的顺序任务默认复用固定目录（保留构建缓存与 IDE 路径），并通过单任务租约锁防止互相踩踏；并发冲突时自动派生临时隔离 Worktree。
-                  </div>
-                  {branchWorktrees.length === 0 ? (
-                    <div className="empty-box">当前没有已缓存的分支 Worktree</div>
-                  ) : (
-                    branchWorktrees.map((bw) => (
-                      <div key={bw.branchKey} className="card-box stack" style={{ gap: 4 }}>
-                        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
-                          <strong>{bw.name}</strong>
-                          <span className="badge-pill mono">{bw.branch}</span>
-                          {bw.lease ? (
-                            <span className="badge-pill">占用中 · {bw.leaseTaskTitle ?? bw.lease.taskId.slice(0, 8)}</span>
-                          ) : (
-                            <span className="badge-pill">空闲可复用</span>
-                          )}
-                          {bw.dirty && <span className="badge-pill">有未提交改动</span>}
-                          <button
-                            type="button"
-                            className="btn-link"
-                            disabled={Boolean(bw.lease)}
-                            style={{ marginLeft: "auto", color: bw.lease ? "var(--muted)" : "var(--error)" }}
-                            onClick={() => {
-                              if (bw.dirty && !window.confirm(`分支工作区 ${bw.name} (${bw.branch}) 有未提交改动，确认丢弃改动并回收吗？`)) {
-                                return;
-                              }
-                              void props.onCleanupWorkspaces({ branchKey: bw.branchKey, force: bw.dirty }).then(
-                                (res) => {
-                                  if (res.removed > 0) {
-                                    setNotice(`已回收分支缓存 ${bw.name} (${bw.branch})`);
-                                  } else {
-                                    setNotice(`分支缓存 ${bw.name} (${bw.branch}) 未被移除（可能已不存在或正被占用）`);
-                                  }
-                                  void loadWorktrees();
-                                },
-                                (err) => setErrorMsg(formatError(err)),
-                              );
-                            }}
-                          >
-                            {bw.lease ? "运行中" : "回收"}
-                          </button>
-                        </div>
-                        <div className="mono muted" style={{ fontSize: 11 }}>
-                          {bw.worktreePath} · {bw.headSha ? bw.headSha.slice(0, 8) : "—"}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </section>
-
               {(() => {
                 const isolatedWorktrees = worktrees.filter((ws) => ws.repos.some((r) => r.workspaceMode !== "branch"));
+                const totalCachedDirs = branchWorktrees.length + isolatedWorktrees.length;
                 return (
-                  <section className="card">
-                    <header className="card-head">
-                      <span>临时隔离 Worktree（并发兜底 / 换代交接 · {isolatedWorktrees.length}）</span>
-                      <div className="row" style={{ gap: 8 }}>
-                        {isolatedWorktrees.length > 0 && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => {
-                              void props.onCleanupWorkspaces().then(
-                                (res) => {
-                                  setNotice(`已清理 ${res.removed} 个已结束 Worktree${res.skipped > 0 ? `（保留 ${res.skipped} 个进行中或未提交目录）` : ""}`);
-                                  void loadWorktrees();
-                                },
-                                (err) => setErrorMsg(formatError(err)),
-                              );
-                            }}
-                          >
-                            回收已结束 Worktree
-                          </button>
-                        )}
-                      </div>
-                    </header>
-                    <div className="card-body stack small">
-                      <div className="muted">
-                        当分支正被占用、源仓库已检出该分支或执行器换代交接（g1 → g2）时，Timo 会自动开出独立隔离 Worktree，绝不污染原目录。
-                      </div>
-                      {isolatedWorktrees.length === 0 ? (
-                        <div className="empty-box">当前没有临时隔离 Worktree</div>
-                      ) : (
-                        isolatedWorktrees.map((ws) => (
-                          <div key={`${ws.taskId}:g${ws.generation}`} className="card-box stack" style={{ gap: 4 }}>
-                            <div className="row" style={{ flexWrap: "wrap" }}>
-                              <strong>{ws.taskTitle}</strong>
-                              <span className="badge-pill mono">g{ws.generation}</span>
-                              <span className="badge-pill">{ws.taskStatus}</span>
+                  <details className="card" style={{ padding: 0 }}>
+                    <summary className="card-head" style={{ cursor: "pointer", listStyle: "none" }}>
+                      <span>工作目录缓存（高级 · {totalCachedDirs}）</span>
+                      <span className="muted small">⌄</span>
+                    </summary>
+                    <div className="card-body stack" style={{ gap: 12 }}>
+                      <section className="card">
+                        <header className="card-head">
+                          <span>可复用分支目录（{branchWorktrees.length}）</span>
+                          <div className="row" style={{ gap: 8 }}>
+                            <button type="button" className="btn-link" disabled={loadingWorktrees} onClick={() => void loadWorktrees()}>
+                              {loadingWorktrees ? "刷新中…" : "刷新"}
+                            </button>
+                          </div>
+                        </header>
+                        <div className="card-body stack small">
+                          <div className="muted">
+                            同一分支的顺序任务默认复用固定目录（保留构建缓存与 IDE 路径），并通过单任务租约锁防止互相踩踏；并发冲突时自动派生临时隔离目录。
+                          </div>
+                          {branchWorktrees.length === 0 ? (
+                            <div className="empty-box">当前没有已缓存的分支目录</div>
+                          ) : (
+                            branchWorktrees.map((bw) => (
+                              <div key={bw.branchKey} className="card-box stack" style={{ gap: 4 }}>
+                                <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                                  <strong>{bw.name}</strong>
+                                  <span className="badge-pill mono">{bw.branch}</span>
+                                  {bw.lease ? (
+                                    <span className="badge-pill">占用中 · {bw.leaseTaskTitle ?? bw.lease.taskId.slice(0, 8)}</span>
+                                  ) : (
+                                    <span className="badge-pill">空闲可复用</span>
+                                  )}
+                                  {bw.dirty && <span className="badge-pill">有未提交改动</span>}
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    disabled={Boolean(bw.lease)}
+                                    style={{ marginLeft: "auto", color: bw.lease ? "var(--muted)" : "var(--error)" }}
+                                    onClick={() => {
+                                      if (bw.dirty && !window.confirm(`分支工作区 ${bw.name} (${bw.branch}) 有未提交改动，确认丢弃改动并回收吗？`)) {
+                                        return;
+                                      }
+                                      void props.onCleanupWorkspaces({ branchKey: bw.branchKey, force: bw.dirty }).then(
+                                        (res) => {
+                                          if (res.removed > 0) {
+                                            setNotice(`已回收分支缓存 ${bw.name} (${bw.branch})`);
+                                          } else {
+                                            setNotice(`分支缓存 ${bw.name} (${bw.branch}) 未被移除（可能已不存在或正被占用）`);
+                                          }
+                                          void loadWorktrees();
+                                        },
+                                        (err) => setErrorMsg(formatError(err)),
+                                      );
+                                    }}
+                                  >
+                                    {bw.lease ? "运行中" : "回收"}
+                                  </button>
+                                </div>
+                                <div className="mono muted" style={{ fontSize: 11 }}>
+                                  {bw.worktreePath} · {bw.headSha ? bw.headSha.slice(0, 8) : "—"}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </section>
+
+                      <section className="card">
+                        <header className="card-head">
+                          <span>临时隔离目录（并发兜底 / 接力交接 · {isolatedWorktrees.length}）</span>
+                          <div className="row" style={{ gap: 8 }}>
+                            {isolatedWorktrees.length > 0 && (
                               <button
                                 type="button"
-                                className="btn-link"
-                                style={{ marginLeft: "auto", color: "var(--error)" }}
+                                className="btn btn-sm"
                                 onClick={() => {
-                                  void props.onCleanupWorkspaces({ taskId: ws.taskId, generation: ws.generation, force: true }).then(
-                                    () => {
-                                      setNotice(`已回收 ${ws.taskTitle} (g${ws.generation}) 的 Worktree`);
+                                  void props.onCleanupWorkspaces().then(
+                                    (res) => {
+                                      setNotice(`已清理 ${res.removed} 个已结束目录${res.skipped > 0 ? `（保留 ${res.skipped} 个进行中或未提交目录）` : ""}`);
                                       void loadWorktrees();
                                     },
                                     (err) => setErrorMsg(formatError(err)),
                                   );
                                 }}
                               >
-                                回收
+                                回收已结束目录
                               </button>
-                            </div>
-                            {ws.repos.map((r) => (
-                              <div key={r.name} className="mono muted" style={{ fontSize: 11 }}>
-                                {r.name} · {r.branch} · {r.headSha ? r.headSha.slice(0, 8) : r.baseSha.slice(0, 8)}
-                                {r.dirty ? " · 有未提交改动" : ""}
-                              </div>
-                            ))}
+                            )}
                           </div>
-                        ))
-                      )}
+                        </header>
+                        <div className="card-body stack small">
+                          <div className="muted">
+                            当分支正被占用、源仓库已检出该分支或代理换代接力时，Timo 会自动开出独立隔离目录，绝不污染原目录。
+                          </div>
+                          {isolatedWorktrees.length === 0 ? (
+                            <div className="empty-box">当前没有临时隔离目录</div>
+                          ) : (
+                            isolatedWorktrees.map((ws) => (
+                              <div key={`${ws.taskId}:g${ws.generation}`} className="card-box stack" style={{ gap: 4 }}>
+                                <div className="row" style={{ flexWrap: "wrap" }}>
+                                  <strong>{ws.taskTitle}</strong>
+                                  <span className="badge-pill mono">第 {ws.generation} 轮</span>
+                                  <span className="badge-pill">{ws.taskStatus}</span>
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    style={{ marginLeft: "auto", color: "var(--error)" }}
+                                    onClick={() => {
+                                      void props.onCleanupWorkspaces({ taskId: ws.taskId, generation: ws.generation, force: true }).then(
+                                        () => {
+                                          setNotice(`已回收 ${ws.taskTitle} 的隔离目录`);
+                                          void loadWorktrees();
+                                        },
+                                        (err) => setErrorMsg(formatError(err)),
+                                      );
+                                    }}
+                                  >
+                                    回收
+                                  </button>
+                                </div>
+                                {ws.repos.map((r) => (
+                                  <div key={r.name} className="mono muted" style={{ fontSize: 11 }}>
+                                    {r.name} · {r.branch} · {r.headSha ? r.headSha.slice(0, 8) : r.baseSha.slice(0, 8)}
+                                    {r.dirty ? " · 有未提交改动" : ""}
+                                  </div>
+                                ))}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </section>
                     </div>
-                  </section>
+                  </details>
                 );
               })()}
             </>
@@ -1088,7 +1099,7 @@ export function SettingsView(props: {
 
                   <section className="card">
                     <header className="card-head">
-                      <span>凭证保险箱（~/.timo/credentials.json · 0600 · 仅本地 Gateway 可读）</span>
+                      <span>本地安全凭证（仅本机受控保存，不向代理泄露）</span>
                     </header>
                     <div className="card-body stack">
                       {credentials.map((cred) => (
@@ -1694,7 +1705,7 @@ export function SettingsView(props: {
                   />
                   {memoryEntries.length > 0 && (
                     <div className="stack" style={{ gap: 6 }}>
-                      <span className="field-label">记忆索引（共 {memoryEntries.length} 项）</span>
+                      <span className="field-label">已记住的笔记（共 {memoryEntries.length} 项）</span>
                       {memoryEntries.slice(0, 20).map((entry) => (
                         <div key={entry.memoryKey} className="card-box row" style={{ justifyContent: "space-between", alignItems: "center" }}>
                           <div style={{ minWidth: 0 }}>
@@ -1997,7 +2008,7 @@ export function SettingsView(props: {
                       />
                     </div>
                     <div className="stack" style={{ gap: 4 }}>
-                      <span className="field-label">Webhook 密钥名（credentials.json，可选）</span>
+                      <span className="field-label">外部事件签名密钥（可选）</span>
                       <input
                         className="input mono"
                         placeholder="例如 WEBHOOK_SECRET"
@@ -2030,8 +2041,8 @@ export function SettingsView(props: {
           {section === "system" && (
             <>
               <header className="settings-head">
-                <h2>授权策略与系统状态</h2>
-                <p className="muted">原本堆在首页侧栏的策略、执行器探测与效率度量已统一收纳于此。</p>
+                <h2>安全与运行状态</h2>
+                <p className="muted">操作权限护栏、本机可用代理及省心统计。</p>
               </header>
 
               <section className="card">
@@ -2047,7 +2058,7 @@ export function SettingsView(props: {
                       <div className="card-box stack" style={{ gap: 6 }}>
                         <div className="row">
                           <span className="dot dot-success" />
-                          <strong>自动允许（Tier 0，{props.policy.policy.tier0.length} 项）</strong>
+                          <strong>自动允许（{props.policy.policy.tier0.length} 项）</strong>
                           <span className="muted">本地隔离修改与测试，不打扰你</span>
                         </div>
                         <div className="muted">{formatPolicyRules(props.policy.policy.tier0)}</div>
@@ -2055,7 +2066,7 @@ export function SettingsView(props: {
                       <div className="card-box stack" style={{ gap: 6 }}>
                         <div className="row">
                           <span className="dot dot-success" />
-                          <strong>主助手静默放行（Tier 1，{props.policy.policy.tier1.length} 项）</strong>
+                          <strong>助理自动放行（{props.policy.policy.tier1.length} 项）</strong>
                           <span className="muted">常规开发权限由主助手自动签发并记审计</span>
                         </div>
                         <div className="muted">{formatPolicyRules(props.policy.policy.tier1)}</div>
@@ -2063,7 +2074,7 @@ export function SettingsView(props: {
                       <div className="card-box stack" style={{ gap: 6 }}>
                         <div className="row">
                           <span className="dot dot-warning" />
-                          <strong>必须人工审批的红线（Tier 2，{props.policy.policy.tier2.length} 项）</strong>
+                          <strong>高风险红线（需你确认，{props.policy.policy.tier2.length} 项）</strong>
                           <span className="muted">触及后立即暂停，等你点头才继续</span>
                         </div>
                         <div className="muted">{formatPolicyRules(props.policy.policy.tier2)}</div>
@@ -2081,10 +2092,10 @@ export function SettingsView(props: {
               </section>
 
               <section className="card">
-                <header className="card-head">已探测本地执行器</header>
+                <header className="card-head">已就绪本机代理</header>
                 <div className="card-body stack small">
                   {props.executors.length === 0 ? (
-                    <div className="muted">暂无执行器信息</div>
+                    <div className="muted">暂无代理信息</div>
                   ) : (
                     props.executors.map((exec) => (
                       <div key={exec.id} className="row">
@@ -2103,7 +2114,7 @@ export function SettingsView(props: {
 
               {props.metrics && (
                 <section className="card">
-                  <header className="card-head">效率度量（S07）</header>
+                  <header className="card-head">省心统计</header>
                   <div className="card-body">
                     <dl className="kv">
                       <dt>总任务数</dt>

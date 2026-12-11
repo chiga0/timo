@@ -36,9 +36,10 @@ timo/
 │   ├── memory/          # 分层持久记忆（~/.timo/memory/）与 MemoryDreamer 策展
 │   ├── metrics/         # S07 交付效率度量统计
 │   ├── platform/        # GitHub (gh) 与企业 Git/GitLab 平台适配器
+│   ├── sandbox/         # SandboxProvider / SandboxPool 执行沙箱抽象与可用性路由（本地 + 预留云端）
 │   ├── service/         # TaskService、TaskRunner、MainChatRunner、Handoff 与 serve 守护进程入口
 │   ├── skills/          # 跨执行器统一 Skill 注册表与导入/再同步
-│   ├── store/           # SQLite 迁移、TaskStore、ChatStore、ArtifactStore 与 AttachmentStore
+│   ├── store/           # SQLite 迁移、TaskStore、ChatStore、ArtifactStore、AttachmentStore 与定期存储维护 GC
 │   ├── verify/          # 声明式独立验收管线（command_check / platform_mr / log_citation / human_signoff）
 │   ├── watchdog/        # 一级 0-Token 活性/循环/漂移检测与二级总助理会诊
 │   └── workspace/       # 平铺分支复用（branches/<repo>/<branch-slug> + 租约锁）、并发隔离兜底、不可变交接（g1 -> g2）与 RunStreamStore
