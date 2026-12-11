@@ -124,6 +124,10 @@ export function nextQuietHoursEnd(date: Date, prefs: NotificationPreferences): D
  * - NEVER writes to `inbox_items` (「待我处理」), preserving Timo Product Invariant #3.
  */
 export class MessageOutboxStore {
+  transaction<T>(fn: () => T): T { return this.db.transaction(fn); }
+  hasDedupeKey(key: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM message_outbox WHERE dedupe_key = ? LIMIT 1").get(key));
+  }
   constructor(
     private readonly db: Database,
     private readonly deps: {
@@ -158,11 +162,11 @@ export class MessageOutboxStore {
       if (dedupeKey) {
         const existing = this.db
           .prepare(
-            "SELECT * FROM message_outbox WHERE dedupe_key = ? AND status IN ('pending', 'deferred_quiet') LIMIT 1",
+            "SELECT * FROM message_outbox WHERE dedupe_key = ? AND (status IN ('pending', 'deferred_quiet') OR (? = 1 AND status != 'failed')) LIMIT 1",
           )
-          .get(dedupeKey) as OutboxRow | undefined;
+          .get(dedupeKey, dedupeKey.startsWith("event-message:") ? 1 : 0) as OutboxRow | undefined;
         if (existing) {
-          return { message: toRecord(existing), deduplicated: true, suppressed: false };
+          return { message: toRecord(existing), deduplicated: true, suppressed: existing.status === "sent" || existing.status === "suppressed" };
         }
       }
 
@@ -287,6 +291,18 @@ export class MessageOutboxDispatcher {
   private readonly pollIntervalMs: number;
   private readonly now: () => Date;
 
+  private deliver(messages: OutboxMessageRecord[], sessionId: string | null, content: string, now: string): void {
+    const appended = this.options.outboxStore.transaction(() => {
+      const message = this.options.chatStore.append({
+        sessionId: sessionId ?? undefined, role: "assistant", content,
+        taskId: messages.length === 1 ? messages[0]!.taskId : null, status: "done", now,
+      });
+      this.options.outboxStore.markSent(messages.map((message) => message.outboxId), now);
+      return message;
+    });
+    this.options.chatBus.publish({ event: "chat_message", data: appended });
+  }
+
   constructor(private readonly options: MessageOutboxDispatcherOptions) {
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
     this.now = options.now ?? (() => new Date());
@@ -354,16 +370,7 @@ export class MessageOutboxDispatcher {
     for (const msg of immediate) {
       try {
         const content = `**${msg.title}**\n\n${msg.body}`;
-        const appended = this.options.chatStore.append({
-          sessionId: msg.targetSessionId ?? undefined,
-          role: "assistant",
-          content,
-          taskId: msg.taskId,
-          status: "done",
-          now: nowIso,
-        });
-        this.options.chatBus.publish({ event: "chat_message", data: appended });
-        this.options.outboxStore.markSent([msg.outboxId], nowIso);
+        this.deliver([msg], msg.targetSessionId, content, nowIso);
         delivered += 1;
         this.recordPastReportSafe({
           dedupeKey: msg.dedupeKey ?? msg.outboxId,
@@ -381,16 +388,7 @@ export class MessageOutboxDispatcher {
       if (group.length === 1) {
         const single = group[0]!;
         try {
-          const appended = this.options.chatStore.append({
-            sessionId,
-            role: "assistant",
-            content: `**${single.title}**\n\n${single.body}`,
-            taskId: single.taskId,
-            status: "done",
-            now: nowIso,
-          });
-          this.options.chatBus.publish({ event: "chat_message", data: appended });
-          this.options.outboxStore.markSent([single.outboxId], nowIso);
+          this.deliver([single], sessionId, `**${single.title}**\n\n${single.body}`, nowIso);
           delivered += 1;
           this.recordPastReportSafe({
             dedupeKey: single.dedupeKey ?? single.outboxId,
@@ -411,18 +409,7 @@ export class MessageOutboxDispatcher {
         ...group.map((item, idx) => `${idx + 1}. **${item.title}** — ${item.body}`),
       ].join("\n\n");
       try {
-        const appended = this.options.chatStore.append({
-          sessionId,
-          role: "assistant",
-          content: digestBody,
-          status: "done",
-          now: nowIso,
-        });
-        this.options.chatBus.publish({ event: "chat_message", data: appended });
-        this.options.outboxStore.markSent(
-          group.map((g) => g.outboxId),
-          nowIso,
-        );
+        this.deliver(group, sessionId, digestBody, nowIso);
         delivered += group.length;
         coalescedDigests += 1;
         for (const item of group) {

@@ -1,6 +1,6 @@
 import type { Database } from "../store/database.js";
 import type { EventInboxStore } from "./event-inbox.js";
-import { newId, toIso } from "../util.js";
+import { newId, sha256Hex, toIso } from "../util.js";
 
 export type TimerKind = "followup" | "schedule";
 export type TimerStatus = "active" | "done" | "cancelled";
@@ -26,6 +26,7 @@ export interface TimerRecord {
 }
 
 export interface CreateTimerInput {
+  idempotencyKey?: string;
   kind: TimerKind;
   name: string;
   prompt: string;
@@ -224,6 +225,9 @@ export class TimerStore {
   constructor(private readonly db: Database) {}
 
   create(input: CreateTimerInput): TimerRecord {
+    const timerId = input.idempotencyKey ? `tmr-${sha256Hex(Buffer.from(input.idempotencyKey))}` : `tmr-${newId()}`;
+    const existing = this.get(timerId);
+    if (existing) return existing;
     const nowDate = input.now ? new Date(input.now) : new Date();
     const nowIso = toIso(nowDate);
     const name = input.name.trim();
@@ -264,7 +268,6 @@ export class TimerStore {
       }
     }
 
-    const timerId = `tmr-${newId()}`;
     const enabled = input.enabled === false ? 0 : 1;
     this.db
       .prepare(

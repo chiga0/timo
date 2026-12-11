@@ -150,7 +150,7 @@ export function Sidebar(props: {
           <div className="nav-list sidebar-inbox-list">
             {props.inbox.map((item) => {
               const linked = taskById.get(item.taskId);
-              const badge = item.decisionKey === "decision_required" ? "需批准" : "已阻塞";
+              const badge = item.decisionKey === "decision_required" ? "需决定" : "已阻塞";
               const dotClass = item.decisionKey === "task_blocked_final" ? "dot dot-error" : "dot dot-warning";
               return (
                 <button
@@ -164,7 +164,7 @@ export function Sidebar(props: {
                     <span className="t">{linked?.title || item.title}</span>
                     <span className="inbox-tag" style={{ marginLeft: "auto", flexShrink: 0 }}>{badge}</span>
                   </span>
-                  <span className="s inbox-summary">{item.summary}</span>
+                  <span className="s inbox-summary">{linked?.progress?.next ?? "请查看详情后决定下一步"}</span>
                 </button>
               );
             })}

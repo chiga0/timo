@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { closeSync, openSync, writeSync } from "node:fs";
 import { constants } from "node:fs";
 import type { ServiceConfig, T3RuntimeConfig } from "../config.js";
-import { defaultConfig } from "../config.js";
+import { defaultConfig, resolveHttpPort } from "../config.js";
 import { ensureHome, resolveHome } from "../home.js";
 import { loadPolicyFile, resolveT3Config, SettingsStore } from "../settings.js";
 import { TaskService } from "./task-service.js";
@@ -54,6 +54,7 @@ import { registerApi } from "../http/routes.js";
  */
 export async function serve(): Promise<void> {
   const env = process.env;
+  const httpPort = resolveHttpPort(env);
   const home = resolveHome(env);
   ensureHome(home);
   const config: ServiceConfig = defaultConfig(env, home);
@@ -239,6 +240,18 @@ export async function serve(): Promise<void> {
       interruptActive: (id) => runner.interruptTask(id),
     });
   };
+  const retryTask = async (taskId: string, input: { executorId?: string; model?: string }) => {
+    service.assertRetryAllowed(taskId);
+    const view = store.view(taskId)!;
+    if (workspaces.load(taskId, view.execution?.generation ?? 1)) {
+      const result = await handoffTask(taskId, {
+        executorId: input.executorId ?? view.task.executorId ?? "qwen-code", model: input.model,
+        reason: "按用户要求保留已有成果继续尝试",
+      });
+      return { taskId, status: "waiting", generation: result.toGeneration };
+    }
+    return service.retryTask(taskId, input);
+  };
   registerChiefTools(mcpGateway, {
     capabilities,
     service,
@@ -254,6 +267,7 @@ export async function serve(): Promise<void> {
     timerStore,
     messageOutbox,
     handoff: handoffTask,
+    retry: retryTask,
   });
   log(`chief-of-staff mcp tools mounted: ${mcpGateway.listChiefToolNames().join(", ")}`);
 
@@ -291,6 +305,7 @@ export async function serve(): Promise<void> {
       input: { resolution: "confirmed_exists" | "confirmed_absent"; mrId?: string; url?: string; headSha?: string; reason?: string },
     ) => resolveMrOperation(operationId, input, { store, service }),
     handoff: handoffTask,
+    retry: retryTask,
   };
 
   const router = new Router();
@@ -301,8 +316,7 @@ export async function serve(): Promise<void> {
     listeners.push(await startListener({ router, target: { socketPath: config.socketPath }, onError: (error) => log(`unix socket: ${String(error)}`) }));
     log(`listening on unix socket ${config.socketPath}`);
 
-    const httpPort = Number(env.TIMO_HTTP_PORT);
-    if (Number.isInteger(httpPort) && httpPort > 0) {
+    if (httpPort > 0) {
       const token = env.TIMO_SESSION_TOKEN?.trim() || newSessionToken();
       const webDir = resolveWebDir(home);
       const webRouter = new Router();

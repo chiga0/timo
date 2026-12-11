@@ -8,6 +8,8 @@
 
 遵循 **“单进程轻底座、零额外重依赖、事件驱动 + SQLite 账本、极简黑白 Web”** 原则：
 
+当前面向可信仓库的单用户本地运行。原生 CLI 的文件/网络访问权限由其 Runtime 与操作系统控制；工作目录隔离、MCP 门禁和环境过滤不构成完整宿主沙箱。
+
 | 层 | 采用方案 | 说明 |
 | --- | --- | --- |
 | **运行时与语言** | Node.js >= 24、TypeScript 严格模式、ESM | 直接使用 Node 24 内置 `node:sqlite` 与 `node:test`，零原生 C++ 编译依赖。 |
@@ -104,7 +106,30 @@ sequenceDiagram
    - 任务交付前由 `VerificationPipeline` 在干净检出目录按约定步骤独立取证（`command_check`、`platform_mr`、`log_citation`、`human_signoff`）。任一仓库出现新提交即自动令旧证据失效。
 3. **本地文件权限与凭据隔离**
    - `~/.timo` 与 `~/.timo/memory/` 目录权限 `0700`；SQLite、Unix Socket、锁文件、凭据文件、记忆文件与二进制制品权限 `0600`。
-   - `~/.timo/blobs/` 严格按原始 `Uint8Array` 读写；业务凭据仅由本地 Capability MCP Gateway 持有，Worker 子进程环境变量强制剥离敏感 Token。
+   - 二进制制品按原始 `Uint8Array` 读写；受管凭据由 Capability MCP Gateway 持有，Worker 环境剥离已识别的业务 Token。验收命令使用最小环境与临时 HOME，不继承业务 Token、SSH Agent、Node 注入选项或全局 Git 配置。
 4. **不可信输入防注入与路径防逃逸**
-   - 后台 Worker 与外部 Webhook 触发的 `ProactiveEventRunner` 对个人记忆强制只读；`timo_read_knowledge` 使用 `realpathSync` 校验规范路径并有界读取，拦截软链接目录逃逸。
-   - `POST /api/webhooks/:source` 使用原始请求字节流执行 Fail-Closed HMAC-SHA256 验签。
+   - 后台 Worker 与外部 Webhook 触发的运行不能通过受管工具修改个人记忆；本机原生工具仍须信任。`timo_read_knowledge` 使用 `realpathSync` 校验规范路径并有界读取。
+   - 配置 Webhook 密钥后，`POST /api/webhooks/:source` 使用原始请求字节进行 HMAC-SHA256 验签，缺失配置值时拒绝请求；该路由仍受本机控制面认证保护。
+
+## 5. 恢复合同与执行环境边界
+
+- `task-recovery.ts` 定义持久验收快照与恢复失败收口，`task-progress.ts` 将持久任务事实映射为用户进展，`verify/command.ts` 统一验收环境与进程生命周期。它们均不实现 Agent Loop。
+- 原生后台运行的内存会话不能作为跨进程恢复依据。重启先撤权，再把当前 HEAD、未提交修改和未跟踪文件复制到新执行代次。旧代次的迟到事件不得覆盖当前状态。不能恢复时显示一次阻塞，保留原目录。
+- 进入 `verifying` 前原子保存 `{runId, generation, briefVersion, repos, plan, assistantText}`。恢复直接验证冻结 SHA；结果必须匹配代次和约定版本，终态任务拒绝迟到完成回调。验收进程支持停止与 TERM→KILL 收口。
+- 同一持久输入的任务派发、定时器和通知使用稳定幂等键。通知正文与投递回执同事务落盘，避免崩溃重复汇报。事件失败有退避，重试耗尽的后台跟进产生一次可见通知。
+
+### 执行器与 Provider
+
+现有 Runtime 的模型 Provider 由对应 CLI 配置与认证，Timo 负责探测和选择。新增 Runtime 应实现 `ExecutionAdapter` 并验证流式输出、失败、取消、续接及受管工具支持；不能仅凭二进制存在宣称模型调用可用。
+
+### 云端 Worker / 沙箱（尚未实现）
+
+本机绝对 `cwd`、回环 MCP 地址和依赖软链接不能直接用于云端。后续接入需在现有 Adapter 合同之外提供：
+
+1. 执行环境与能力声明，区分本机、远程节点、沙箱以及其文件/网络权限。
+2. 持久远端运行引用及幂等启动、查询、取消、续接，断网后不能盲重发。
+3. 精确 Git SHA / 快照上传、结果制品清单与摘要核验，避免依赖本机共享路径。
+4. 短期受限的远端工具身份、撤权与传输认证，不开放本机管理 API 到公网。
+5. 独立验收环境和任务总预算，覆盖远端资源、会诊、重试与退出清理。
+
+云端能力只有在真实环境通过断网恢复、旧运行撤权、制品一致性和独立验收后才可标为可用。当前界面不提供未实现的云端选项。

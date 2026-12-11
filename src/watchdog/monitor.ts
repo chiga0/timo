@@ -30,10 +30,10 @@ export interface WatchdogThresholds {
 
 export const DEFAULT_THRESHOLDS: WatchdogThresholds = {
   stallThresholdMs: 12 * 60 * 1000,
-  softDeadlineMs: 0,
+  softDeadlineMs: 30 * 60 * 1000,
   maxSameFailure: 3,
   cooldownMs: 5 * 60 * 1000,
-  maxChangedFiles: 0,
+  maxChangedFiles: 200,
   allowedPathPrefixes: [],
 };
 

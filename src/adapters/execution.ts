@@ -66,6 +66,7 @@ const SECRET_ENV_PATTERNS: ReadonlyArray<RegExp> = [
   /^GITLAB_TOKEN$/i,
   /^ENTERPRISE_GIT_TOKEN$/i,
   /^TIMO_SESSION_TOKEN$/i,
+  /^TIMO_T3_TOKEN$/i,
   /^TIMO_PLATFORM_/i,
   /^TIMO_SECRET_/i,
   /^PROD_/i,

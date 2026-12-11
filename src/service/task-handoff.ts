@@ -62,12 +62,19 @@ export async function executeHandoffTask(
   const fromExecutor = view.task.executorId ?? view.execution?.providerInstanceId ?? "unknown";
   const now = toIso(getNow());
 
+  if (store.getEvidence<number>(taskId, "handoffFromGeneration") === fromGeneration) {
+    throw errors.conflict("task_active", "该任务正在交接，请等待当前交接完成");
+  }
+  store.setEvidence(taskId, "handoffFromGeneration", fromGeneration, now);
+
   input.mcpGateway?.revoke(taskId, fromGeneration);
   if (input.interruptActive) {
     await input.interruptActive(taskId);
   }
 
-  const snapshot = input.workspaces.handoff(taskId, fromGeneration, toGeneration);
+  let snapshot;
+  try { snapshot = input.workspaces.handoff(taskId, fromGeneration, toGeneration); }
+  catch (error) { store.setEvidence(taskId, "handoffFromGeneration", null, now); throw error; }
 
   const totalAttemptsLimit = policy.budget.maxAttempts;
   const attemptsUsed = store.getEvidence<number>(taskId, "attemptsUsed") ?? view.runs.length;
@@ -156,7 +163,9 @@ export async function executeHandoffTask(
         model: input.model ?? view.execution?.model ?? "default",
         now,
       });
+      store.setEvidence(taskId, "handoffFromGeneration", null, now);
       store.setRepos(taskId, nextRepos, now);
+      store.setFailure(taskId, null, now);
       store.setEvidence(taskId, `handoffCapsule:g${toGeneration}`, capsule, now);
       store.setEvidence(taskId, "latestHandoffCapsule", serializeHandoffCapsule(capsule), now);
       store.setEvidence(taskId, "attemptsUsed", attemptsUsed, now);

@@ -189,6 +189,7 @@ export interface UnreadResults {
 }
 
 export interface TaskSummary {
+  progress?: { current: string; completed: string; next: string; needsUser: boolean; lastActivityAt: string };
   taskId: string;
   title?: string;
   archivedAt?: string | null;

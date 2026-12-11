@@ -135,6 +135,7 @@ function titleFor(key: DecisionKey, _type: EventType): string {
 }
 
 function extractSummary(body: Record<string, unknown>, fallback: string): string {
+  if (typeof body.summary === "string" && body.summary.trim()) return body.summary.trim();
   if (typeof body.detail === "string" && body.detail.trim() !== "") return body.detail.trim();
   if (typeof body.reason === "string" && body.reason.trim() !== "") return body.reason.trim();
   if (Array.isArray(body.findings)) {

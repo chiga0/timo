@@ -14,9 +14,11 @@
   <a href="README.md">中文</a> · <strong>English</strong>
 </p>
 
-> **Timo — Your local-first personal task manager for CLI coding agents**
+> **Timo — A local personal assistant that follows through on delegated work**
 
 If you already use Codex, Qwen Code, Pi, or OpenCode across multiple terminal tabs, it is easy to lose track of which agent is doing what—or which working branch just got dirtied.
+
+Development and operations are the first supported scenarios. Available capabilities depend on your configured runtimes, workspaces, knowledge, Skills, connections and permissions. Local runtimes still run as your OS user: worktrees and the managed gateway do not provide a host sandbox. Use trusted repositories and verification commands. Cloud workers are not yet integrated; scheduled follow-ups require the local service to be running.
 
 Timo gives you one clean local workbench for all of them. Chat normally in one place, and when you delegate real work, Timo spins up an isolated `git worktree`, runs your installed CLI agent in the background, verifies the result in a clean checkout, and reports back—interrupting you only when a dangerous action or real blocker needs your call.
 
@@ -100,7 +102,7 @@ npm run build
 
 ```sh
 # Binds to 127.0.0.1 only; generates a random 256-bit token if TIMO_SESSION_TOKEN is unset
-TIMO_HTTP_PORT=8790 npm start
+npm start
 ```
 
 Open the URL printed in your terminal:
@@ -152,7 +154,7 @@ See [.env.example](.env.example) for a complete template (all optional):
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TIMO_HOME` | `~/.timo` | Local data directory (SQLite DB, settings, memory, worktrees, run logs) |
-| `TIMO_HTTP_PORT` | disabled | Loopback TCP port (`127.0.0.1`) serving the Web Workbench & API |
+| `TIMO_HTTP_PORT` | `8790` | Web Workbench & API port on `127.0.0.1`; override the port or set `0` to disable Web and use only the Unix Socket |
 | `TIMO_SESSION_TOKEN` | random 256-bit | Optional fixed loopback token for local development |
 | `TIMO_RUN_DEADLINE_MS` | `120000` | Per-run hard wall-clock deadline in ms (e.g. `600000` for large repos) |
 | `TIMO_MCP_PORT` | random free port | Loopback port for the local Capability MCP Gateway |

@@ -24,6 +24,7 @@ import { DEFAULT_POLICY, describePolicy, type LoadedPolicy, type StandingPolicy 
 import { Inbox, type InboxItem } from "../auth/inbox.js";
 import { ProposalStore, ProposalConflictError, type Proposal, type ProposalChange } from "../auth/proposals.js";
 import { DeferredCallStore, type DeferredCallRecord } from "../auth/deferred.js";
+import { taskProgress, type TaskProgressSummary } from "./task-progress.js";
 import type { EventInboxStore } from "../always-on/event-inbox.js";
 import {
   VerifierRegistry,
@@ -186,6 +187,36 @@ export class TaskService {
 
   close(): void {
     this.db.close();
+  }
+
+  /** 外部回执未确认时，任何模型结论或本地测试通过都不能宣告完成。 */
+  blockUnresolvedEffects(taskId: string): boolean {
+    const unresolved = this.store.listOperations(taskId).filter((op) => op.kind !== "dispatch" && (op.status === "unknown" || op.status === "in_flight"));
+    if (!unresolved.length) return false;
+    const task = this.store.get(taskId);
+    if (!task || isTerminal(task.status) || task.status === "stopping") return true;
+    if (task.waitingReason === "effect_unknown" && this.inboxStore.get(taskId, "task_blocked_final")) return true;
+    const now = toIso(this.now());
+    this.writer.commit({
+      taskId, type: "task_waiting", payload: { waitingReason: "effect_unknown", operations: unresolved.map((op) => op.operationId) },
+      options: { idempotencyKey: `external-unknown:g${this.store.executionFor(taskId)?.generation ?? 1}:${unresolved[0]!.operationId}`, now },
+      project: () => {
+        this.store.setStatus(taskId, "waiting", "effect_unknown", now);
+        this.inboxStore.upsert({ taskId, decisionKey: "task_blocked_final", title: "外部操作结果待核查",
+          summary: "外部操作回执未确认，已暂停自动重发。请先核查平台真实结果，再继续处理。", options: ["核查平台结果", "停止任务"], now });
+      },
+    });
+    return true;
+  }
+
+  resumeAfterEffectResolution(taskId: string): void {
+    const task = this.store.get(taskId);
+    if (!task || task.status !== "waiting" || task.waitingReason !== "effect_unknown" || this.blockUnresolvedEffects(taskId)) return;
+    const now = toIso(this.now());
+    this.writer.commit({ taskId, type: "run_observed", payload: { retry: { externalReconciled: true } },
+      options: { idempotencyKey: `external-resolved:${now}`, now },
+      project: () => { this.store.setStatus(taskId, "running", null, now); this.inboxStore.resolve(taskId, "task_blocked_final", now); },
+    });
   }
 
   /**
@@ -546,13 +577,14 @@ export class TaskService {
   ): { status: string } {
     const view = this.store.view(taskId);
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    if (view.task.status === "stopping" || view.task.status === "stopped") {
+    if (isTerminal(view.task.status) || view.task.status === "stopping") {
       return { status: "ignored_after_stop" };
     }
     const currentGen = view.execution?.generation ?? 1;
     if (expectedGeneration !== undefined && expectedGeneration !== currentGen) {
       return { status: "ignored_stale_generation" };
     }
+    if (this.blockUnresolvedEffects(taskId)) return { status: "blocked_effect_unknown" };
     const now = toIso(this.now());
     const reply = assistantText.trim() || "已完成处理。";
     const seal = {
@@ -584,6 +616,7 @@ export class TaskService {
     const requestText = this.store.latestRequestText(taskId);
     const title = task.titleOverride?.trim() || summarizeTaskTitle(requestText || view.brief.goal, task.kind, task.taskId);
     return {
+      progress: taskProgress(this.store, taskId),
       taskId: task.taskId,
       title,
       archivedAt: task.archivedAt,
@@ -645,12 +678,13 @@ export class TaskService {
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
     // A stopped task keeps its terminal state: a late completion from a revoked
     // execution generation must be recorded as evidence but never win.
-    if (view.task.status === "stopping" || view.task.status === "stopped") {
+    if (isTerminal(view.task.status) || view.task.status === "stopping") {
       const now = toIso(this.now());
       this.store.setEvidence(taskId, "lateCandidate", { candidate, runId: taskRunId, status: view.task.status, observedAt: now }, now);
       this.store.enqueueNotification(taskId, "late_candidate_ignored", { status: view.task.status, runId: taskRunId }, now);
       return { status: "ignored_after_stop", findings: [] };
     }
+    if (this.blockUnresolvedEffects(taskId)) return { status: "blocked_effect_unknown", findings: [] };
     const input = this.artifacts.get(view.task.artifactPath);
     const now = toIso(this.now());
     const outcome = verifyCandidateSync(input, view.task.inputDigest, candidate);
@@ -764,15 +798,19 @@ export class TaskService {
     taskId: string,
     taskRunId: string,
     outcome: PipelineOutcome,
-    options: { finalFailure?: boolean; ciPollDelayMs?: number; expectedGeneration?: number; assistantText?: string } = {},
+    options: { finalFailure?: boolean; ciPollDelayMs?: number; expectedGeneration?: number; expectedBriefVersion?: number; assistantText?: string } = {},
   ): { status: string; findings: VerificationFinding[] } {
     const view = this.store.view(taskId);
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    if (view.task.status === "stopping" || view.task.status === "stopped") {
+    if (isTerminal(view.task.status) || view.task.status === "stopping") {
       const now = toIso(this.now());
       this.store.setEvidence(taskId, "lateCandidate", { outcome, runId: taskRunId, status: view.task.status, observedAt: now }, now);
       return { status: "ignored_after_stop", findings: [] };
     }
+    if (options.expectedBriefVersion !== undefined && options.expectedBriefVersion !== view.briefVersion) {
+      return { status: "ignored_stale_brief", findings: [] };
+    }
+    if (this.blockUnresolvedEffects(taskId)) return { status: "blocked_effect_unknown", findings: [] };
     // Generation fencing: a late verification from a revoked older generation
     // (e.g. g1 after g2 took over) must NEVER overwrite the newer generation.
     if (
@@ -1068,6 +1106,7 @@ export class TaskService {
     waitingReason: string | null;
     inputDigest: string;
     resultSummary: string | null;
+    progress: TaskProgressSummary;
     failureReason: string | null;
     createdAt: string;
     updatedAt: string;
@@ -1090,6 +1129,7 @@ export class TaskService {
         waitingReason: task.waitingReason,
         inputDigest: task.inputDigest,
         resultSummary: assistantText || null,
+        progress: taskProgress(this.store, task.taskId),
         failureReason: task.failureReason,
         createdAt: task.createdAt,
         updatedAt: task.updatedAt,
@@ -1134,6 +1174,7 @@ export class TaskService {
       if (input.archived) {
         this.inboxStore.resolve(taskId, "task_blocked_final", now);
         this.inboxStore.resolve(taskId, "delivery_verified", now);
+        this.inboxStore.resolve(taskId, "decision_required", now);
       }
     }
     this.store.updateTaskMeta(taskId, patch);
@@ -1145,7 +1186,22 @@ export class TaskService {
    * execution generation (`gN -> gN+1`), clearing its blocked inbox card and
    * enqueuing a fresh dispatch job.
    */
+  assertRetryAllowed(taskId: string): void {
+    const task = this.store.get(taskId);
+    if (!task) throw new TaskNotFoundError(`task ${taskId} not found`);
+    if (this.blockUnresolvedEffects(taskId)) throw new TaskConflictError("invalid_state", "请先核查外部操作结果，不能直接重试。");
+    if (task.status === "waiting" && task.waitingReason === "needs_human_decision") {
+      const decision = this.inboxStore.get(taskId, "decision_required");
+      if (decision?.action !== "resolve_watchdog_block") throw new TaskConflictError("invalid_state", "请先处理当前审批或交付确认，不能用重试跳过决定。");
+    }
+    if (task.status === "completed") throw new TaskConflictError("task_terminated", "已完成的任务不能重试，请新建任务。");
+    if (task.status === "running" || task.status === "accepted" || task.status === "verifying" || task.status === "stopping") {
+      throw new TaskConflictError("task_active", "任务仍在运行，请先停止或使用换代理继续。");
+    }
+  }
+
   retryTask(taskId: string, input: { executorId?: string; model?: string } = {}): { taskId: string; status: TaskStatus; generation: number } {
+    this.assertRetryAllowed(taskId);
     const view = this.store.view(taskId);
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
     const status = view.task.status;
@@ -1187,7 +1243,6 @@ export class TaskService {
         this.store.setFailure(taskId, null, now);
         this.store.setStatus(taskId, "accepted", null, now);
         this.store.setOperationStatus(`${taskId}:dispatch`, "pending", { retriedGeneration: nextGen }, now);
-        this.store.setEvidence(taskId, "attemptsUsed", 0, now);
         this.store.setEvidence(taskId, "runStartedAt", null, now);
         this.store.setEvidence(taskId, "recentFailures", [], now);
         this.store.setEvidence(taskId, "changedFiles", [], now);
@@ -1378,6 +1433,7 @@ export class TaskService {
       }>(taskId, "pendingSignoffResult");
 
       if (input.approved && pending) {
+        if (this.blockUnresolvedEffects(taskId)) throw new TaskConflictError("invalid_state", "外部操作结果尚未确认，不能确认交付。");
         const seal = {
           verdict: "verified",
           inputDigest: view.task.inputDigest,
@@ -1591,7 +1647,7 @@ export class TaskService {
     toExecutor: string;
     capsule: HandoffCapsule;
   }> {
-    return executeHandoffTask(
+    const result = await executeHandoffTask(
       {
         store: this.store,
         writer: this.writer,
@@ -1606,6 +1662,9 @@ export class TaskService {
       taskId,
       input,
     );
+    this.inboxStore.resolve(taskId, "task_blocked_final");
+    this.inboxStore.resolve(taskId, "decision_required");
+    return result;
   }
 
   private audit(

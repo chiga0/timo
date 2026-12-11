@@ -490,15 +490,15 @@ function InlineTaskCard(props: {
       <div className="live-task-foot">
         {decision && decision.action && task?.waitingReason === "needs_human_decision" ? (
           <>
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => props.onResolve(decision.action!, true)}>
-              批准并恢复
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => decision.action === "resolve_watchdog_block" ? props.onRetry() : props.onResolve(decision.action!, true)}>
+              {decision.action === "resolve_watchdog_block" ? "再试一次" : decision.action === "verify.human_signoff" ? "确认交付" : "批准并恢复"}
             </button>
-            <button type="button" className="btn btn-outline-muted btn-sm" onClick={() => props.onResolve(decision.action!, false)}>
-              拒绝
+            <button type="button" className="btn btn-outline-muted btn-sm" onClick={() => decision.action === "resolve_watchdog_block" ? props.onStop() : props.onResolve(decision.action!, false)}>
+              {decision.action === "resolve_watchdog_block" ? "停止任务" : "拒绝"}
             </button>
-            <button type="button" className="btn btn-danger btn-sm" onClick={props.onStop}>
+            {decision.action !== "resolve_watchdog_block" && <button type="button" className="btn btn-danger btn-sm" onClick={props.onStop}>
               停止
-            </button>
+            </button>}
           </>
         ) : (
           <>
@@ -534,15 +534,14 @@ function buildLiveLine(
   task: TaskSummary | undefined,
   live: TaskProgressFrame | undefined,
   decision: InboxItem | undefined,
-  blocked: InboxItem | undefined,
+  _blocked: InboxItem | undefined,
 ): string {
   if (!task) return "任务记录已删除或同步中…";
   if (decision && task.waitingReason === "needs_human_decision") {
-    return `等待批准：${decision.action ?? decision.title} — ${decision.summary}`;
+    return task.progress?.current ?? "需要你的决定，请查看详情后选择。";
   }
   if (task.status === "failed") {
-    const raw = blocked?.summary || task.failureReason || live?.summary || "执行未通过，点击「查看详情」排查原因";
-    return raw.length > 140 ? `${raw.slice(0, 139)}…` : raw;
+    return task.progress?.current ?? "自动处理未能完成，请查看详情中的阻塞说明。";
   }
   if (task.status === "completed") {
     return describeTaskOutcome(task);
@@ -553,21 +552,17 @@ function buildLiveLine(
   if (task.status === "verifying") {
     return "代码已提交，正在隔离环境中运行独立验收…";
   }
+  if (task.status === "waiting") return task.progress?.current ?? formatTaskStatus(task.status, task.waitingReason);
   const latest = live?.summary || task.liveSummary;
   if (latest) {
-    return formatProgressText(live?.type || task.liveType || "status", latest);
+    const type = live?.type || task.liveType || "status";
+    if (latest === "已生成结论正文，等待执行器收尾…") return "代理已生成结果，正在收尾；正式结束后继续检查。";
+    if (type === "error" || /会诊|watchdog|handoff/i.test(latest)) return "发现执行异常，Timo 正在尝试恢复。";
+    if (type === "patch") return "正在修改代码，完成后会独立检查结果。";
+    return task.progress?.current ?? (task.kind === "repo_delivery" ? "正在排查问题并检查改动。" : "正在查阅资料并整理分析。");
   }
   const repos = task.repoNames && task.repoNames.length > 0 ? `（工作区：${task.repoNames.join("、")}）` : "";
   return `正在准备执行环境${repos}…`;
-}
-
-function formatProgressText(type: string, summary: string): string {
-  const clean = summary.replace(/\s+/g, " ").trim();
-  const clipped = clean.length > 110 ? `${clean.slice(0, 109)}…` : clean;
-  if (type === "tool_call") return `正在执行 ${clipped}`;
-  if (type === "patch") return `已改动 ${clipped}`;
-  if (type === "error") return `遇到异常：${clipped}`;
-  return clipped;
 }
 
 function statusDot(status: string, pulse = false): string {

@@ -66,6 +66,7 @@ export interface WatchdogTriageDeps {
 }
 
 export class WatchdogTriageEngine {
+  private readonly pending = new Map<string, Promise<TriageAction>>();
   private readonly maxAutoSteers: number;
   private readonly maxAutoHandoffs: number;
   private readonly now: () => Date;
@@ -78,6 +79,15 @@ export class WatchdogTriageEngine {
 
   /** Handles one committed `watchdog_signal` event. */
   async handleSignal(event: TaskEvent): Promise<TriageAction> {
+    // 同任务合并并发异常，避免 stall/loop 同时触发重复交接或重复审批。
+    const existing = this.pending.get(event.taskId);
+    if (existing) return existing;
+    const promise = this.processSignal(event);
+    this.pending.set(event.taskId, promise);
+    try { return await promise; } finally { this.pending.delete(event.taskId); }
+  }
+
+  private async processSignal(event: TaskEvent): Promise<TriageAction> {
     if (event.type !== "watchdog_signal") {
       return { taskId: event.taskId, signalKind: "stall", decision: "ignored", detail: "not a watchdog_signal" };
     }
@@ -85,6 +95,7 @@ export class WatchdogTriageEngine {
     const kind: WatchdogKind = payload.kind ?? "stall";
     const detail = payload.detail ?? "watchdog anomaly";
     const task = this.deps.store.get(event.taskId);
+    const generation = this.deps.store.executionFor(event.taskId)?.generation;
     if (!task || task.status === "completed" || task.status === "failed" || task.status === "stopped" || task.status === "stopping") {
       return { taskId: event.taskId, signalKind: kind, decision: "ignored", detail: "task already terminal" };
     }
@@ -94,11 +105,8 @@ export class WatchdogTriageEngine {
     const handoffCount = this.deps.store.getEvidence<number>(event.taskId, "triageHandoffCount") ?? 0;
     const triedActions = this.deps.store.getEvidence<string[]>(event.taskId, "triageTriedActions") ?? [];
 
-    // Soft warnings (`scope_drift`, `soft_deadline`) never kill or hand off a
-    // working executor: only inject a non-disruptive steer when supported,
-    // otherwise log and let the run finish. Only genuine `stall` / `loop`
-    // anomalies wake Chief-of-Staff triage or interrupt/handoff/park the task.
-    if (kind === "scope_drift" || kind === "soft_deadline") {
+    // 范围预警仅作非破坏性纠偏；无候选超时与停滞/重复失败进入有限恢复。
+    if (kind === "scope_drift") {
       if (this.deps.steer && steerCount < this.maxAutoSteers) {
         const instruction = buildSteerInstruction(kind, detail);
         const result = await this.deps.steer(event.taskId, instruction);
@@ -141,6 +149,10 @@ export class WatchdogTriageEngine {
     }
 
     const diagnosis = chiefDecision?.diagnosis?.trim();
+    const latest = this.deps.store.get(event.taskId);
+    if (!latest || latest.status !== "running" || this.deps.store.executionFor(event.taskId)?.generation !== generation) {
+      return { taskId: event.taskId, signalKind: kind, decision: "ignored", detail: "任务已停止、挂起或由新执行代次接管" };
+    }
 
     // 1. Try in-place steering when Chief recommends steer (or default fallback) and budget allows.
     const wantSteer = !chiefDecision || chiefDecision.action === "steer";

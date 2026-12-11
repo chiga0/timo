@@ -55,6 +55,20 @@ export class ProactiveEventRunner {
       handler: async (batch) => {
         await this.handleBatch(batch);
       },
+      onDeadLetters: (events) => {
+        for (const event of events) {
+          const dedupeKey = `followup-failed:${event.eventId}`;
+          if (!deps.messageOutbox || deps.messageOutbox.hasDedupeKey(dedupeKey)) continue;
+          const payload = event.payload as { name?: string } | null;
+          deps.messageOutbox.enqueue({
+            category: "proactive_update", urgency: "urgent", dedupeKey,
+            targetSessionId: event.sessionId, taskId: event.taskId,
+            title: `${payload?.name || "自动跟进"}未能完成`,
+            body: `已自动尝试 ${event.attempts} 次仍未恢复。请检查代理登录、网络与目标权限，再重新安排跟进。已有后台任务继续保留，可在任务列表查看。`,
+          });
+        }
+        deps.outboxDispatcher?.flush();
+      },
       onError: (error) => {
         deps.log?.(`proactive runner error: ${error instanceof Error ? error.message : String(error)}`);
       },
@@ -127,6 +141,7 @@ export class ProactiveEventRunner {
       model,
       readOnly: hasWebhook,
       proactiveState,
+      idempotencyScope: batch.map((event) => event.eventId).sort().join(":"),
     });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
     const hasNativeMcp = Boolean(chiefToken && adapterDesc?.capabilities?.mcpGateway);

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { runVerificationCommand } from "./command.js";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
@@ -68,6 +68,8 @@ export interface RepoCandidateRef {
 }
 
 export interface VerificationContext {
+  /** 停止任务或关闭服务时中断验收进程。 */
+  signal?: AbortSignal;
   taskId: string;
   briefVersion: number;
   /** For `log_citation` tasks. */
@@ -182,6 +184,7 @@ export class VerifierRegistry {
     let overall: PipelineOutcome["status"] = "accepted";
 
     for (const step of plan.steps) {
+      if (context.signal?.aborted) throw new Error("verification cancelled");
       const handler = this.handlers.get(step.type);
       if (!handler) {
         const outcome: StepOutcome = {
@@ -348,10 +351,10 @@ async function verifyCommandCheck(
       if (targetRepos.length === 1 && !step.combo) runCwd = targetDir;
     }
 
-    const result = await runShellCommand(step.command, runCwd, step.timeoutMs ?? 900_000, {
+    const result = await runVerificationCommand(step.command, runCwd, step.timeoutMs ?? 900_000, {
       TIMO_VERIFY_ROOT: isolatedRoot,
       TIMO_VERIFY_COMMITS: JSON.stringify(boundCommits),
-    });
+    }, context.signal);
 
     const durationMs = Date.now() - startedAt;
     if (result.timedOut) {
@@ -612,54 +615,6 @@ async function verifyPlatformMr(
     verifierVersion: "platform-mr-v1",
     findings: [{ code: "platform_verifier_unconfigured", detail: "no platform MR verifier configured" }],
   };
-}
-
-async function runShellCommand(
-  command: string,
-  cwd: string,
-  timeoutMs: number,
-  extraEnv: Record<string, string>,
-): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    const child = spawn("sh", ["-c", command], {
-      cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    const cap = 16_000;
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      if (stdout.length < cap) stdout = (stdout + chunk).slice(0, cap);
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      if (stderr.length < cap) stderr = (stderr + chunk).slice(0, cap);
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        if (child.pid !== undefined) process.kill(-child.pid, "SIGTERM");
-        else child.kill("SIGTERM");
-      } catch {
-        child.kill("SIGKILL");
-      }
-    }, timeoutMs);
-
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      resolve({ exitCode: 1, stdout, stderr: `${stderr}\n${error.message}`.trim(), timedOut });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ exitCode: code, stdout, stderr, timedOut });
-    });
-  });
 }
 
 /** Formats verification failures into a concise feedback prompt for bounded auto-repair. */

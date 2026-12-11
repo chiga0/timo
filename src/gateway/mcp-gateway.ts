@@ -54,6 +54,8 @@ export interface ProactiveSessionState {
 }
 
 export interface ChiefSession {
+  /** 同一持久事件重试时沿用的派单幂等范围。 */
+  idempotencyScope?: string;
   sessionId?: string;
   executorId?: string;
   model?: string;

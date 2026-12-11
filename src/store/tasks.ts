@@ -317,6 +317,13 @@ export class TaskStore {
     return rows.map((row) => ({ taskId: row.task_id, operationId: row.operation_id, updatedAt: row.updated_at }));
   }
 
+  listRecoverableNativeTasks(): Array<{ taskId: string; status: string; executorId: string }> {
+    const rows = this.db.prepare(
+      "SELECT task_id, status, executor_id FROM tasks WHERE status IN ('running', 'verifying') AND executor_id IS NOT NULL AND executor_id != 't3'",
+    ).all() as Array<{ task_id: string; status: string; executor_id: string }>;
+    return rows.map((row) => ({ taskId: row.task_id, status: row.status, executorId: row.executor_id }));
+  }
+
   setStatus(taskId: string, status: TaskStatus, waitingReason: WaitingReason | null, now: string): void {
     this.db.prepare("UPDATE tasks SET status = ?, waiting_reason = ?, updated_at = ? WHERE task_id = ?").run(status, waitingReason, now, taskId);
   }

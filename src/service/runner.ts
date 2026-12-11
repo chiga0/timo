@@ -24,6 +24,8 @@ import {
   formatRepairFeedback,
   type RepoCandidateRef,
   type VerificationContext,
+  type VerificationPlan,
+  type PipelineOutcome,
 } from "../verify/pipeline.js";
 import type { RepoDeliveryState } from "../config.js";
 import type { SettingsStore } from "../settings.js";
@@ -31,6 +33,7 @@ import type { SkillRegistry } from "../skills/registry.js";
 import type { MemoryStore } from "../memory/store.js";
 import { formatResolvedDeferredCallsBlock, type DeferredCallStore } from "../auth/deferred.js";
 import { buildNativeAdapterPrompt, extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
+import { parkRecoveryFailure, type VerificationCheckpoint } from "./task-recovery.js";
 
 export { extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 
@@ -115,6 +118,7 @@ export class TaskRunner {
   private readonly triage: WatchdogTriageEngine | null;
   /** Currently active live runs driven through `ExecutionAdapter`, keyed by taskId. */
   private readonly liveRuns = new Map<string, { runId: string; executorId: string; generation: number; seq: number }>();
+  private readonly verificationControllers = new Map<string, AbortController>();
 
   constructor(private readonly options: RunnerOptions) {
     this.leaseMs = Math.max(options.pollIntervalMs * 10, 30_000);
@@ -155,6 +159,7 @@ export class TaskRunner {
 
   /** Interrupts an active live run for `taskId` (used during `g1 -> g2` handoff). */
   async interruptTask(taskId: string): Promise<void> {
+    this.verificationControllers.get(taskId)?.abort();
     const live = this.liveRuns.get(taskId);
     if (!live || !this.options.executors?.has(live.executorId)) return;
     try {
@@ -391,6 +396,7 @@ export class TaskRunner {
     this.closed = true;
     this.started = false;
     this.schedulePumpFn = null;
+    for (const controller of this.verificationControllers.values()) controller.abort();
     for (const unsub of this.unsubscribes.splice(0)) unsub();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -423,7 +429,7 @@ export class TaskRunner {
     this.renewActiveLeases(now);
 
     const availableSlots = Math.max(0, this.concurrency - this.active.size);
-    const work = new Map<string, "dispatch" | "reconcile" | "stop" | "poll_ci">();
+    const work = new Map<string, "dispatch" | "reconcile" | "recover_native" | "verify" | "stop" | "poll_ci">();
 
     // Always claim JOB_STOP even when all concurrency slots are busy so stop never stalls.
     const claimKinds = availableSlots > 0 ? [JOB_DISPATCH, JOB_STOP, JOB_POLL_CI] : [JOB_STOP];
@@ -448,6 +454,13 @@ export class TaskRunner {
       } else if (this.isTaskRunnable(task)) {
         if (!work.has(job.taskId) || work.get(job.taskId) === "reconcile") work.set(job.taskId, "dispatch");
       }
+    }
+
+    // 内存中的 active 集合只负责本进程；重启后的原生运行必须先换代隔离。
+    for (const task of this.options.store.listRecoverableNativeTasks()) {
+      if (this.active.has(task.taskId)) continue;
+      if (task.status === "verifying") work.set(task.taskId, "verify");
+      else if (task.status === "running") work.set(task.taskId, "recover_native");
     }
 
     // A stop intent that outlived its job (restart, lease expiry) is still honoured.
@@ -497,7 +510,9 @@ export class TaskRunner {
       this.active.add(taskId);
       let threwError: string | null = null;
       const promise = (
-        mode === "dispatch"
+        mode === "recover_native" ? this.recoverNativeTask(taskId)
+          : mode === "verify" ? this.resumeVerification(taskId)
+          : mode === "dispatch"
           ? this.advance(taskId)
           : mode === "poll_ci"
             ? this.pollExternalCi(taskId)
@@ -549,9 +564,10 @@ export class TaskRunner {
     return status === "accepted" || status === "running" || status === "waiting";
   }
 
-  private isTaskRunnable(task: { status: TaskStatus; waitingReason: WaitingReason | null }): boolean {
+  private isTaskRunnable(task: { status: TaskStatus; waitingReason: WaitingReason | null; executorId?: string | null }): boolean {
     if (task.status === "accepted" || task.status === "running") return true;
     if (task.status !== "waiting") return false;
+    if (task.waitingReason === "effect_unknown" && task.executorId && task.executorId !== "t3") return false;
     // Human-gated, incomplete, budget-exhausted, and external-CI waits must never be auto-dispatched.
     if (task.waitingReason === null) return true;
     return !NON_RUNNABLE_WAIT_REASONS.has(task.waitingReason);
@@ -568,7 +584,7 @@ export class TaskRunner {
     const now = new Date();
     const observations = store.listActiveTasksForWatchdog().map((item) => {
       const lastActivity = store.getEvidence<string>(item.taskId, "lastActivityAt") ?? item.updatedAt;
-      const runStartedAt = store.getEvidence<string>(item.taskId, "runStartedAt") ?? null;
+      const runStartedAt = store.getEvidence<string>(item.taskId, "taskStartedAt") ?? store.getEvidence<string>(item.taskId, "runStartedAt") ?? null;
       const failures = store.getEvidence<string[]>(item.taskId, "recentFailures") ?? [];
       return {
         taskId: item.taskId,
@@ -608,6 +624,7 @@ export class TaskRunner {
    * `timo stop` never leaves a task parked in `stopping` forever.
    */
   private async stopTask(taskId: string): Promise<void> {
+    this.verificationControllers.get(taskId)?.abort();
     const { store, service, t3 } = this.options;
     const task = store.get(taskId);
     if (!task) return;
@@ -668,6 +685,7 @@ export class TaskRunner {
   private async reconcileTask(taskId: string): Promise<void> {
     const { store, t3 } = this.options;
     const task = store.get(taskId);
+    if (task?.executorId && task.executorId !== "t3") return;
     if (!task || !task.threadId || !task.runId) return;
     if (!t3) return;
     const now = () => toIso(new Date());
@@ -814,6 +832,7 @@ export class TaskRunner {
       project: () => {
         store.setStatus(taskId, "running", null, startedIso);
         if (!store.getEvidence<string>(taskId, "runStartedAt")) store.setEvidence(taskId, "runStartedAt", startedIso, startedIso);
+        if (!store.getEvidence<string>(taskId, "taskStartedAt")) store.setEvidence(taskId, "taskStartedAt", startedIso, startedIso);
         store.setEvidence(taskId, "lastActivityAt", startedIso, startedIso);
       },
     });
@@ -961,6 +980,7 @@ export class TaskRunner {
     const { store, service, executors, workspaces, runStreams } = this.options;
     const task = store.get(taskId);
     if (!task || !this.isTaskRunnable(task)) return;
+    if (service.blockUnresolvedEffects(taskId)) return;
     const now = () => toIso(new Date());
     const executorId = task.executorId ?? "pi";
 
@@ -1051,8 +1071,10 @@ export class TaskRunner {
       options: { idempotencyKey: `dispatch:${operation.operationId}:g${generation}`, now: startedIso },
       project: () => {
         store.setStatus(taskId, "running", null, startedIso);
+        store.setEvidence(taskId, "executionPhase", "working", startedIso);
         store.setOperationStatus(operation.operationId, "in_flight", { executorId, generation }, startedIso);
         if (!store.getEvidence<string>(taskId, "runStartedAt")) store.setEvidence(taskId, "runStartedAt", startedIso, startedIso);
+        if (!store.getEvidence<string>(taskId, "taskStartedAt")) store.setEvidence(taskId, "taskStartedAt", startedIso, startedIso);
         store.setEvidence(taskId, "lastActivityAt", startedIso, startedIso);
       },
     });
@@ -1066,7 +1088,7 @@ export class TaskRunner {
       this.commitFailure(taskId, { reason: "budget_exhausted", detail: `task exhausted total attempt budget (${maxAttempts})` });
       return;
     }
-    const maxRounds = task.kind === "repo_delivery" ? Math.min(Math.max(0, task.maxRepairRounds), remainingBudget - 1) : 0;
+    const maxRounds = Math.min(task.kind === "repo_delivery" ? Math.max(0, task.maxRepairRounds) : 1, remainingBudget - 1);
     // Provision an isolated per-task scratch TMPDIR for read-only review tasks so temporary
     // MR clones/worktrees are deterministically cleaned up when the run settles.
     let reviewTmpDir: string | undefined;
@@ -1084,6 +1106,7 @@ export class TaskRunner {
 
     try {
     for (let round = 0; round <= maxRounds; round++) {
+      if (this.closed) return;
       const latestTask = store.get(taskId);
       if (!latestTask || isTerminal(latestTask.status) || latestTask.status === "stopping") return;
       if (latestTask.status === "waiting" && latestTask.waitingReason === "needs_human_decision") return;
@@ -1110,11 +1133,18 @@ export class TaskRunner {
       this.liveRuns.set(taskId, liveState);
 
       const handleEvent = (event: RunStreamEvent) => {
+        if (store.executionFor(taskId)?.generation !== generation || isTerminal(store.get(taskId)?.status ?? "failed")) return;
+        if (store.getEvidence<number>(taskId, "handoffFromGeneration") === generation) return;
         liveState.seq = Math.max(liveState.seq, event.seq);
         // Live telemetry goes ONLY to RunStreamStore (.ndjson + Live SSE),
         // never to `task_events` or `inbox_items`.
         runStreams?.append(event);
         const eventIso = toIso(new Date(event.at));
+        if (event.type === "status" && event.summary === "已生成结论正文，等待执行器收尾…") {
+          store.setEvidence(taskId, "executionPhase", "settling", eventIso);
+        } else if (event.type === "tool_call" || event.type === "patch") {
+          store.setEvidence(taskId, "executionPhase", "working", eventIso);
+        }
         store.setEvidence(taskId, "lastActivityAt", eventIso, eventIso);
         if (event.type === "error") {
           this.recordFailureFingerprint(taskId, event.summary.slice(0, 120), eventIso);
@@ -1168,6 +1198,8 @@ export class TaskRunner {
       } finally {
         this.liveRuns.delete(taskId);
       }
+      // 关闭服务只是中断当前进程；保留持久运行状态供下次换代恢复，不能在关机过程中再派新轮。
+      if (this.closed) return;
 
       if (!markedDeferredResumed && approvedCallIds.length > 0) {
         this.options.deferredCalls?.markResumed(approvedCallIds);
@@ -1186,7 +1218,9 @@ export class TaskRunner {
       });
 
       const currentAfter = store.get(taskId);
+      if (store.getEvidence<number>(taskId, "handoffFromGeneration") === generation) return;
       if (!currentAfter || isTerminal(currentAfter.status) || currentAfter.status === "stopping") return;
+      if (service.blockUnresolvedEffects(taskId)) return;
       if (currentAfter.status === "waiting" && currentAfter.waitingReason === "needs_human_decision") return;
       if (store.executionFor(taskId)?.generation !== generation) return;
 
@@ -1196,6 +1230,7 @@ export class TaskRunner {
           currentPrompt = `${basePrompt}\n\n[Previous execution attempt ${round + 1} failed with status=${spawnResult.status}, exitCode=${spawnResult.exitCode ?? "null"}. Retry carefully.]`;
           continue;
         }
+        if (await this.tryAlternateExecutor(taskId, `执行环境连续失败，自动换代理继续（${spawnResult.status}）`)) return;
         this.commitFailure(taskId, {
           reason: `executor_${spawnResult.status}`,
           detail: `executor ${adapter.id} ended with ${spawnResult.status} (exitCode=${spawnResult.exitCode ?? "null"})`,
@@ -1230,7 +1265,6 @@ export class TaskRunner {
         return { ...repo, headSha: workspaces.headSha(repo.worktreePath) };
       });
       service.updateRepoStates(taskId, refreshedRepos);
-      store.setStatus(taskId, "verifying", null, afterRunIso);
       store.setEvidence(taskId, "hasProgress", true, afterRunIso);
       store.setEvidence(taskId, "lastActivityAt", afterRunIso, afterRunIso);
 
@@ -1244,10 +1278,20 @@ export class TaskRunner {
         branch: repo.branch ?? undefined,
       }));
 
-      const verifiers = this.options.verifiers ?? service.verifiers;
       const plan = currentAfter.verificationPlan ?? { version: "pipeline-v1", steps: [] };
       const view = store.view(taskId);
-      const outcome = await verifiers.run(plan, {
+      const checkpoint: VerificationCheckpoint = {
+        runId, generation, briefVersion: view?.briefVersion ?? 1, repos: candidateRefs, plan, assistantText: spawnResult.output,
+      };
+      this.options.writer.commit({
+        taskId, type: "run_observed", payload: { phase: "verifying" },
+        options: { idempotencyKey: `verifying:${runId}`, now: afterRunIso },
+        project: () => {
+          store.setEvidence(taskId, "verificationCheckpoint", checkpoint, afterRunIso);
+          store.setStatus(taskId, "verifying", null, afterRunIso);
+        },
+      });
+      const outcome = await this.runVerification(taskId, plan, {
         taskId,
         briefVersion: view?.briefVersion ?? 1,
         repos: candidateRefs,
@@ -1255,11 +1299,13 @@ export class TaskRunner {
         workspaces,
         platformVerifier: this.options.platformVerifier,
       });
+      if (!outcome) return;
 
       if (outcome.status === "accepted" || outcome.status === "waiting_external" || outcome.status === "needs_human") {
         service.recordPipelineVerification(taskId, runId, outcome, {
           ciPollDelayMs: this.options.ciPollIntervalMs ?? 2_000,
           expectedGeneration: generation,
+          expectedBriefVersion: checkpoint.briefVersion,
           assistantText: spawnResult.output,
         });
         if (outcome.status === "waiting_external") {
@@ -1272,7 +1318,7 @@ export class TaskRunner {
 
       // Rejected: bounded in-budget auto-repair up to maxRepairRounds.
       const isFinal = round >= maxRounds;
-      service.recordPipelineVerification(taskId, runId, outcome, { finalFailure: isFinal, expectedGeneration: generation });
+      service.recordPipelineVerification(taskId, runId, outcome, { finalFailure: isFinal, expectedGeneration: generation, expectedBriefVersion: checkpoint.briefVersion });
       if (isFinal) return;
 
       store.setStatus(taskId, "running", null, now());
@@ -1291,6 +1337,102 @@ export class TaskRunner {
         }
       }
     }
+  }
+
+  /** 服务重启后不复用可能仍被旧进程写入的目录，也不重置任务预算。 */
+  private async recoverNativeTask(taskId: string, reason = "服务恢复：保留已有成果，在隔离目录继续完成"): Promise<void> {
+    const { store, service, workspaces, mcpGateway } = this.options;
+    const task = store.get(taskId);
+    if (!task || isTerminal(task.status) || task.status === "stopping") return;
+    if (service.blockUnresolvedEffects(taskId)) return;
+    if ((store.getEvidence<number>(taskId, "attemptsUsed") ?? 0) >= service.standingPolicy.budget.maxAttempts) {
+      parkRecoveryFailure(store, this.options.writer, taskId, "已达到任务总尝试上限，停止自动恢复；已有成果已保留。"); return;
+    }
+    if (!workspaces) {
+      parkRecoveryFailure(store, this.options.writer, taskId, "无法隔离旧运行目录；未重新派发，以避免双写。");
+      return;
+    }
+    try {
+      const generation = store.executionFor(taskId)?.generation ?? 1;
+      if (!workspaces.load(taskId, generation)) {
+        // 派发事务可能已落盘，但尚未准备完工作目录。只有零仓任务可安全创建空快照。
+        if (task.repos.length > 0 && task.kind === "repo_delivery") throw new Error("旧工作区快照缺失，需要检查现场");
+        workspaces.prepare(taskId, [], generation);
+      }
+      await service.handoffTask(taskId, {
+        toExecutor: task.executorId!, reason, workspaces, mcpGateway,
+        interruptActive: (id) => this.interruptTask(id),
+      });
+    } catch (error) {
+      parkRecoveryFailure(store, this.options.writer, taskId, error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private async tryAlternateExecutor(taskId: string, reason: string): Promise<boolean> {
+    const { store, workspaces, service } = this.options;
+    const task = store.get(taskId);
+    if (!task || !workspaces || (store.getEvidence<number>(taskId, "failureHandoffCount") ?? 0) >= 1) return false;
+    if ((store.getEvidence<number>(taskId, "attemptsUsed") ?? 0) >= service.standingPolicy.budget.maxAttempts) return false;
+    const alternate = this.options.executors?.snapshot().find((e) => e.available && e.id !== task.executorId && e.id !== "t3");
+    if (!alternate) return false;
+    try {
+      const gen = store.executionFor(taskId)?.generation ?? 1;
+      if (!workspaces.load(taskId, gen)) workspaces.prepare(taskId, [], gen);
+      await service.handoffTask(taskId, {
+        toExecutor: alternate.id, reason, workspaces, mcpGateway: this.options.mcpGateway,
+        interruptActive: (id) => this.interruptTask(id),
+      });
+      store.setEvidence(taskId, "failureHandoffCount", 1, toIso(new Date()));
+      return true;
+    } catch (error) {
+      this.options.log(`automatic recovery ${taskId}: ${String(error)}`);
+      return false;
+    }
+  }
+
+  private async resumeVerification(taskId: string): Promise<void> {
+    const { store, service, workspaces } = this.options;
+    const task = store.get(taskId);
+    if (!task || task.status !== "verifying") return;
+    const checkpoint = store.getEvidence<VerificationCheckpoint>(taskId, "verificationCheckpoint");
+    const generation = store.executionFor(taskId)?.generation ?? 1;
+    const briefVersion = store.view(taskId)?.briefVersion ?? 1;
+    if (!checkpoint || checkpoint.generation !== generation || checkpoint.briefVersion !== briefVersion) {
+      // 旧版本未保存验收快照，回到隔离执行恢复，而不是留在“验收中”。
+      await this.recoverNativeTask(taskId);
+      return;
+    }
+    try {
+      const outcome = await this.runVerification(taskId, checkpoint.plan, {
+        taskId, briefVersion, repos: checkpoint.repos, requireRepoChanges: true, workspaces,
+        platformVerifier: this.options.platformVerifier,
+      });
+      if (!outcome) return;
+      const rejected = outcome.status === "rejected" || outcome.status === "incomplete";
+      service.recordPipelineVerification(taskId, checkpoint.runId, outcome, {
+        expectedGeneration: generation, expectedBriefVersion: briefVersion, assistantText: checkpoint.assistantText,
+        finalFailure: false,
+      });
+      if (rejected && store.get(taskId)?.status === "verifying") {
+        await this.recoverNativeTask(taskId);
+      }
+    } catch (error) {
+      if (!this.closed) {
+        parkRecoveryFailure(store, this.options.writer, taskId, `重新验收失败：${String(error)}`);
+      }
+    }
+  }
+
+  private async runVerification(taskId: string, plan: VerificationPlan, context: VerificationContext): Promise<PipelineOutcome | null> {
+    const controller = new AbortController();
+    this.verificationControllers.set(taskId, controller);
+    try {
+      const result = await (this.options.verifiers ?? this.options.service.verifiers).run(plan, { ...context, signal: controller.signal });
+      return controller.signal.aborted || this.closed ? null : result;
+    } catch (error) {
+      if (controller.signal.aborted || this.closed) return null;
+      throw error;
+    } finally { this.verificationControllers.delete(taskId); }
   }
 
   /**
@@ -1314,21 +1456,32 @@ export class TaskRunner {
       branch: repo.branch ?? undefined,
     }));
 
-    const verifiers = this.options.verifiers ?? service.verifiers;
     const view = store.view(taskId);
-    const outcome = await verifiers.run(task.verificationPlan, {
+    const generation = view?.execution?.generation ?? 1;
+    const outcome = await this.runVerification(taskId, task.verificationPlan, {
       taskId,
       briefVersion: view?.briefVersion ?? 1,
       repos: candidateRefs,
       workspaces,
       platformVerifier: this.options.platformVerifier,
     });
+    if (!outcome || store.executionFor(taskId)?.generation !== generation || store.get(taskId)?.status !== "waiting") return;
+    const evidenceOptions = {
+      expectedGeneration: generation, expectedBriefVersion: view?.briefVersion,
+      assistantText: store.getEvidence<VerificationCheckpoint>(taskId, "verificationCheckpoint")?.assistantText,
+    };
 
     const runId = task.runId ?? `ci-poll-${newId().slice(0, 6)}`;
     if (outcome.status === "accepted") {
-      service.recordPipelineVerification(taskId, runId, outcome);
+      service.recordPipelineVerification(taskId, runId, outcome, evidenceOptions);
     } else if (outcome.status === "rejected") {
-      service.recordPipelineVerification(taskId, runId, outcome, { finalFailure: true });
+      const repairs = store.getEvidence<number>(taskId, "ciRepairCount") ?? 0;
+      const canRepair = repairs < task.maxRepairRounds;
+      service.recordPipelineVerification(taskId, runId, outcome, { ...evidenceOptions, finalFailure: !canRepair });
+      if (canRepair) {
+        store.setEvidence(taskId, "ciRepairCount", repairs + 1, toIso(new Date()));
+        await this.recoverNativeTask(taskId, "外部检查失败：已保留失败依据，自动修复后重新验收");
+      }
     } else if (outcome.status === "waiting_external") {
       // Keep waiting without consuming model tokens; schedule next poll.
       const delay = this.options.ciPollIntervalMs ?? 2_000;
@@ -1519,7 +1672,10 @@ export class TaskRunner {
         (job.kind === JOB_STOP && task.status === "stopping");
       if (needsRetry) {
         const reason = threwError ?? task.waitingReason ?? `still_${task.status}`;
-        this.options.writer.outbox.retry(job.jobId, reason, this.backoffMs(taskId, policy), now);
+        const retry = this.options.writer.outbox.retry(job.jobId, reason, this.backoffMs(taskId, policy), now);
+        if (retry.status === "dead" && task.status !== "stopping") {
+          parkRecoveryFailure(this.options.store, this.options.writer, taskId, `自动重试已达上限：${reason}`);
+        }
       } else {
         this.options.writer.outbox.complete(job.jobId, now);
       }

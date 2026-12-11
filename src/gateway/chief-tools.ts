@@ -8,7 +8,7 @@ import type { RunStreamStore } from "../workspace/run-stream.js";
 import type { SkillRegistry } from "../skills/registry.js";
 import type { VerificationPlan } from "../verify/pipeline.js";
 import { inspectLocalFolder, resolveValidBaseRef } from "../workspace/inspect.js";
-import { newId } from "../util.js";
+import { newId, sha256Hex, stableJson } from "../util.js";
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { MemoryCategory, MemoryStore } from "../memory/store.js";
@@ -18,6 +18,7 @@ import type { MessageOutboxStore, OutboxUrgency } from "../always-on/message-out
 import { redactLogText } from "../platform/adapter.js";
 
 export interface ChiefToolsDeps {
+  retry?: (taskId: string, input: { executorId?: string; model?: string }) => Promise<unknown>;
   service: TaskService;
   capabilities?: CapabilityInventory;
   settingsStore?: SettingsStore;
@@ -436,7 +437,9 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       const created =
         mode === "review"
           ? deps.service.createTask({
-              requestId: `chief-review-${newId()}`,
+              requestId: session.idempotencyScope
+                ? `chief-review-${sha256Hex(Buffer.from(stableJson({ scope: session.idempotencyScope, args })))}`
+                : `chief-review-${newId()}`,
               kind: "review",
               requestText,
               executorId,
@@ -470,7 +473,9 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
                           ],
                   };
               return deps.service.createTask({
-                requestId: `chief-task-${newId()}`,
+                requestId: session.idempotencyScope
+                  ? `chief-task-${sha256Hex(Buffer.from(stableJson({ scope: session.idempotencyScope, args })))}`
+                  : `chief-task-${newId()}`,
                 kind: "repo_delivery",
                 requestText,
                 executorId,
@@ -481,7 +486,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
               });
             })();
 
-      if (deps.chatStore && deps.chatBus) {
+      if (!created.reused && deps.chatStore && deps.chatBus) {
         const card = deps.chatStore.append({
           sessionId: session.sessionId,
           role: "task_card",
@@ -561,7 +566,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       if (!resolvedId) return { isError: true, data: { code: "NOT_FOUND", message: `task ${rawId} not found` } };
       const executorId = typeof args.executorId === "string" && args.executorId.trim() !== "" ? args.executorId.trim() : undefined;
       if (action === "retry") {
-        const res = deps.service.retryTask(resolvedId, { executorId });
+        const res = deps.retry ? await deps.retry(resolvedId, { executorId }) : deps.service.retryTask(resolvedId, { executorId });
         return { data: res };
       }
       if (!executorId) {
@@ -793,6 +798,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           typeof args.intervalMinutes === "number" && args.intervalMinutes > 0 ? Math.round(args.intervalMinutes * 60_000) : undefined;
         try {
           const timer = timers.create({
+            idempotencyKey: session.idempotencyScope ? stableJson({ scope: session.idempotencyScope, args }) : undefined,
             kind,
             name,
             prompt,
@@ -913,7 +919,9 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           taskId: typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : null,
           category: "proactive_update",
           urgency,
-          dedupeKey: typeof args.dedupeKey === "string" ? args.dedupeKey.trim() : null,
+          dedupeKey: session.idempotencyScope
+            ? `event-message:${sha256Hex(Buffer.from(stableJson({ scope: session.idempotencyScope, args })))}`
+            : typeof args.dedupeKey === "string" ? args.dedupeKey.trim() : null,
           title,
           body,
         });

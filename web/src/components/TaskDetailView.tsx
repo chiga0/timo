@@ -14,7 +14,7 @@ import { AgentLogo, agentLabel } from "./AgentIcons.js";
 import { Composer, EMPTY_COMPOSER_DRAFT, type ComposerDraft } from "./Composer.js";
 import { TaskTimeline, type LocalSteerItem } from "./TaskTimeline.js";
 import { ScrollToBottomButton, useAutoScroll } from "./ScrollNav.js";
-import { formatTaskStatus } from "../status.js";
+import { formatTaskStatus, formatWaitingReason, describeBlocker } from "../status.js";
 import { useImeGuard } from "./ime.js";
 
 /**
@@ -276,9 +276,6 @@ export function TaskDetailView(props: {
               <span>{agentLabel(detail.executorId)}</span>
             </span>
           )}
-          <span className="mono muted small" style={{ flexShrink: 0 }}>
-            {detail.taskId.slice(0, 8)}
-          </span>
         </div>
 
         <div className="task-page-bar-actions">
@@ -349,24 +346,25 @@ export function TaskDetailView(props: {
                   <span className="dot dot-warning dot-pulse" />
                   <span>需要你拍板</span>
                 </span>
-                <span className="mono muted small">{decisionAction}</span>
               </header>
               <div className="card-body row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-                <div className="small">{decision.summary}</div>
+                <div className="small">
+                  {decisionAction === "resolve_watchdog_block" ? <>{describeBlocker(decision.summary)}<details><summary>诊断详情</summary><div>{decision.summary}</div></details></> : decision.summary}
+                </div>
                 <div className="row" style={{ gap: 6 }}>
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    onClick={() => props.onResolve(detail.taskId, decisionAction, true)}
+                    onClick={() => decisionAction === "resolve_watchdog_block" ? props.onRetry(detail.taskId) : props.onResolve(detail.taskId, decisionAction, true)}
                   >
-                    批准并恢复
+                    {decisionAction === "resolve_watchdog_block" ? "再试一次" : decisionAction === "verify.human_signoff" ? "确认交付" : "批准并恢复"}
                   </button>
                   <button
                     type="button"
                     className="btn btn-outline-muted btn-sm"
-                    onClick={() => props.onResolve(detail.taskId, decisionAction, false)}
+                    onClick={() => decisionAction === "resolve_watchdog_block" ? props.onStop(detail.taskId) : props.onResolve(detail.taskId, decisionAction, false)}
                   >
-                    拒绝
+                    {decisionAction === "resolve_watchdog_block" ? "停止任务" : "拒绝"}
                   </button>
                 </div>
               </div>
@@ -389,7 +387,7 @@ export function TaskDetailView(props: {
                 </button>
               </header>
               <div className="card-body row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-                <div className="small" style={{ color: "var(--error)" }}>{blocked.summary}</div>
+                <div className="small" style={{ color: "var(--error)" }}>{describeBlocker(blocked.summary)}<details><summary>技术详情</summary><pre style={{ whiteSpace: "pre-wrap" }}>{blocked.summary}</pre></details></div>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => props.onRetry(detail.taskId)}>
                   重新执行
                 </button>
@@ -432,11 +430,12 @@ export function TaskDetailView(props: {
               </header>
               <div className="card-body stack small">
                 <div className="muted">回执丢失，系统已阻止盲目重发。请先向平台核查真实状态：</div>
-                <div className="card-box mono">
+                <details className="card-box mono">
+                  <summary>技术详情</summary>
                   <div>op: {op.operationId}</div>
                   <div>key: {op.operationKey ?? op.clientRequestId}</div>
                   {op.reconciledAt && <div className="muted">上次核查: {new Date(op.reconciledAt).toLocaleTimeString()}</div>}
-                </div>
+                </details>
                 <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                   <button
                     type="button"
@@ -461,6 +460,16 @@ export function TaskDetailView(props: {
           <div className="task-page-grid">
             {/* Primary Left Column: Codex-style Chat Timeline (auto-collapsed tools + Markdown conclusion + Steer) */}
             <div className="task-page-main stack" style={{ gap: 14 }}>
+              {detail.progress && (
+                <section className="card" aria-label="任务进展">
+                  <header className="card-head">{detail.progress.current}</header>
+                  <div className="card-body stack small">
+                    <div>已有进展：{detail.progress.completed}</div>
+                    <div>接下来：{detail.progress.next}</div>
+                    <div className="muted">{detail.progress.needsUser ? "需要你处理" : isTerminal ? "无需操作" : "Timo 正在跟进"} · 最近活动 {formatDateTime(detail.progress.lastActivityAt)}</div>
+                  </div>
+                </section>
+              )}
               <section className="card">
                 <header className="card-head">
                   <span className="row" style={{ gap: 7 }}>
@@ -475,14 +484,14 @@ export function TaskDetailView(props: {
                         value={props.activeRunId ?? ""}
                         onChange={(event) => props.onSelectRun(event.target.value)}
                       >
-                        {props.runIds.map((id) => (
+                        {props.runIds.map((id, index) => (
                           <option key={id} value={id}>
-                            {id}
+                            第 {index + 1} 次执行
                           </option>
                         ))}
                       </select>
                     ) : props.activeRunId ? (
-                      <span className="mono muted small">{props.activeRunId}</span>
+                      <span className="muted small">当前执行</span>
                     ) : null}
                     <div className="seg">
                       <button
@@ -576,7 +585,6 @@ export function TaskDetailView(props: {
               <section className="card">
                 <header className="card-head">
                   <span>概览</span>
-                  <span className="mono muted small">v{detail.briefVersion}</span>
                 </header>
                 <div className="card-body">
                   <dl className="kv">
@@ -587,7 +595,7 @@ export function TaskDetailView(props: {
                     {detail.waitingReason && (
                       <>
                         <dt>等待原因</dt>
-                        <dd>{detail.waitingReason}</dd>
+                        <dd>{formatWaitingReason(detail.waitingReason)}</dd>
                       </>
                     )}
                     <dt>创建</dt>
@@ -616,10 +624,9 @@ export function TaskDetailView(props: {
                           <span className="mono" style={{ fontWeight: 600 }}>{repo.name}</span>
                           {repo.reused && <span className="badge-pill">复用分支</span>}
                           {repo.fallbackReason === "branch_leased" && <span className="badge-pill">并发已隔离</span>}
-                          <span className="muted mono" style={{ marginLeft: "auto", fontSize: 11 }}>
-                            {repo.branch || repo.baseRef}
-                          </span>
                         </div>
+                        <details className="small muted"><summary>分支、版本与本地路径</summary>
+                        <div className="mono" style={{ overflowWrap: "anywhere" }}>{repo.branch || repo.baseRef}</div>
                         <div className="muted mono" style={{ fontSize: 11 }}>
                           {shortSha(repo.baseSha)} → {shortSha(repo.headSha)}
                         </div>
@@ -628,6 +635,7 @@ export function TaskDetailView(props: {
                             {repo.worktreePath}
                           </div>
                         )}
+                        </details>
                         {(repo.mrId || repo.ciStatus) && (
                           <div className="row mono" style={{ fontSize: 11 }}>
                             <span>
@@ -640,7 +648,7 @@ export function TaskDetailView(props: {
                                 repo.mrId ?? "—"
                               )}
                             </span>
-                            <span style={{ marginLeft: "auto" }}>CI: {repo.ciStatus ?? "—"}</span>
+                            <span style={{ marginLeft: "auto" }}>检查：{repo.ciStatus === "passed" ? "已通过" : repo.ciStatus === "failed" ? "未通过" : repo.ciStatus === "pending" ? "等待中" : repo.ciStatus === "stale" ? "需重新检查" : "待核实"}</span>
                           </div>
                         )}
                       </div>
@@ -723,6 +731,11 @@ export function TaskDetailView(props: {
                 </summary>
                 <div className="card-body stack" style={{ gap: 10 }}>
                   <div className="stack small">
+                    <dl className="kv">
+                      <dt>任务编号</dt><dd className="mono">{detail.taskId}</dd>
+                      <dt>约定版本</dt><dd>{detail.briefVersion}</dd>
+                      <dt>等待代码</dt><dd className="mono">{detail.waitingReason ?? "—"}</dd>
+                    </dl>
                     <div className="row">
                       <span className={watchdog ? "dot dot-warning" : "dot dot-success"} />
                       <span>{watchdog ? `看门狗告警：${String((watchdog.payload as Record<string, unknown>).kind ?? "")}` : "看门狗健康"}</span>

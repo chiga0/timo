@@ -101,6 +101,7 @@ export function buildNativeAdapterPrompt(deps: {
     settingsBlock,
     memoryBlock,
     `Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
+    "最终汇报使用用户的语言，先用简短结论说明改了什么、实际检查结果、是否仍有阻塞和是否需要用户操作。不要在正文重复任务编号、执行代次、运行编号、长分支名、完整 SHA 或本机绝对路径；这些技术依据由控制面单独提供。用户明确要求时再给出。不要把中间推理、工具协议或原始报错当成最终结论。",
     `Goal: ${view.brief.goal}`,
     `Must:\n${view.brief.must.map((m) => `- ${m}`).join("\n")}`,
     `Must Not:\n${view.brief.mustNot.map((m) => `- ${m}`).join("\n")}`,

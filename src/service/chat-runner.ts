@@ -556,7 +556,7 @@ export class MainChatRunner {
     const runId = `chat-${messageId.slice(0, 8)}-${newId().slice(0, 6)}`;
     const chatCwd = readOnlyCwd || join(this.deps.home, "chat-cwd", sha256Hex(Buffer.from(sessionId)));
     mkdirSync(chatCwd, { recursive: true, mode: 0o700 });
-    const chiefToken = this.deps.mcpGateway?.issueChiefToken({ sessionId, executorId, model });
+    const chiefToken = this.deps.mcpGateway?.issueChiefToken({ sessionId, executorId, model, idempotencyScope: turn.userMessageId });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
     const hasNativeMcp = Boolean(chiefToken && adapterDesc?.capabilities?.mcpGateway);
     const hasHttpBridge = Boolean(chiefToken && !hasNativeMcp);
@@ -707,7 +707,7 @@ export class MainChatRunner {
       let autoResumed = false;
       const hitTimeout =
         result.status === "timed_out" || /wall-clock budget .* exceeded|--max-wall-time/i.test(firstStructuredError || lastError);
-      if (hitTimeout && adapterDesc?.capabilities?.resume && result.externalId) {
+      if ((hitTimeout || watchdogAbortReason) && adapterDesc?.capabilities?.resume && result.externalId) {
         autoResumed = true;
         this.deps.log?.(`chat turn ${messageId} hit wall-clock budget; auto-resuming session ${result.externalId}`);
         this.deps.chatBus.publish({
@@ -721,6 +721,10 @@ export class MainChatRunner {
         });
         firstStructuredError = "";
         lastError = "";
+        const priorWatchdogReason = watchdogAbortReason;
+        watchdogAbortReason = null;
+        recentErrors.length = 0;
+        errorsSinceProgress = 0;
         const resumeRunId = `${runId}-resume`;
         activeRunId = resumeRunId;
         lastActivityAt = Date.now();
@@ -737,6 +741,7 @@ export class MainChatRunner {
           }
         } catch (resumeErr) {
           lastError = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+          watchdogAbortReason = priorWatchdogReason;
         }
         if (activeTurn.cancelled) return;
       }

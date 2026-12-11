@@ -31,6 +31,7 @@ import { runAlwaysOnEvals } from "../always-on/evals.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 export interface ApiDeps {
+  retry?: (taskId: string, input: { executorId?: string; model?: string }) => Promise<unknown>;
   service: TaskService;
   capabilities?: CapabilityInventory;
   ledger: EventLedger;
@@ -933,15 +934,14 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     return { status: 202, body: { taskId, status: result.status } };
   });
 
-  router.add("POST", "/api/tasks/:id/retry", (context) => {
+  router.add("POST", "/api/tasks/:id/retry", async (context) => {
     const taskId = context.params.id!;
     const body = asRecord(context.body);
-    const result = withMappedErrors(() =>
-      deps.service.retryTask(taskId, {
+    let result;
+    try { result = await (deps.retry ?? ((id, input) => Promise.resolve(deps.service.retryTask(id, input))))(taskId, {
         executorId: optionalString(body.executorId),
         model: optionalString(body.model),
-      }),
-    );
+      }); } catch (error) { throw toRouteError(error); }
     return { status: 202, body: result };
   });
 

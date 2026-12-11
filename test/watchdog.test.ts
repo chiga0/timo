@@ -126,8 +126,8 @@ test("the scan never reports a model call", () => {
 
 test("defaults are conservative and non-disruptive for monorepos", () => {
   assert.ok(DEFAULT_THRESHOLDS.stallThresholdMs >= 10 * 60_000);
-  assert.equal(DEFAULT_THRESHOLDS.maxChangedFiles, 0);
-  assert.equal(DEFAULT_THRESHOLDS.softDeadlineMs, 0);
+  assert.equal(DEFAULT_THRESHOLDS.maxChangedFiles, 200);
+  assert.equal(DEFAULT_THRESHOLDS.softDeadlineMs, 30 * 60_000);
   assert.equal(DEFAULT_THRESHOLDS.maxSameFailure, 3);
   const monitor = new WatchdogMonitor();
   const manyFiles = Array.from({ length: 60 }, (_, i) => `packages/pkg-${i}/index.ts`);

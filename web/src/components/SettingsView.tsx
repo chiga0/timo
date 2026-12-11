@@ -110,6 +110,9 @@ export function SettingsView(props: {
   const [newTimerName, setNewTimerName] = useState("");
   const [newTimerPrompt, setNewTimerPrompt] = useState("");
   const [newTimerSpec, setNewTimerSpec] = useState("0 9 * * 1-5");
+  const [schedulePreset, setSchedulePreset] = useState("weekdays");
+  const [scheduleTime, setScheduleTime] = useState("09:00");
+  const [scheduleDay, setScheduleDay] = useState("1");
   const [alwaysOnBusy, setAlwaysOnBusy] = useState(false);
 
   const DEFAULT_NOTIFICATIONS = {
@@ -383,7 +386,7 @@ export function SettingsView(props: {
       items: [
         ["capabilities", "当前能力"],
         ["assistant", "主助手与代理"],
-        ["always_on", "记忆与定时"],
+        ["always_on", "偏好与自动跟进"],
         ["folders", `工作区 (${folders.length})`],
         ["skills", `Skills (${skills.filter((s) => s.enabled).length}/${skills.length})`],
         ["connections", "平台与凭证"],
@@ -442,8 +445,8 @@ export function SettingsView(props: {
           {section === "assistant" && (
             <>
               <header className="settings-head">
-                <h2>主助手与执行器</h2>
-                <p className="muted">设置默认代理、各代理的默认模型覆写，以及派发任务时统一附带的团队规范与自定义提示词。</p>
+                <h2>助理设置</h2>
+                <p className="muted">选择本机已安装并登录的代理。模型可以沿用代理默认设置；需要时再展开调整。</p>
               </header>
 
               <section className="card">
@@ -468,6 +471,7 @@ export function SettingsView(props: {
                     </div>
                   </div>
 
+                  <details className="card-box"><summary>模型与服务商（可选）</summary>
                   {(() => {
                     const activeId = draft.assistant.defaultExecutor;
                     const catalog = props.executorProviders[activeId];
@@ -594,6 +598,7 @@ export function SettingsView(props: {
                     </div>
                   </div>
 
+                  </details>
                   <label className="field" style={{ maxWidth: 220 }}>
                     <span className="field-label">验收失败自动修复轮次</span>
                     <input
@@ -612,7 +617,7 @@ export function SettingsView(props: {
                   </label>
 
                   <label className="field">
-                    <span className="field-label">全局助理偏好（System Prompt）</span>
+                    <span className="field-label">对话与工作要求</span>
                     <textarea
                       className="textarea"
                       rows={5}
@@ -639,7 +644,7 @@ export function SettingsView(props: {
               <header className="settings-head">
                 <h2>工作区</h2>
                 <p className="muted">
-                  工作区内所有目录地位平等、无主从之分——每个目录都可能被修改或查阅。你可以手动加入、让 Timo 扫描父目录自动发现，或通过下方目录规则让 Timo 按需自主纳入并全权托管 Worktree。
+                  添加希望 Timo 查阅或处理的目录。仓库交付会使用独立工作目录，资料分析按只读要求执行；本机代理的实际权限由它自身和操作系统控制。
                 </p>
               </header>
 
@@ -1632,15 +1637,15 @@ export function SettingsView(props: {
           {section === "always_on" && (
             <>
               <header className="settings-head">
-                <h2>记忆与定时（Always-On）</h2>
+                <h2>偏好与自动跟进</h2>
                 <p className="muted">
-                  分层持久记忆、定时/跟进唤醒、免打扰时段与外发节流配置。后台主动运行默认保持安静，仅在有新进展时通过 Outbox 汇报。
+                  告诉 Timo 你的偏好，安排稍后或定期跟进。有结果时汇报，遇到需要你决定的事情再提醒。定期跟进需要本机服务保持运行，休眠期间不会执行。
                 </p>
               </header>
 
               <section className="card">
                 <header className="card-head row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-                  <span>行为准则记忆（instructions.md）</span>
+                  <span>我的偏好</span>
                   <div className="row" style={{ gap: 8 }}>
                     <button
                       type="button"
@@ -1654,7 +1659,7 @@ export function SettingsView(props: {
                         })
                       }
                     >
-                      整理记忆（Dreaming）
+                      整理已保存的偏好
                     </button>
                     <button
                       type="button"
@@ -1678,7 +1683,7 @@ export function SettingsView(props: {
                 </header>
                 <div className="card-body stack">
                   <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-                    每次对话与主动唤醒常驻加载（上限 4KB，对后台 Worker 强制只读防注入）。
+                    保存的偏好会用于后续对话和自动跟进。工作任务不能通过受管工具修改这些偏好。
                   </p>
                   <textarea
                     className="textarea"
@@ -1694,8 +1699,7 @@ export function SettingsView(props: {
                         <div key={entry.memoryKey} className="card-box row" style={{ justifyContent: "space-between", alignItems: "center" }}>
                           <div style={{ minWidth: 0 }}>
                             <div>
-                              <span className="mono">{entry.memoryKey}</span>{" "}
-                              <span className="muted">· {entry.title}</span>
+                              <span>{entry.title}</span>
                             </div>
                             {entry.summary && <div className="muted" style={{ fontSize: 12 }}>{entry.summary}</div>}
                           </div>
@@ -1722,10 +1726,10 @@ export function SettingsView(props: {
               </section>
 
               <section className="card">
-                <header className="card-head">定时与跟进（Timers）</header>
+                <header className="card-head">自动跟进</header>
                 <div className="card-body stack">
                   <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-                    支持一次性 Follow-up 闹钟与 5 字段 Cron 周期巡检，到期后写入 Event Inbox。
+                    选择什么时候跟进，以及希望 Timo 检查什么。时间按运行服务的电脑时区计算。
                   </p>
                   <div className="form-grid2">
                     <div className="stack" style={{ gap: 4 }}>
@@ -1739,12 +1743,12 @@ export function SettingsView(props: {
                           setNewTimerSpec(nextKind === "schedule" ? "0 9 * * 1-5" : "60");
                         }}
                       >
-                        <option value="schedule">周期巡检（Schedule）</option>
-                        <option value="followup">一次跟进（Follow-up）</option>
+                        <option value="schedule">定期跟进</option>
+                        <option value="followup">稍后跟进一次</option>
                       </select>
                     </div>
                     <div className="stack" style={{ gap: 4 }}>
-                      <span className="field-label">定时器名称</span>
+                      <span className="field-label">跟进事项</span>
                       <input
                         className="input"
                         placeholder="如：每日 CI 晨报"
@@ -1753,19 +1757,26 @@ export function SettingsView(props: {
                       />
                     </div>
                     <div className="stack" style={{ gap: 4 }}>
-                      <span className="field-label">{newTimerKind === "schedule" ? "Cron 表达式" : "延迟分钟数"}</span>
-                      <input
+                      {newTimerKind === "schedule" && <>
+                        <label className="field-label" htmlFor="followup-frequency">频率</label>
+                        <select id="followup-frequency" className="input" value={schedulePreset} onChange={(e) => setSchedulePreset(e.target.value)}>
+                          <option value="daily">每天</option><option value="weekdays">周一至周五</option><option value="weekly">每周</option><option value="advanced">自定义（高级）</option>
+                        </select>
+                        {schedulePreset !== "advanced" && <label>时间<input className="input" aria-label="跟进时间" type="time" value={scheduleTime} onChange={(e) => setScheduleTime(e.target.value)} /></label>}
+                        {schedulePreset === "weekly" && <label>星期<select className="input" value={scheduleDay} onChange={(e) => setScheduleDay(e.target.value)}>{["日", "一", "二", "三", "四", "五", "六"].map((day, index) => <option key={day} value={index}>星期{day}</option>)}</select></label>}
+                      </>}
+                      {(newTimerKind === "followup" || schedulePreset === "advanced") && <><span className="field-label">{newTimerKind === "schedule" ? "Cron 表达式" : "多少分钟后跟进"}</span><input
                         className="input"
                         placeholder={newTimerKind === "schedule" ? "0 9 * * 1-5" : "60"}
                         value={newTimerSpec}
                         onChange={(e) => setNewTimerSpec(e.target.value)}
-                      />
+                      /></>}
                     </div>
                     <div className="stack" style={{ gap: 4 }}>
-                      <span className="field-label">唤醒执行指令</span>
+                      <span className="field-label">希望 Timo 做什么</span>
                       <input
                         className="input"
-                        placeholder="检查未处理 PR 或输入 __dream__"
+                        placeholder="例如：检查这个仓库的 CI，有失败再告诉我"
                         value={newTimerPrompt}
                         onChange={(e) => setNewTimerPrompt(e.target.value)}
                       />
@@ -1783,11 +1794,15 @@ export function SettingsView(props: {
                             return;
                           }
                           if (newTimerKind === "schedule") {
+                            const [hour, minute] = scheduleTime.split(":").map(Number);
+                            if (schedulePreset !== "advanced" && (!Number.isInteger(hour) || !Number.isInteger(minute) || hour! < 0 || hour! > 23 || minute! < 0 || minute! > 59)) {
+                              setErrorMsg("请选择有效的跟进时间。"); return;
+                            }
                             await api.createTimer({
                               kind: "schedule",
                               name: newTimerName.trim(),
                               prompt: newTimerPrompt.trim(),
-                              cronExpr: newTimerSpec.trim() || "0 9 * * 1-5",
+                              cronExpr: schedulePreset === "advanced" ? newTimerSpec.trim() : `${minute} ${hour} * * ${schedulePreset === "daily" ? "*" : schedulePreset === "weekly" ? scheduleDay : "1-5"}`,
                             });
                           } else {
                             const mins = Number(newTimerSpec);
@@ -1804,17 +1819,17 @@ export function SettingsView(props: {
                           }
                           setNewTimerName("");
                           setNewTimerPrompt("");
-                          setNotice("定时器已创建。");
+                          setNotice("自动跟进已安排。");
                           await refreshAlwaysOn();
                         })
                       }
                     >
-                      添加定时器
+                      安排跟进
                     </button>
                   </div>
 
                   {timers.length === 0 ? (
-                    <div className="muted" style={{ fontSize: 12 }}>暂无定时器。</div>
+                    <div className="muted" style={{ fontSize: 12 }}>尚未安排自动跟进。</div>
                   ) : (
                     <div className="stack" style={{ gap: 8 }}>
                       {timers.map((t) => (
@@ -1823,10 +1838,12 @@ export function SettingsView(props: {
                             <div>
                               <strong>{t.name}</strong>{" "}
                               <span className="mono muted" style={{ fontSize: 12 }}>
-                                [{t.kind} · {t.status}{t.cronExpr ? ` · ${t.cronExpr}` : ""}]
+                                {t.status === "active" ? (t.enabled ? "已安排" : "已暂停") : t.status === "cancelled" ? "已取消" : "已结束"}
                               </span>
                             </div>
                             <div className="muted" style={{ fontSize: 12 }}>{t.prompt}</div>
+                            {t.status === "active" && t.enabled && <div className="muted small">下次跟进：{new Date(t.nextRunAt).toLocaleString()}</div>}
+                            <details className="small muted"><summary>计划详情</summary>{t.cronExpr ?? "仅跟进一次"}</details>
                           </div>
                           <div className="row" style={{ gap: 6 }}>
                             {t.status === "active" && (
@@ -1896,8 +1913,8 @@ export function SettingsView(props: {
 
               <section className="card">
                 <header className="card-head row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-                  <span>免打扰与 Outbox 投递策略</span>
-                  <div className="row" style={{ gap: 8 }}>
+                  <span>通知与免打扰</span>
+                  <details><summary className="small muted">高级诊断</summary><div className="row" style={{ gap: 8 }}>
                     <button
                       type="button"
                       className="btn"
@@ -1925,7 +1942,7 @@ export function SettingsView(props: {
                     >
                       立即投递 ({outboxMsgs.filter((m) => m.status === "pending" || m.status === "deferred_quiet").length})
                     </button>
-                  </div>
+                  </div></details>
                 </header>
                 <div className="card-body stack">
                   <div className="row" style={{ gap: 18, flexWrap: "wrap" }}>

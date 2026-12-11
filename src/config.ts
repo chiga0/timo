@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { T3Config } from "./adapters/t3.js";
 import type { RepoRequest, WorkspaceMode } from "./workspace/manager.js";
 import type { VerificationPlan } from "./verify/pipeline.js";
+import type { TaskProgressSummary } from "./service/task-progress.js";
 
 export interface ServiceConfig {
   home: string;
@@ -69,6 +70,7 @@ export interface RepoDeliveryState {
 }
 
 export interface GetTaskResponse {
+  progress?: TaskProgressSummary;
   taskId: string;
   /** Short human-readable title derived from the task's requestText / brief goal or user override. */
   title?: string;
@@ -122,6 +124,18 @@ export function defaultConfig(env: NodeJS.ProcessEnv, home: string): ServiceConf
     // 0 = no artificial wall-clock kill; live agent runs are supervised by Watchdog + user Stop.
     runDeadlineMs: positiveInt(env.TIMO_RUN_DEADLINE_MS, 0),
   };
+}
+
+/** 默认开启本机 Web；0 显式关闭，非法端口拒绝启动。 */
+export function resolveHttpPort(env: NodeJS.ProcessEnv): number {
+  const raw = env.TIMO_HTTP_PORT?.trim();
+  if (!raw) return 8790;
+  if (!/^\d+$/.test(raw)) throw new Error("TIMO_HTTP_PORT must be an integer from 0 to 65535 (0 disables Web)");
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("TIMO_HTTP_PORT must be an integer from 0 to 65535 (0 disables Web)");
+  }
+  return port;
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {

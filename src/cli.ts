@@ -12,7 +12,7 @@ const EXIT_NOT_FOUND = 3;
 const EXIT_CONFLICT = 4;
 
 const USAGE = `用法：
-  timo serve                          前台启动任务服务（Unix socket，可加 TIMO_HTTP_PORT 开 Web）
+  timo serve                          前台启动任务服务与本机 Web（默认 8790，TIMO_HTTP_PORT=0 关闭 Web）
   timo create --request-id ID --log FILE [--request TEXT]
                                       提交一份 SSE 日志诊断
   timo create --request-id ID --repo PATH[:BASE[:NAME]]... --request TEXT [--branch BRANCH] [--isolated] [--executor ID] [--check CMD]... [--model MODEL] [--max-repair N]

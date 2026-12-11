@@ -177,7 +177,7 @@ export class EventInboxStore {
           .prepare(
             `SELECT e.inbox_key
              FROM event_inbox e
-             WHERE ((e.status = 'pending') OR (e.status = 'processing' AND e.lease_until <= ?))
+             WHERE ((e.status = 'pending' AND (e.lease_until IS NULL OR e.lease_until <= ?)) OR (e.status = 'processing' AND e.lease_until <= ?))
                AND e.attempts < e.max_attempts
                ${typeFilter}
                AND NOT EXISTS (
@@ -189,7 +189,7 @@ export class EventInboxStore {
              ORDER BY e.created_at ASC
              LIMIT 1`,
           )
-          .get(now, ...typeParams, now) as { inbox_key: string } | undefined;
+          .get(now, now, ...typeParams, now) as { inbox_key: string } | undefined;
         if (!candidate) return [];
         targetKey = candidate.inbox_key;
       } else {
@@ -207,13 +207,13 @@ export class EventInboxStore {
         .prepare(
           `SELECT * FROM event_inbox
            WHERE inbox_key = ?
-             AND ((status = 'pending') OR (status = 'processing' AND lease_until <= ?))
+             AND ((status = 'pending' AND (lease_until IS NULL OR lease_until <= ?)) OR (status = 'processing' AND lease_until <= ?))
              AND attempts < max_attempts
              ${typeFilter}
            ORDER BY created_at ASC
            LIMIT ?`,
         )
-        .all(targetKey, now, ...typeParams, limit) as InboxEventRow[];
+        .all(targetKey, now, now, ...typeParams, limit) as InboxEventRow[];
 
       const claimed: InboxEventRecord[] = [];
       for (const row of rows) {
@@ -275,13 +275,16 @@ export class EventInboxStore {
         if (!row) continue;
         if (owner && row.leaseOwner && row.leaseOwner !== owner) continue;
         const status: InboxEventStatus = row.attempts >= row.maxAttempts ? "dead" : "pending";
+        const retryAt = status === "pending"
+          ? toIso(new Date(Date.parse(now) + Math.min(60_000, 1_000 * 2 ** Math.min(row.attempts - 1, 6))))
+          : null;
         this.db
           .prepare(
             `UPDATE event_inbox
-             SET status = ?, lease_until = NULL, lease_owner = NULL, last_error = ?, updated_at = ?
+             SET status = ?, lease_until = ?, lease_owner = NULL, last_error = ?, updated_at = ?
              WHERE event_id = ?`,
           )
-          .run(status, error.slice(0, 500), now, id);
+          .run(status, retryAt, error.slice(0, 500), now, id);
       }
     });
   }
@@ -348,6 +351,7 @@ export class EventInboxStore {
 }
 
 export interface EventInboxWorkerOptions {
+  onDeadLetters?: (events: InboxEventRecord[]) => void;
   store: EventInboxStore;
   eventTypes: string[];
   handler: (batch: InboxEventRecord[]) => Promise<void>;
@@ -413,6 +417,8 @@ export class EventInboxWorker {
     this.pumping = true;
     let processed = 0;
     try {
+      const dead = this.options.store.list({ status: "dead", limit: 100 }).filter((e) => this.options.eventTypes.includes(e.eventType));
+      if (dead.length) this.options.onDeadLetters?.(dead);
       while (this.inflight.size < this.concurrency) {
         const batch = this.options.store.claimBatch({
           owner: this.owner,

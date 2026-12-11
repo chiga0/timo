@@ -88,7 +88,7 @@ export function TaskTimeline(props: {
             <div className="tl-thinking">
               <span className="dot dot-warning dot-pulse" />
               <span className="tl-shimmer">
-                {props.status === "verifying" ? "正在独立环境中运行验收…" : "Thinking…"}
+                {props.status === "verifying" ? "正在独立环境中运行验收…" : "正在处理…"}
               </span>
             </div>
           ) : (
@@ -112,14 +112,12 @@ export function TaskTimeline(props: {
                 return (
                   <div key={block.id} className="tl-error-box">
                     <span className="dot dot-error" style={{ marginTop: 6, flexShrink: 0 }} />
-                    <div className="tl-error-text">{block.text}</div>
+                    <details className="tl-error-text"><summary>执行遇到异常（展开技术详情）</summary><pre style={{ whiteSpace: "pre-wrap" }}>{block.text}</pre></details>
                   </div>
                 );
               }
               return (
-                <div key={block.id} className="tl-prose">
-                  <Markdown content={block.text} />
-                </div>
+                <details key={block.id} className="tl-prose"><summary>分析过程</summary><Markdown content={block.text} /></details>
               );
             })}
           </div>
@@ -175,7 +173,10 @@ export function TaskTimeline(props: {
       {!props.assistantText && props.status === "failed" && props.failureReason && (
         <div className="tl-error-box">
           <span className="dot dot-error" style={{ marginTop: 6, flexShrink: 0 }} />
-          <div className="tl-error-text">{props.failureReason}</div>
+          <div className="tl-error-text">
+            <div>自动处理未能完成。已有成果已保留，请检查阻塞说明后重试或调整目标。</div>
+            <details><summary>技术详情</summary><pre style={{ whiteSpace: "pre-wrap" }}>{props.failureReason}</pre></details>
+          </div>
         </div>
       )}
 
@@ -184,7 +185,7 @@ export function TaskTimeline(props: {
         <div className="tl-thinking">
           <span className="dot dot-warning dot-pulse" />
           <span className="tl-shimmer">
-            {props.status === "verifying" ? "正在独立环境中运行验收…" : "Thinking…"}
+            {props.status === "verifying" ? "正在独立环境中运行验收…" : "正在处理…"}
           </span>
         </div>
       )}
@@ -203,8 +204,7 @@ function WorkGroupBlock(props: {
 
   const steps = props.group.steps;
   const durationSec = Math.max(0, Math.round((props.group.endAt - props.group.startAt) / 1000));
-  const patchCount = steps.filter((s) => s.kind === "patch").length;
-  const label = buildGroupLabel(steps.length, patchCount, durationSec, props.isActive);
+  const label = buildGroupLabel(steps.length, durationSec, props.isActive);
 
   // While actively streaming a long group, show the latest 6 steps cleanly with an expand option.
   const maxCollapsedLive = 6;
@@ -404,15 +404,12 @@ function stepGlyph(kind: ToolStep["kind"]): string {
   return "•";
 }
 
-function buildGroupLabel(stepCount: number, patchCount: number, durationSec: number, isActive: boolean): string {
+function buildGroupLabel(stepCount: number, durationSec: number, isActive: boolean): string {
   const parts: string[] = [];
   if (isActive) {
     parts.push(`正在执行（已完成 ${stepCount} 步）`);
   } else {
     parts.push(`已执行 ${stepCount} 步操作`);
-  }
-  if (patchCount > 0) {
-    parts.push(`改动 ${patchCount} 处`);
   }
   if (durationSec > 0) {
     parts.push(`用时 ${formatDuration(durationSec)}`);

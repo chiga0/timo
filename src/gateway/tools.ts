@@ -384,6 +384,7 @@ export async function reconcileMrOperation(
       );
       deps.service.updateRepoStates(op.taskId, nextRepos);
     }
+    deps.service.resumeAfterEffectResolution(op.taskId);
     return {
       operationId: op.operationId,
       reconciled: true,
@@ -440,6 +441,7 @@ export function resolveMrOperation(
       );
       deps.service.updateRepoStates(op.taskId, nextRepos);
     }
+    deps.service.resumeAfterEffectResolution(op.taskId);
     return { operationId: op.operationId, status: "done", message: `operator confirmed MR ${receipt.mrId} for ${repo}` };
   }
 
@@ -450,6 +452,7 @@ export function resolveMrOperation(
     now,
     now,
   );
+  deps.service.resumeAfterEffectResolution(op.taskId);
   return { operationId: op.operationId, status: "failed", message: `operator confirmed no MR exists for ${repo}; retry is now allowed` };
 }
 

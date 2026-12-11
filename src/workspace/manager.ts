@@ -210,7 +210,7 @@ export class WorkspaceManager {
         const worktreePath = join(targetRoot, repo.name);
         const safeTask = taskId.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 32) || "task";
         const branch = `timo/${safeTask}/g${toGeneration}/${repo.name}`;
-        this.run(["worktree", "add", "-b", branch, worktreePath, baseSha], repo.sourcePath);
+        this.run(["worktree", "add", "-b", branch, worktreePath, headSha], repo.sourcePath);
         this.materializeOverlay(worktreePath, diff, stagedPaths, untracked);
         this.linkIgnoredNodeModules(repo.sourcePath, worktreePath);
         prepared.push({
