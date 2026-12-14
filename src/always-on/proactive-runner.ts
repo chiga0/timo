@@ -218,6 +218,7 @@ export class ProactiveEventRunner {
       const normalizedHash = sha256Hex(Buffer.from(trimmed.replace(/\s+/g, " "))).slice(0, 16);
       const dedupeKey = `${first.inboxKey}:${normalizedHash}`;
       const enqueued = this.deps.messageOutbox.enqueue({
+        timerEventId: isTimer ? first.eventId : undefined,
         targetSessionId,
         taskId: targetTaskId,
         category,

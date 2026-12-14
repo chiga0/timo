@@ -29,6 +29,8 @@ export interface OutboxMessageRecord {
 }
 
 export interface EnqueueOutboxMessageInput {
+  /** Stable identity of an automatic timer report, independent of generated prose. */
+  timerEventId?: string;
   channel?: string;
   targetSessionId?: string | null;
   taskId?: string | null;
@@ -159,6 +161,11 @@ export class MessageOutboxStore {
     const prefs = this.getPrefs();
 
     return this.db.transaction(() => {
+      const outboxId = input.timerEventId ? `out-timer-${input.timerEventId}` : `out-${newId()}`;
+      if (input.timerEventId) {
+        const prior = this.get(outboxId);
+        if (prior) return { message: prior, deduplicated: true, suppressed: prior.status === "sent" || prior.status === "suppressed" };
+      }
       if (dedupeKey) {
         const existing = this.db
           .prepare(
@@ -185,7 +192,6 @@ export class MessageOutboxStore {
         deliverAfter = toIso(new Date(nowDate.getTime() + prefs.digestIntervalMinutes * 60_000));
       }
 
-      const outboxId = `out-${newId()}`;
       this.db
         .prepare(
           `INSERT INTO message_outbox (

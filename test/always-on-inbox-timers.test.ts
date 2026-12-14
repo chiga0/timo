@@ -179,6 +179,7 @@ test("Cron parser, TimerStore/Scheduler (no wake storm), and ProactiveEventRunne
       assert.equal(scheduler.tick(new Date("2026-12-08T12:05:00.000Z")), 1);
       assert.equal(timerStore.get(fu.timerId)?.status, "done");
 
+      let output = "[NO_OP]";
       // ProactiveEventRunner with [NO_OP] stays completely quiet
       const registry = new ExecutorRegistry();
       registry.register({
@@ -187,7 +188,7 @@ test("Cron parser, TimerStore/Scheduler (no wake storm), and ProactiveEventRunne
           return { id: "qwen-code", kind: "cli", available: true, capabilities: {} };
         },
         async spawn(req) {
-          return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "[NO_OP]" };
+          return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output };
         },
         async resume() {
           return { runId: "r", externalId: null, status: "succeeded", exitCode: 0, output: "[NO_OP]" };
@@ -215,6 +216,14 @@ test("Cron parser, TimerStore/Scheduler (no wake storm), and ProactiveEventRunne
       assert.equal(outboxStore.list().length, 0);
       assert.equal(chatStore.list(20).length, 0);
       assert.equal(service.listInbox().length, 0);
+      const event = eventInbox.list({}).find(item => item.inboxKey === "timer:" + sched.timerId)!;
+      output = "CI 已通过";
+      const original = await proactive.handleBatch([event]);
+      output = "所有检查均已通过";
+      const retry = await proactive.handleBatch([event]);
+      assert.equal(original.outcome, "outbox_enqueued");
+      assert.deepEqual(retry, original);
+      assert.equal(outboxStore.list().length, 1);
     } finally {
       service.close();
     }
