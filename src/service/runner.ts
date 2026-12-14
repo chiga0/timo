@@ -280,6 +280,9 @@ export class TaskRunner {
    * it in the run stream without polluting `task_events` or Inbox.
    */
   async steerTask(taskId: string, message: string): Promise<{ accepted: boolean; runId: string | null; reason?: string }> {
+    if (this.options.service.coordinator.isMember(taskId)) {
+      return { accepted: false, runId: null, reason: "协作计划已固定，请在总任务中停止或重新交办。" };
+    }
     const trimmed = message.trim();
     if (trimmed === "") return { accepted: false, runId: null, reason: "steer message cannot be empty" };
     const live = this.liveRuns.get(taskId);
@@ -684,6 +687,11 @@ export class TaskRunner {
       }
     }
     try {
+      if (service.coordinator.children(taskId).some(child => child.status === "stopped" &&
+          !store.getEvidence<{ interrupted: boolean }>(child.taskId, "stopReceipt")?.interrupted)) {
+        interrupted = false;
+        message = "已停止派发，部分子任务未确认退出。";
+      }
       service.markStopped(taskId, { interrupted, message });
     } catch (error) {
       this.options.log(`stop ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1411,7 +1419,7 @@ export class TaskRunner {
         workspaces.prepare(taskId, [], generation);
       }
       await service.handoffTask(taskId, {
-        toExecutor: task.executorId!, reason, workspaces, mcpGateway,
+        recovery: true, toExecutor: task.executorId!, reason, workspaces, mcpGateway,
         interruptActive: (id) => this.interruptTask(id),
       });
     } catch (error) {

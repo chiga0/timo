@@ -211,7 +211,7 @@ export interface TaskSummary {
 
 export interface TaskDetail extends TaskSummary {
   reviewSteps?: Array<{ id: string; taskId: string; executorId: string; requestText: string; dependsOn: string[];
-    status: string; waitingReason: string | null; question?: { id: string; text: string } }>;
+    status: string; waitingReason: string | null; report?: string; question?: { id: string; text: string } }>;
   executionObservation?: { state: string; observedAt: string };
   requestText?: string;
   kind?: "sse_log" | "repo_delivery" | "review" | "assistant_chat";

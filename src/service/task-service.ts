@@ -637,6 +637,7 @@ export class TaskService {
     if (!steps.length) return { progress };
     const reviewSteps = steps.map(step => ({
       ...step, question: this.pendingQuestion(step.taskId),
+      report: details && step.status === "completed" ? this.store.get(step.taskId)?.result?.assistantText : undefined,
     }));
     if (this.store.get(taskId)?.waitingReason === "coordinating") {
       const count = steps.filter(s => s.status === "completed").length;
@@ -1183,6 +1184,7 @@ export class TaskService {
       options: { idempotencyKey: `stopped:g${gen}`, now },
       project: () => {
         this.store.setStatus(taskId, "stopped", null, now);
+        this.store.setEvidence(taskId, "stopReceipt", detail, now);
         this.store.setOperationStatus(`${taskId}:dispatch`, "failed", { reason: "stopped" }, now);
         this.store.enqueueNotification(taskId, "task_stopped", detail, now);
       },
@@ -1750,6 +1752,7 @@ export class TaskService {
   async handoffTask(
     taskId: string,
     input: {
+      recovery?: boolean;
       toExecutor: string;
       model?: string;
       reason?: string;
@@ -1765,7 +1768,9 @@ export class TaskService {
     toExecutor: string;
     capsule: HandoffCapsule;
   }> {
-    if (this.coordinator.children(taskId).length) this.assertStandalone(taskId);
+    const parentId = this.coordinator.parentOf(taskId);
+    if (!input.recovery || !parentId || this.store.get(parentId)?.waitingReason !== "coordinating"
+        || this.store.get(taskId)?.status !== "running") this.assertStandalone(taskId);
     const result = await executeHandoffTask(
       {
         store: this.store,

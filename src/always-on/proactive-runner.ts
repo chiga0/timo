@@ -95,6 +95,7 @@ export class ProactiveEventRunner {
   }
 
   async handleBatch(batch: InboxEventRecord[]): Promise<ProactiveBatchOutcome> {
+    const idempotencyScope = batch.map(event => event.eventId).sort().join(":");
     // A timer may have been queued just before sleep or deferred for retry.
     const now = Date.now();
     batch = batch.filter((event) => {
@@ -147,7 +148,7 @@ export class ProactiveEventRunner {
       model,
       readOnly: hasWebhook,
       proactiveState,
-      idempotencyScope: batch.map((event) => event.eventId).sort().join(":"),
+      idempotencyScope,
     });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
     const hasNativeMcp = Boolean(chiefToken && adapterDesc?.capabilities?.mcpGateway);

@@ -495,13 +495,19 @@ test("missed timers resume once, expire atomically and keep interval cadence aft
       assert.equal(timerStore.get(interval.timerId)?.nextRunAt, new Date(2026, 0, 12, 13, 0).toISOString());
       assert.equal(timerStore.get(interval.timerId)?.runCount, 0);
       assert.equal(timerStore.get(hourly.timerId)?.runCount, 1);
+      const overlapping = timerStore.create({
+        ...base, kind: "schedule", intervalMs: 3_600_000, missedRunPolicy: { strategy: "latest", graceMinutes: 180 },
+      });
+      const queued = timerStore.fireTimer(overlapping.timerId, eventInbox, start)!;
+      const payload = eventInbox.list({}).find(e => e.eventId === queued.eventId)!.payload as { expiresAt: string };
+      assert.equal(Date.parse(payload.expiresAt), start.getTime() + 3_600_000 - 1);
       assert.equal(timerStore.get(legacy.timerId)?.runCount, 1);
-      assert.equal(eventInbox.list({}).length, 2);
+      assert.equal(eventInbox.list({}).length, 3);
       assert.throws(() => timerStore.update(interval.timerId, { missedRunPolicy: { strategy: "latest", graceMinutes: 0 } }));
       assert.deepEqual(timerStore.update(interval.timerId, { missedRunPolicy: { strategy: "latest" } })?.missedRunPolicy,
         { strategy: "latest", graceMinutes: 180 });
       assert.ok(timerStore.fireTimer(interval.timerId, eventInbox, now, { force: true }));
-      assert.equal(eventInbox.list({}).length, 3);
+      assert.equal(eventInbox.list({}).length, 4);
     } finally {
       service.close();
     }

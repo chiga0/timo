@@ -27,6 +27,9 @@ function validate(steps: ReviewStep[], defaultExecutor: string): Required<Review
     if (!step || typeof step.id !== "string" || !/^[a-zA-Z0-9_-]{1,48}$/.test(step.id) || ids.has(step.id)) {
       throw new InvalidInputError("协作步骤编号无效或重复");
     }
+    if (Object.keys(step).some(key => !["id", "requestText", "executorId", "dependsOn"].includes(key))) {
+      throw new InvalidInputError("只读协作不支持嵌套或额外步骤字段");
+    }
     ids.add(step.id);
     if (typeof step.requestText !== "string" || !step.requestText.trim() || step.requestText.length > 4000) {
       throw new InvalidInputError("步骤需要明确的分析目标，最多 4000 字符");
@@ -35,7 +38,7 @@ function validate(steps: ReviewStep[], defaultExecutor: string): Required<Review
     if (typeof executorId !== "string" || !executorId.trim() || executorId.trim() === "t3") {
       throw new InvalidInputError("协作分析需要原生执行器");
     }
-    const deps = step.dependsOn ?? [];
+    const deps = step.dependsOn === undefined ? [] : step.dependsOn;
     if (!Array.isArray(deps) || deps.length >= steps.length || new Set(deps).size !== deps.length) {
       throw new InvalidInputError("协作步骤依赖无效或重复");
     }
@@ -52,7 +55,11 @@ function validate(steps: ReviewStep[], defaultExecutor: string): Required<Review
 
 /** One bounded, read-only graph. Existing review Tasks own all actual executions. */
 export class TaskCoordinator {
-  constructor(private readonly deps: { db: Database; store: TaskStore; writer: TransitionWriter; service: TaskService }) {}
+  constructor(private readonly deps: { db: Database; store: TaskStore; writer: TransitionWriter; service: TaskService; now?: () => Date }) {}
+
+  private now(): string {
+    return (this.deps.now?.() ?? new Date()).toISOString();
+  }
 
   create(request: CreateTaskRequest, steps: ReviewStep[]) {
     const { db, store, service } = this.deps;
@@ -68,7 +75,7 @@ export class TaskCoordinator {
         if (store.getEvidence(parentId, "reviewPlan") !== digest) throw new RequestConflictError("请求编号对应的协作计划不同");
         return parent;
       }
-      const now = new Date().toISOString();
+      const now = this.now();
       store.setEvidence(parentId, "reviewPlan", digest, now);
       this.hold(parentId, now);
       for (const [position, step] of plan.entries()) {
@@ -154,7 +161,7 @@ export class TaskCoordinator {
     const parent = store.get(parentId);
     if (parent?.waitingReason !== "coordinating") return;
     const children = this.children(parentId);
-    const now = new Date().toISOString();
+    const now = this.now();
     const elapsed = Date.parse(now) - Date.parse(parent.createdAt);
     const limit = service.standingPolicy.budget.maxRunMinutes;
     const expired = limit > 0 && elapsed >= limit * 60_000 && children.some(c => !isTerminal(c.status));

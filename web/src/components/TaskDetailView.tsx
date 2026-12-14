@@ -1,3 +1,4 @@
+import { Markdown } from "./Markdown.js";
 import { useEffect, useRef, useState } from "react";
 import type {
   ExecutorDescriptor,
@@ -462,6 +463,7 @@ export function TaskDetailView(props: {
                         <strong>{step.id} · {agentLabel(step.executorId)} · {step.waitingReason === "coordinating" ? "等待前置步骤或空位" : formatTaskStatus(step.status, step.waitingReason)}</strong>
                         <div>{step.requestText}</div>
                         {step.dependsOn.length > 0 && <span className="muted">依据前序报告 · {step.dependsOn.join("、")}</span>}
+                        {step.report && <details><summary>查看分析报告</summary><Markdown content={step.report} /></details>}
                         {step.question && <form key={step.question.id} className="stack" onSubmit={event => {
                           event.preventDefault();
                           const answer = String(new FormData(event.currentTarget).get("answer") ?? "").trim();

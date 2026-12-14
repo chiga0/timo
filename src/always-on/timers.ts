@@ -493,7 +493,11 @@ export class TimerStore {
           ).run(nextStatus, nextRunAt, nowIso, nowIso, timerId);
           return null;
         }
-        expiresAt = toIso(new Date(deadline));
+        // Once another occurrence is due, a queued "latest" event is obsolete,
+        // even when the two entries are consumed in separate batches.
+        const expiry = policy.strategy === "latest" && timer.kind === "schedule"
+          ? Math.min(deadline, Date.parse(nextRunAt) - 1) : deadline;
+        expiresAt = toIso(new Date(expiry));
       }
 
       const nextCount = timer.runCount + 1;

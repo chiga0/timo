@@ -64,6 +64,7 @@ test("review dependencies release once across restart, carry findings, and yield
   assert.equal(children[2]?.waitingReason, "coordinating");
   await h.runner().runOnce();
   assert.deepEqual(new Set(h.calls.map(req => req.taskId)), new Set(children.slice(0, 2).map(c => c.taskId)));
+  assert.match(h.service.getTask(parent.taskId).reviewSteps![0]!.report!, /发现待修复问题/);
   assert.equal(h.service.unreadResults().count, 0);
   h.reopen();
   const runner = h.runner();
@@ -88,6 +89,7 @@ test("cycles and missing dependencies never enqueue work, and rolled-back creati
   for (const dep of ["final", "missing"]) {
     assert.throws(() => h.service.coordinator.create(request, [{ ...steps[0]!, dependsOn: [dep] }, ...steps.slice(1)]), /成环/);
   }
+  assert.throws(() => h.service.createReview(request, [{ ...steps[0], steps }, steps[1]]), /嵌套/);
   assert.throws(() => h.db.transaction(() => {
     h.service.coordinator.create(request, steps);
     assert.equal(h.bus.publishedSeqs.length, 0);
@@ -115,12 +117,19 @@ test("stopping a review survives restart, including held steps and late worker r
   const h = fixture(t);
   const parent = h.service.coordinator.create(request, steps);
   const children = h.service.coordinator.children(parent.taskId);
+  const first = children[0]!.taskId;
+  const now = new Date().toISOString();
+  h.store.setStatus(first, "running", null, now);
+  h.store.setRun(first, "unconfirmed", now);
+  assert.match((await h.runner().steerTask(first, "other")).reason!, /协作计划/);
   h.service.stopTask(parent.taskId);
   h.reopen();
   const runner = h.runner();
   for (let i = 0; i < 3; i++) await runner.runOnce();
   assert.equal(h.calls.length, 0);
   assert.equal(h.store.get(parent.taskId)?.status, "stopped");
+  assert.equal(h.store.getEvidence<{ interrupted: boolean }>(parent.taskId, "stopReceipt")?.interrupted, false);
+  await assert.rejects(h.service.handoffTask(first, { toExecutor: "fake", workspaces: {} as never }), /协作计划/);
   for (const child of children) {
     assert.equal(h.service.completeAssistantChat(child.taskId, "late", "late").status, "ignored_after_stop");
     assert.equal(h.store.get(child.taskId)?.status, "stopped");
