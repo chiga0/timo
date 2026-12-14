@@ -309,7 +309,7 @@ async function runTimers(args: string[]): Promise<number> {
   if (sub === "add") {
     let flags: Map<string, string[]>;
     try {
-      flags = parseFlags(rest, new Set(["kind", "name", "prompt", "cron", "delay-min", "interval-min", "task"]));
+      flags = parseFlags(rest, new Set(["kind", "name", "prompt", "cron", "delay-min", "interval-min", "task", "missed-run", "grace-min"]));
     } catch (error) {
       return fail(EXIT_INVALID_INPUT, error instanceof Error ? error.message : String(error));
     }
@@ -319,11 +319,15 @@ async function runTimers(args: string[]): Promise<number> {
     if (!name || !prompt) return fail(EXIT_INVALID_INPUT, "缺少 --name 或 --prompt");
     const delayMin = Number(first(flags, "delay-min"));
     const intervalMin = Number(first(flags, "interval-min"));
+    const strategy = first(flags, "missed-run");
+    const grace = first(flags, "grace-min");
+    if (grace !== undefined && strategy !== "latest") return fail(EXIT_INVALID_INPUT, "--grace-min 需配合 --missed-run latest");
     return emit(
       await call("POST", "/api/timers", {
         kind,
         name,
         prompt,
+        ...(strategy !== undefined ? { missedRunPolicy: { strategy, graceMinutes: grace === undefined ? undefined : Number(grace) } } : {}),
         ...(first(flags, "cron") ? { cronExpr: first(flags, "cron") } : {}),
         ...(Number.isFinite(delayMin) && delayMin > 0 ? { delayMs: Math.round(delayMin * 60_000) } : {}),
         ...(Number.isFinite(intervalMin) && intervalMin > 0 ? { intervalMs: Math.round(intervalMin * 60_000) } : {}),

@@ -15,6 +15,13 @@ export interface Statement {
 export class Database {
   readonly raw: DatabaseSync;
   private depth = 0;
+  private callbacks: Array<() => void> = [];
+
+  /** Nested writers must not publish an event until the outer transaction commits. */
+  afterCommit(callback: () => void): void {
+    if (this.depth > 0) this.callbacks.push(callback);
+    else callback();
+  }
 
   constructor(readonly path: string) {
     this.raw = new DatabaseSync(path);
@@ -45,16 +52,21 @@ export class Database {
     }
     this.raw.exec("BEGIN IMMEDIATE");
     this.depth = 1;
+    let result: T;
     try {
-      const result = fn();
+      result = fn();
       this.raw.exec("COMMIT");
-      return result;
     } catch (error) {
+      this.callbacks = [];
       this.raw.exec("ROLLBACK");
       throw error;
     } finally {
       this.depth = 0;
     }
+    const pending = this.callbacks;
+    this.callbacks = [];
+    for (const callback of pending) callback();
+    return result;
   }
 
   close(): void {

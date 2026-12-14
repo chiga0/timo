@@ -1,0 +1,199 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defaultConfig } from "../src/config.js";
+import { ExecutorRegistry, type SpawnRequest } from "../src/adapters/execution.js";
+import { TaskService } from "../src/service/task-service.js";
+import { TaskRunner } from "../src/service/runner.js";
+import { TaskStore } from "../src/store/tasks.js";
+import { ArtifactStore } from "../src/store/artifacts.js";
+
+const request = { requestId: "review-fixture", kind: "review" as const, requestText: "审计合成样例", executorId: "fake" };
+const steps = [
+  { id: "first", requestText: "检查正确性" },
+  { id: "second", requestText: "核查验收范围" },
+  { id: "final", requestText: "复核证据", dependsOn: ["first", "second"] },
+];
+
+function fixture(t: TestContext) {
+  const home = mkdtempSync(join(tmpdir(), "timo-review-dag-"));
+  const config = defaultConfig({}, home);
+  let opened = TaskService.open(config);
+  t.after(() => { opened.service.close(); rmSync(home, { recursive: true, force: true }); });
+  const calls: SpawnRequest[] = [];
+  const executors = new ExecutorRegistry();
+  executors.register({
+    id: "fake",
+    async probe() { return { id: "fake", kind: "cli", available: true, capabilities: {} }; },
+    async spawn(req) {
+      calls.push(req);
+      return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "发现待修复问题 " + req.taskId };
+    },
+    async resume() { throw new Error("unexpected resume"); },
+    async steer() { return { accepted: false }; },
+    async interrupt() { return { interrupted: true }; },
+  });
+  return {
+    get service() { return opened.service; },
+    get store() { return new TaskStore(opened.db); },
+    get bus() { return opened.bus; },
+    get db() { return opened.db; },
+    reopen() { opened.service.close(); opened = TaskService.open(config); },
+    calls,
+    runner() {
+      return new TaskRunner({
+        store: new TaskStore(opened.db), service: opened.service, bus: opened.bus, writer: opened.writer,
+        artifacts: ArtifactStore.create(home), t3: null, executors, watchdog: null,
+        clientFactory: async () => { throw new Error("unexpected T3"); },
+        pollIntervalMs: 10, waitTimeoutMs: 10, runDeadlineMs: 0, log() {},
+      });
+    },
+  };
+}
+
+test("review dependencies release once across restart, carry findings, and yield a single user result", async t => {
+  const h = fixture(t);
+  const parent = h.service.coordinator.create(request, steps);
+  const children = h.service.coordinator.children(parent.taskId);
+  assert.equal(h.service.coordinator.create(request, steps).reused, true);
+  assert.throws(() => h.service.coordinator.create(request, steps.slice(0, 2)), /不同/);
+  assert.throws(() => h.service.createTask(request), /different content/);
+  assert.deepEqual(h.service.listTasks().map(task => task.taskId), [parent.taskId]);
+  assert.equal(children[2]?.waitingReason, "coordinating");
+  await h.runner().runOnce();
+  assert.deepEqual(new Set(h.calls.map(req => req.taskId)), new Set(children.slice(0, 2).map(c => c.taskId)));
+  assert.equal(h.service.unreadResults().count, 0);
+  h.reopen();
+  const runner = h.runner();
+  await runner.runOnce();
+  await runner.runOnce();
+  await runner.runOnce();
+  assert.equal(h.calls.length, 3);
+  for (const c of children.slice(0, 2)) assert.ok(h.calls[2]?.prompt.includes("发现待修复问题 " + c.taskId));
+  const result = h.store.get(parent.taskId)!;
+  assert.equal(result.status, "completed");
+  assert.match(result.result?.assistantText ?? "", /发现待修复问题/);
+  assert.notEqual(result.result?.verdict, "verified");
+  assert.equal(h.service.unreadResults().count, 1);
+  assert.equal(h.service.unreadResults().latest?.taskId, parent.taskId);
+  assert.equal(h.service.listInbox().length, 0);
+  await h.service.deleteTask(parent.taskId);
+  for (const child of children) assert.equal(h.store.get(child.taskId), undefined);
+});
+
+test("cycles and missing dependencies never enqueue work, and rolled-back creation never broadcasts", t => {
+  const h = fixture(t);
+  for (const dep of ["final", "missing"]) {
+    assert.throws(() => h.service.coordinator.create(request, [{ ...steps[0]!, dependsOn: [dep] }, ...steps.slice(1)]), /成环/);
+  }
+  assert.throws(() => h.db.transaction(() => {
+    h.service.coordinator.create(request, steps);
+    assert.equal(h.bus.publishedSeqs.length, 0);
+    throw new Error("simulated rollback");
+  }), /simulated rollback/);
+  assert.equal(h.bus.publishedSeqs.length, 0);
+  assert.equal(h.store.listPendingDispatches().length, 0);
+});
+
+test("failed child cancels pending siblings and leaves one actionable failure on the parent", async t => {
+  const h = fixture(t);
+  const parent = h.service.coordinator.create(request, steps);
+  const children = h.service.coordinator.children(parent.taskId);
+  h.store.setStatus(children[0]!.taskId, "failed", null, new Date().toISOString());
+  const runner = h.runner();
+  await runner.runOnce();
+  await runner.runOnce();
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.store.get(parent.taskId)?.status, "failed");
+  assert.deepEqual(h.service.coordinator.children(parent.taskId).map(c => c.status), ["failed", "stopped", "stopped"]);
+  assert.deepEqual(h.service.listInbox().map(i => i.taskId), [parent.taskId]);
+});
+
+test("stopping a review survives restart, including held steps and late worker reports", async t => {
+  const h = fixture(t);
+  const parent = h.service.coordinator.create(request, steps);
+  const children = h.service.coordinator.children(parent.taskId);
+  h.service.stopTask(parent.taskId);
+  h.reopen();
+  const runner = h.runner();
+  for (let i = 0; i < 3; i++) await runner.runOnce();
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.store.get(parent.taskId)?.status, "stopped");
+  for (const child of children) {
+    assert.equal(h.service.completeAssistantChat(child.taskId, "late", "late").status, "ignored_after_stop");
+    assert.equal(h.store.get(child.taskId)?.status, "stopped");
+  }
+});
+
+test("review slots and attempt ceiling are shared across siblings", t => {
+  const h = fixture(t);
+  const parent = h.service.coordinator.create(request, [...steps.slice(0, 2), {id:"third",requestText:"三"}, {id:"fourth",requestText:"四"}]);
+  const children = h.service.coordinator.children(parent.taskId);
+  assert.equal(children.filter(c => c.status === "accepted").length, 3);
+  const now = new Date().toISOString();
+  h.store.setEvidence(children[0]!.taskId, "attemptsUsed", h.service.standingPolicy.budget.maxAttempts - 1, now);
+  assert.equal(h.service.coordinator.claimAttempt(children[1]!.taskId, now), true);
+  h.reopen();
+  assert.equal(h.service.coordinator.claimAttempt(children[2]!.taskId, now), false);
+});
+
+test("a deadline that elapsed while offline blocks every unstarted step after restart", async t => {
+  const h = fixture(t);
+  const parent = h.service.coordinator.create(request, steps);
+  h.db.prepare("UPDATE tasks SET created_at = ? WHERE task_id = ?").run("2020-01-01T00:00:00.000Z", parent.taskId);
+  h.reopen();
+  const runner = h.runner();
+  await runner.runOnce();
+  await runner.runOnce();
+  assert.equal(h.calls.length, 0);
+  assert.match(h.store.get(parent.taskId)?.failureReason ?? "", /时限/);
+});
+
+test("unanswered clarification blocks its dependants but allows independent review work", async t => {
+  const h = fixture(t);
+  const parent = h.service.coordinator.create(request, steps);
+  const first = h.service.coordinator.children(parent.taskId)[0]!;
+  h.store.setStatus(first.taskId, "running", null, new Date().toISOString());
+  h.service.askCoordinator(first.taskId, "需要审核哪个版本？", true);
+  h.reopen();
+  const runner = h.runner();
+  await runner.runOnce();
+  await runner.runOnce();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.service.listInbox()[0]?.taskId, parent.taskId);
+  const question = h.service.getTask(parent.taskId).reviewSteps?.[0]?.question;
+  assert.ok(question);
+  h.service.answerCoordinator(parent.taskId, question.id, "合成样例 v2");
+  assert.throws(() => h.service.answerCoordinator(parent.taskId, question.id, "旧答复"));
+  for (let i = 0; i < 3; i++) await runner.runOnce();
+  assert.equal(h.calls.length, 3);
+  assert.ok(h.calls[1]?.prompt.includes("合成样例 v2"));
+  assert.equal(h.store.get(parent.taskId)?.status, "completed");
+  assert.equal(h.service.listInbox().length, 0);
+});
+
+test("clarifications survive restart, share one parent decision and cannot revive a stopped review", async t => {
+  const h = fixture(t);
+  const { taskId } = h.service.createReview(request, steps);
+  const [a,b] = h.service.coordinator.children(taskId);
+  for (const child of [a!, b!]) {
+    h.store.setStatus(child.taskId, "running", null, new Date().toISOString());
+    assert.equal(h.service.askCoordinator(child.taskId, "总目标？", false).goal, request.requestText);
+    assert.equal(h.service.askCoordinator(child.taskId, "用哪个基线？", true).waiting, true);
+  }
+  h.reopen();
+  h.service.coordinator.tick();
+  assert.deepEqual(h.service.listInbox().map(i => i.taskId), [taskId]);
+  const [first, second] = h.service.getTask(taskId).reviewSteps!;
+  const id = first!.question!.id;
+  h.service.answerCoordinator(taskId, id, "使用样例 A");
+  assert.throws(() => h.service.answerCoordinator(taskId, id, "重复"), /问题已处理/);
+  assert.equal(h.service.listInbox().length, 1);
+  await h.runner().runOnce();
+  assert.ok(h.calls.some(c => c.prompt.includes("使用样例 A")));
+  h.service.stopTask(taskId);
+  assert.throws(() => h.service.answerCoordinator(taskId, second!.question!.id, "迟到"), /问题已处理/);
+  assert.equal(h.service.listInbox().length, 0);
+});

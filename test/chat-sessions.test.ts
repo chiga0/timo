@@ -410,13 +410,17 @@ test("native MCP and the HTTP bridge attach task cards to the issuing session", 
       });
       assert.equal(bridge.status, 200);
       await client.connect(new StreamableHTTPClientTransport(new URL(turn.url)));
-      const native = await client.callTool({ name: "timo_delegate_task", arguments: request("MCP 合成分析") });
+      const native = await client.callTool({ name: "timo_delegate_task", arguments: { ...request("MCP 合成分析"),
+        steps: [{ id: "a", requestText: "第一视角" }, { id: "b", requestText: "第二视角" }],
+      } });
       assert.equal(native.isError, false);
       const cards = chatStore.list(10, a.sessionId);
       assert.deepEqual(cards.map((message) => [message.role, message.executorId, message.model]), [
         ["task_card", "pi", "test-model"], ["task_card", "pi", "test-model"],
       ]);
       assert.deepEqual(chatStore.list(10, b.sessionId), []);
+      const coordinated = cards.find(card => card.content === "MCP 合成分析")!;
+      assert.equal(service.getTask(coordinated.taskId!).reviewSteps?.length, 2);
 
       chatStore.deleteSession(a.sessionId);
       const late = await fetch(`${turn.url}/call`, {

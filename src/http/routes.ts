@@ -24,7 +24,7 @@ import type { SkillRegistry } from "../skills/registry.js";
 import type { MemoryCategory, MemoryStore } from "../memory/store.js";
 import type { MemoryDreamer } from "../memory/dreamer.js";
 import type { EventInboxStore, InboxEventStatus } from "../always-on/event-inbox.js";
-import type { TimerKind, TimerStatus, TimerStore } from "../always-on/timers.js";
+import { parseMissedRunPolicy, type TimerKind, type TimerStatus, type TimerStore } from "../always-on/timers.js";
 import type { MessageOutboxDispatcher, MessageOutboxStore, OutboxStatus } from "../always-on/message-outbox.js";
 import type { ProactiveEventRunner } from "../always-on/proactive-runner.js";
 import { runAlwaysOnEvals } from "../always-on/evals.js";
@@ -755,6 +755,7 @@ export function registerApi(router: Router, deps: ApiDeps): void {
           : body.kind === "repo_delivery" || Array.isArray(body.repos)
             ? "repo_delivery"
             : "sse_log";
+    if (body.steps !== undefined && kind !== "review") throw new RouteError(400, "invalid_input", "steps require review");
     if (kind === "assistant_chat" || kind === "review") {
       const userSettings = deps.settingsStore?.load();
       let repos: RepoRequest[] | undefined;
@@ -770,13 +771,16 @@ export function registerApi(router: Router, deps: ApiDeps): void {
         });
       }
       const created = withMappedErrors(() =>
-        deps.service.createTask({
+        deps.service.createReview({
           requestId,
           kind,
           requestText: typeof body.requestText === "string" ? body.requestText : undefined,
           executorId: typeof body.executorId === "string" ? body.executorId : userSettings?.assistant.defaultExecutor,
           model: typeof body.model === "string" ? body.model : undefined,
           ...(repos ? { repos } : {}),
+        }, body.steps, id => {
+          const issue = deps.capabilities?.dispatchIssue("review", id);
+          if (issue) throw new InvalidInputError(issue.message);
         }),
       );
       return { status: 201, body: { taskId: created.taskId, status: created.status, reused: created.reused } };
@@ -843,6 +847,13 @@ export function registerApi(router: Router, deps: ApiDeps): void {
       }),
     );
     return { status: 201, body: { taskId: created.taskId, status: created.status, reused: created.reused } };
+  });
+
+  router.add("POST", "/api/tasks/:id/answer", context => {
+    const body = asRecord(context.body);
+    return { body: withMappedErrors(() => deps.service.answerCoordinator(
+      context.params.id!, requireString(body.questionId, "questionId"), requireString(body.answer, "answer"),
+    )) };
   });
 
   router.add("GET", "/api/tasks/:id", (context) => {
@@ -1210,6 +1221,7 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     try {
       const timer = deps.timerStore.create({
         kind: kind as TimerKind,
+        missedRunPolicy: parseMissedRunPolicy(body.missedRunPolicy),
         name,
         prompt,
         cronExpr: optionalString(body.cronExpr) ?? null,
@@ -1233,6 +1245,7 @@ export function registerApi(router: Router, deps: ApiDeps): void {
     const body = asRecord(context.body);
     try {
       const updated = deps.timerStore.update(context.params.id!, {
+        missedRunPolicy: body.missedRunPolicy === undefined ? undefined : parseMissedRunPolicy(body.missedRunPolicy),
         name: optionalString(body.name),
         prompt: optionalString(body.prompt),
         enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,

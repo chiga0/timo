@@ -1,3 +1,4 @@
+import { timerPolicyMigration } from "./timer-policy-migration.js";
 import { DatabaseSync } from "node:sqlite";
 import type { Database } from "./database.js";
 
@@ -446,6 +447,22 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string }> = [
       CREATE INDEX memory_meta_cat ON memory_meta (category, updated_at DESC);
     `,
   },
+  {
+    id: "coordinated-reviews",
+    sql: `
+      CREATE TABLE review_steps (
+        parent_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+        child_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+        step_id TEXT NOT NULL,
+        request_text TEXT NOT NULL,
+        dependencies_json TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        UNIQUE(parent_id, step_id),
+        UNIQUE(parent_id, position)
+      );
+    `,
+  },
+  timerPolicyMigration,
 ];
 
 export interface MigrationResult {

@@ -90,3 +90,10 @@ stateDiagram-v2
 - `waiting_external_ci`：0-Token 后台轮询外部 CI / 平台作业；
 - `effect_unknown`：外部写回执丢失，待按原操作 ID 核查；
 - `runtime_unavailable` / `auth_expired` / `input_incomplete`：执行器不可达、凭据过期或输入缺失。
+
+
+## 协作分析与执行观测
+
+`review_steps` 记录父子关系、局部步骤 id、顺序与依赖。父任务和未放行的子任务处于 waiting(coordinating)。子任务提问后 waiting(clarification)，答复后换代续做。共享总任务一次待决投影、一次未读结果。子任务失败则停止其他步骤，等待收尾后总任务失败。计划固定，拒绝独立改口和手动重试。
+
+原生执行按 taskId、generation、runId 核对归属。executionObservation 记录启动未确认 start_unknown、运行中 running、失联 lost、停止未确认 stop_unknown、已退出 exited。观测不代表外部效果已确认，仍按原操作对账。

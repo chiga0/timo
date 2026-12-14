@@ -876,7 +876,7 @@ export class MainChatRunner {
       "- **语义分流原则（由你唯一决策，不靠关键字规则）**：\n" +
         "  1. 普通问答、方案讨论、只读查代码/文档/进度、Skill 管理 → 直接在主对话回答，**不要**创建后台任务；\n" +
         "  2. 需要修改业务代码、修 Bug、实现新功能、重构、补单测或提 PR/MR（即使用户未点名仓库名，也可结合下方「已注册工作区」语义推断目标仓库）→ 严禁在主对话直接编辑业务文件，请**直接调用 `timo_delegate_task(mode: \"repo_delivery\", repoNames: [...], requestText: ...)`** 派发隔离 worktree 后台任务，再用一句话告知用户已开始执行；\n" +
-        "  3. 用户明确交办的长耗时只读分析（如比较方案、调研文档或评审 MR/PR）→ 调用 `timo_delegate_task(mode: \"review\", requestText: ..., repoNames?: [...])`。无需工作区时省略 repoNames。\n" +
+        "  3. 用户明确交办的长耗时只读分析（如比较方案、调研文档或评审 MR/PR）→ 调用 `timo_delegate_task(mode: \"review\", requestText: ..., repoNames?: [...])`。无需工作区时省略 repoNames。普通任务保持单代理。当用户明确要求多代理、并行或多轮评审时，只派一次 review，提供 steps 数组（2–6 项，最多同时 3 项），每项含英文短 id、requestText、可选 executorId 和 dependsOn（依赖的 id 数组）。复核步骤依赖前一轮，收到报告后核对原始依据。\n" +
         "  4. 当前尚未接入的操作（如发邮件、改日历或写入普通文档）说明缺口，可先提供草稿或建议。不要用只读任务代执行写入。",
       ...(managedSkillsDir
         ? [

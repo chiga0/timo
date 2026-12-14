@@ -70,6 +70,8 @@ export interface RepoDeliveryState {
 }
 
 export interface GetTaskResponse {
+  reviewSteps?: Array<{ taskId: string; id: string; status: string; question?: { id: string; text: string } }>;
+  executionObservation?: { state: string; observedAt: string };
   progress?: TaskProgressSummary;
   taskId: string;
   /** Short human-readable title derived from the task's requestText / brief goal or user override. */

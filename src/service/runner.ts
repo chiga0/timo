@@ -33,7 +33,7 @@ import type { SkillRegistry } from "../skills/registry.js";
 import type { MemoryStore } from "../memory/store.js";
 import { formatResolvedDeferredCallsBlock, type DeferredCallStore } from "../auth/deferred.js";
 import { buildNativeAdapterPrompt, extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
-import { parkRecoveryFailure, type VerificationCheckpoint } from "./task-recovery.js";
+import { observeExecution, parkRecoveryFailure, type VerificationCheckpoint } from "./task-recovery.js";
 
 export { extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 
@@ -43,6 +43,8 @@ const NON_RUNNABLE_WAIT_REASONS: ReadonlySet<string> = new Set([
   "input_incomplete",
   "waiting_external_ci",
   "budget_exhausted",
+  "coordinating",
+  "clarification",
 ]);
 
 export interface RunnerOptions {
@@ -162,6 +164,7 @@ export class TaskRunner {
     this.verificationControllers.get(taskId)?.abort();
     const live = this.liveRuns.get(taskId);
     if (!live || !this.options.executors?.has(live.executorId)) return;
+    observeExecution(this.options.store, taskId, live.generation, live.runId, "stop_unknown");
     try {
       const adapter = this.options.executors.require(live.executorId);
       await adapter.interrupt(live.runId);
@@ -426,6 +429,7 @@ export class TaskRunner {
   private pump(): Promise<void>[] {
     if (this.closed) return [];
     const now = toIso(new Date());
+    this.options.service.coordinator.tick();
     this.renewActiveLeases(now);
 
     const availableSlots = Math.max(0, this.concurrency - this.active.size);
@@ -486,6 +490,7 @@ export class TaskRunner {
       if (this.closed) break;
       if (mode === "stop") {
         if (this.stopping.has(taskId)) continue;
+        if (this.options.service.coordinator.children(taskId).some((child) => !isTerminal(child.status))) continue;
         this.stopping.add(taskId);
         let threwError: string | null = null;
         const promise = this.stopTask(taskId)
@@ -564,10 +569,10 @@ export class TaskRunner {
     return status === "accepted" || status === "running" || status === "waiting";
   }
 
-  private isTaskRunnable(task: { status: TaskStatus; waitingReason: WaitingReason | null; executorId?: string | null }): boolean {
+  private isTaskRunnable(task: { kind?: string; status: TaskStatus; waitingReason: WaitingReason | null; executorId?: string | null }): boolean {
     if (task.status === "accepted" || task.status === "running") return true;
     if (task.status !== "waiting") return false;
-    if (task.waitingReason === "effect_unknown" && task.executorId && task.executorId !== "t3") return false;
+    if (task.waitingReason === "effect_unknown" && task.executorId && (task.executorId !== "t3" || task.kind === "review" || task.kind === "repo_delivery")) return false;
     // Human-gated, incomplete, budget-exhausted, and external-CI waits must never be auto-dispatched.
     if (task.waitingReason === null) return true;
     return !NON_RUNNABLE_WAIT_REASONS.has(task.waitingReason);
@@ -637,6 +642,14 @@ export class TaskRunner {
     let interrupted = true;
     let message: string | undefined;
     const live = this.liveRuns.get(taskId);
+    if (task.runId && task.executorId && !task.threadId) {
+      observeExecution(store, taskId, store.executionFor(taskId)?.generation ?? 1, task.runId, "stop_unknown");
+    }
+    if (!live && task.runId && !task.threadId &&
+        store.getEvidence<{ state: string }>(taskId, "executionObservation")?.state === "stop_unknown") {
+      interrupted = false;
+      message = "已撤销执行权限，未收到原进程的退出确认。";
+    }
     if (live && this.options.executors?.has(live.executorId)) {
       try {
         const adapter = this.options.executors.require(live.executorId);
@@ -717,6 +730,7 @@ export class TaskRunner {
   /** Records a definite non-completed remote outcome and fails the task. */
   private async finishRemoteRun(taskId: string, threadId: string, runId: string, status: string): Promise<void> {
     const { store } = this.options;
+    if (store.get(taskId)?.runId !== runId) return;
     const now = toIso(new Date());
     store.upsertRunReference({
       taskId,
@@ -738,7 +752,8 @@ export class TaskRunner {
   private async finishCompletedRun(taskId: string, threadId: string, runId: string, output: unknown, retry: RetryTracker): Promise<void> {
     const { store, service } = this.options;
     const now = toIso(new Date());
-    const fail = (reason: string) => this.commitFailure(taskId, { reason, detail: reason });
+    if (store.get(taskId)?.runId !== runId) return;
+    const generation = store.executionFor(taskId)?.generation;
     store.upsertRunReference({
       taskId,
       executionId: store.executionFor(taskId)?.executionId ?? `${taskId}:g1`,
@@ -767,8 +782,9 @@ export class TaskRunner {
     try {
       client = await this.connect(this.options.t3!);
       const reading = await this.readCandidate(store, client, threadId, runId, taskId, output);
-      if ("reason" in reading) return fail(reading.reason);
-      const verdict = service.acceptCandidate(taskId, reading.candidate, runId);
+      if (store.get(taskId)?.runId !== runId || store.executionFor(taskId)?.generation !== generation) return;
+      if ("reason" in reading) return this.commitFailure(taskId, { reason: reading.reason, detail: reading.reason });
+      const verdict = service.acceptCandidate(taskId, reading.candidate, runId, generation);
       this.options.log(`task ${taskId}: verifier ${verdict.status}`);
     } finally {
       await client?.close().catch(() => undefined);
@@ -1079,10 +1095,9 @@ export class TaskRunner {
       },
     });
 
-    const mcpGatewayUrl = this.options.mcpGateway?.issueUrl(taskId, generation);
     // Respect remaining task-wide attempts across handoffs (never reset quota!).
     const maxAttempts = service.standingPolicy.budget.maxAttempts;
-    const alreadyUsed = store.getEvidence<number>(taskId, "attemptsUsed") ?? 0;
+    const alreadyUsed = service.coordinator.attemptsUsed(taskId);
     const remainingBudget = Math.max(0, maxAttempts - alreadyUsed);
     if (remainingBudget === 0) {
       this.commitFailure(taskId, { reason: "budget_exhausted", detail: `task exhausted total attempt budget (${maxAttempts})` });
@@ -1109,12 +1124,14 @@ export class TaskRunner {
       if (this.closed) return;
       const latestTask = store.get(taskId);
       if (!latestTask || isTerminal(latestTask.status) || latestTask.status === "stopping") return;
-      if (latestTask.status === "waiting" && latestTask.waitingReason === "needs_human_decision") return;
+      if (!this.isTaskRunnable(latestTask)) return;
       // Stop immediately if a newer generation took over (handoff fencing).
       if (store.executionFor(taskId)?.generation !== generation) return;
 
-      const usedNow = (store.getEvidence<number>(taskId, "attemptsUsed") ?? 0) + 1;
-      store.setEvidence(taskId, "attemptsUsed", usedNow, now());
+      if (!service.coordinator.claimAttempt(taskId, now())) {
+        this.commitFailure(taskId, { reason: "budget_exhausted", detail: "已耗尽任务的尝试预算" });
+        return;
+      }
 
       const runId = `${taskId.slice(0, 8)}-g${generation}-r${round + 1}-${newId().slice(0, 6)}`;
       store.setRun(taskId, runId, now());
@@ -1132,9 +1149,20 @@ export class TaskRunner {
       const liveState = { runId, executorId: adapter.id, generation, seq: 0 };
       this.liveRuns.set(taskId, liveState);
 
+      const ownsRun = () => {
+        const current = store.get(taskId);
+        return current?.runId === runId && (current.status === "running" || current.status === "verifying") &&
+          store.executionFor(taskId)?.generation === generation &&
+          store.getEvidence<number>(taskId, "handoffFromGeneration") !== generation;
+      };
+      observeExecution(store, taskId, generation, runId, "start_unknown");
+      let observedActivity = false;
       const handleEvent = (event: RunStreamEvent) => {
-        if (store.executionFor(taskId)?.generation !== generation || isTerminal(store.get(taskId)?.status ?? "failed")) return;
-        if (store.getEvidence<number>(taskId, "handoffFromGeneration") === generation) return;
+        if (event.taskId !== taskId || event.runId !== runId || this.liveRuns.get(taskId) !== liveState || !ownsRun()) return;
+        if (!observedActivity) {
+          observeExecution(store, taskId, generation, runId, "running");
+          observedActivity = true;
+        }
         liveState.seq = Math.max(liveState.seq, event.seq);
         // Live telemetry goes ONLY to RunStreamStore (.ndjson + Live SSE),
         // never to `task_events` or `inbox_items`.
@@ -1191,15 +1219,32 @@ export class TaskRunner {
             model: resolvedModel,
             ...(this.options.runDeadlineMs > 0 ? { timeoutMs: this.options.runDeadlineMs } : {}),
             ...(reviewTmpDir ? { env: { TMPDIR: reviewTmpDir } } : {}),
-            mcpGatewayUrl,
+            mcpGatewayUrl: this.options.mcpGateway?.issueUrl(taskId, generation),
           },
           handleEvent,
         );
+        if (spawnResult.runId !== runId) {
+          observeExecution(store, taskId, generation, runId, "lost");
+          return; // 保留在途状态，下一轮核对外部效果并换代隔离，不能采信无归属的结果。
+        }
+        if (adapter.id === "t3" && spawnResult.exitCode === null) {
+          observeExecution(store, taskId, generation, runId, spawnResult.externalId ? "lost" : "start_unknown");
+          if (ownsRun()) this.markWaiting(taskId, "effect_unknown", "远端执行结果未确认，核对后再继续");
+          return;
+        }
+        observeExecution(store, taskId, generation, runId, "exited");
+      } catch (error) {
+        if (observedActivity) observeExecution(store, taskId, generation, runId, "lost");
+        if (!this.closed && ownsRun()) throw error;
+        return;
       } finally {
-        this.liveRuns.delete(taskId);
+        if (this.liveRuns.get(taskId) === liveState) {
+          this.liveRuns.delete(taskId);
+          this.options.mcpGateway?.revoke(taskId, generation);
+        }
       }
       // 关闭服务只是中断当前进程；保留持久运行状态供下次换代恢复，不能在关机过程中再派新轮。
-      if (this.closed) return;
+      if (this.closed || !ownsRun()) return;
 
       if (!markedDeferredResumed && approvedCallIds.length > 0) {
         this.options.deferredCalls?.markResumed(approvedCallIds);
@@ -1218,11 +1263,8 @@ export class TaskRunner {
       });
 
       const currentAfter = store.get(taskId);
-      if (store.getEvidence<number>(taskId, "handoffFromGeneration") === generation) return;
-      if (!currentAfter || isTerminal(currentAfter.status) || currentAfter.status === "stopping") return;
+      if (!currentAfter) return;
       if (service.blockUnresolvedEffects(taskId)) return;
-      if (currentAfter.status === "waiting" && currentAfter.waitingReason === "needs_human_decision") return;
-      if (store.executionFor(taskId)?.generation !== generation) return;
 
       if (spawnResult.status !== "succeeded") {
         this.recordFailureFingerprint(taskId, `executor:${spawnResult.status}:${spawnResult.exitCode ?? "sig"}`, afterRunIso);
@@ -1231,6 +1273,7 @@ export class TaskRunner {
           continue;
         }
         if (await this.tryAlternateExecutor(taskId, `执行环境连续失败，自动换代理继续（${spawnResult.status}）`)) return;
+        if (!ownsRun()) return;
         this.commitFailure(taskId, {
           reason: `executor_${spawnResult.status}`,
           detail: `executor ${adapter.id} ended with ${spawnResult.status} (exitCode=${spawnResult.exitCode ?? "null"})`,
@@ -1242,6 +1285,7 @@ export class TaskRunner {
       if (task.kind === "assistant_chat" || task.kind === "review") {
         if (task.kind === "review" && !spawnResult.output?.trim()) {
           if (await this.tryAlternateExecutor(taskId, "当前代理未产出分析报告，自动换代理继续")) return;
+          if (!ownsRun()) return;
           this.commitFailure(taskId, { reason: "missing_report", detail: "执行器已退出，但未返回只读分析报告" });
           return;
         }
@@ -1256,7 +1300,7 @@ export class TaskRunner {
           this.commitFailure(taskId, { reason: "invalid_candidate", detail: "executor completed without a structured JSON candidate" });
           return;
         }
-        service.acceptCandidate(taskId, parsed, runId);
+        service.acceptCandidate(taskId, parsed, runId, generation);
         return;
       }
 
@@ -1300,18 +1344,18 @@ export class TaskRunner {
         workspaces,
         platformVerifier: this.options.platformVerifier,
       });
-      if (!outcome) return;
+      if (!outcome || !ownsRun()) return;
 
       if (outcome.status === "accepted" || outcome.status === "waiting_external" || outcome.status === "needs_human") {
-        service.recordPipelineVerification(taskId, runId, outcome, {
+        const verdict = service.recordPipelineVerification(taskId, runId, outcome, {
           ciPollDelayMs: this.options.ciPollIntervalMs ?? 2_000,
           expectedGeneration: generation,
           expectedBriefVersion: checkpoint.briefVersion,
           assistantText: spawnResult.output,
         });
-        if (outcome.status === "waiting_external") {
+        if (verdict.status === "waiting_external") {
           store.setOperationStatus(operation.operationId, "done", { waiting: "waiting_external_ci", runId }, now());
-        } else if (outcome.status === "needs_human") {
+        } else if (verdict.status === "needs_human") {
           store.setOperationStatus(operation.operationId, "done", { waiting: "needs_human_decision", runId }, now());
         }
         return;
@@ -1319,8 +1363,8 @@ export class TaskRunner {
 
       // Rejected: bounded in-budget auto-repair up to maxRepairRounds.
       const isFinal = round >= maxRounds;
-      service.recordPipelineVerification(taskId, runId, outcome, { finalFailure: isFinal, expectedGeneration: generation, expectedBriefVersion: checkpoint.briefVersion });
-      if (isFinal) return;
+      const verdict = service.recordPipelineVerification(taskId, runId, outcome, { finalFailure: isFinal, expectedGeneration: generation, expectedBriefVersion: checkpoint.briefVersion });
+      if (isFinal || verdict.status !== outcome.status) return;
 
       store.setStatus(taskId, "running", null, now());
       currentPrompt = `${basePrompt}\n\n${formatRepairFeedback(outcome, round + 1, maxRounds)}`;
@@ -1345,8 +1389,14 @@ export class TaskRunner {
     const { store, service, workspaces, mcpGateway } = this.options;
     const task = store.get(taskId);
     if (!task || isTerminal(task.status) || task.status === "stopping") return;
+    if (task.status === "running" && task.runId) {
+      const generation = store.executionFor(taskId)?.generation ?? 1;
+      const prior = store.getEvidence<{ state: string }>(taskId, `executionObservation:${task.runId}`);
+      if (prior?.state !== "start_unknown") observeExecution(store, taskId, generation, task.runId, "lost");
+      mcpGateway?.revoke(taskId, generation);
+    }
     if (service.blockUnresolvedEffects(taskId)) return;
-    if ((store.getEvidence<number>(taskId, "attemptsUsed") ?? 0) >= service.standingPolicy.budget.maxAttempts) {
+    if (service.coordinator.attemptsUsed(taskId) >= service.standingPolicy.budget.maxAttempts) {
       parkRecoveryFailure(store, this.options.writer, taskId, "已达到任务总尝试上限，停止自动恢复；已有成果已保留。"); return;
     }
     if (!workspaces) {
@@ -1373,7 +1423,7 @@ export class TaskRunner {
     const { store, workspaces, service } = this.options;
     const task = store.get(taskId);
     if (!task || !workspaces || (store.getEvidence<number>(taskId, "failureHandoffCount") ?? 0) >= 1) return false;
-    if ((store.getEvidence<number>(taskId, "attemptsUsed") ?? 0) >= service.standingPolicy.budget.maxAttempts) return false;
+    if (service.coordinator.attemptsUsed(taskId) >= service.standingPolicy.budget.maxAttempts) return false;
     const alternate = this.options.executors?.snapshot().find((e) => e.available && e.id !== task.executorId && e.id !== "t3");
     if (!alternate) return false;
     try {
@@ -1398,7 +1448,8 @@ export class TaskRunner {
     const checkpoint = store.getEvidence<VerificationCheckpoint>(taskId, "verificationCheckpoint");
     const generation = store.executionFor(taskId)?.generation ?? 1;
     const briefVersion = store.view(taskId)?.briefVersion ?? 1;
-    if (!checkpoint || checkpoint.generation !== generation || checkpoint.briefVersion !== briefVersion) {
+    if (!checkpoint || checkpoint.generation !== generation || checkpoint.briefVersion !== briefVersion ||
+        (task.runId !== null && checkpoint.runId !== task.runId)) {
       // 旧版本未保存验收快照，回到隔离执行恢复，而不是留在“验收中”。
       await this.recoverNativeTask(taskId);
       return;
@@ -1410,11 +1461,11 @@ export class TaskRunner {
       });
       if (!outcome) return;
       const rejected = outcome.status === "rejected" || outcome.status === "incomplete";
-      service.recordPipelineVerification(taskId, checkpoint.runId, outcome, {
+      const verdict = service.recordPipelineVerification(taskId, checkpoint.runId, outcome, {
         expectedGeneration: generation, expectedBriefVersion: briefVersion, assistantText: checkpoint.assistantText,
         finalFailure: false,
       });
-      if (rejected && store.get(taskId)?.status === "verifying") {
+      if (rejected && verdict.status === outcome.status && store.get(taskId)?.status === "verifying") {
         await this.recoverNativeTask(taskId);
       }
     } catch (error) {
@@ -1466,7 +1517,9 @@ export class TaskRunner {
       workspaces,
       platformVerifier: this.options.platformVerifier,
     });
-    if (!outcome || store.executionFor(taskId)?.generation !== generation || store.get(taskId)?.status !== "waiting") return;
+    const current = store.get(taskId);
+    if (!outcome || store.executionFor(taskId)?.generation !== generation || current?.status !== "waiting" ||
+        current.waitingReason !== "waiting_external_ci" || current.runId !== task.runId) return;
     const evidenceOptions = {
       expectedGeneration: generation, expectedBriefVersion: view?.briefVersion,
       assistantText: store.getEvidence<VerificationCheckpoint>(taskId, "verificationCheckpoint")?.assistantText,
@@ -1478,8 +1531,8 @@ export class TaskRunner {
     } else if (outcome.status === "rejected") {
       const repairs = store.getEvidence<number>(taskId, "ciRepairCount") ?? 0;
       const canRepair = repairs < task.maxRepairRounds;
-      service.recordPipelineVerification(taskId, runId, outcome, { ...evidenceOptions, finalFailure: !canRepair });
-      if (canRepair) {
+      const verdict = service.recordPipelineVerification(taskId, runId, outcome, { ...evidenceOptions, finalFailure: !canRepair });
+      if (canRepair && verdict.status === "rejected") {
         store.setEvidence(taskId, "ciRepairCount", repairs + 1, toIso(new Date()));
         await this.recoverNativeTask(taskId, "外部检查失败：已保留失败依据，自动修复后重新验收");
       }

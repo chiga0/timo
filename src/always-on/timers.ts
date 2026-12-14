@@ -5,7 +5,29 @@ import { newId, sha256Hex, toIso } from "../util.js";
 export type TimerKind = "followup" | "schedule";
 export type TimerStatus = "active" | "done" | "cancelled";
 
+export type MissedRunPolicy =
+  | { strategy: "skip" | "always" }
+  | { strategy: "latest"; graceMinutes?: number };
+
+export function parseMissedRunPolicy(value: unknown): MissedRunPolicy {
+  if (value === undefined) return { strategy: "always" };
+  if (!value || typeof value !== "object") throw new Error("invalid missedRunPolicy");
+  const { strategy, graceMinutes } = value as Record<string, unknown>;
+  if (strategy === "always" || strategy === "skip") {
+    if (graceMinutes !== undefined) throw new Error("graceMinutes requires strategy latest");
+    return { strategy };
+  }
+  if (strategy !== "latest") throw new Error("missedRunPolicy requires skip, latest or always");
+  const minutes = graceMinutes === undefined ? 180 : graceMinutes;
+  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 525600) {
+    throw new Error("graceMinutes must be an integer from 1 to 525600");
+  }
+  return { strategy, graceMinutes: minutes };
+}
+
 export interface TimerRecord {
+  missedRunPolicy: MissedRunPolicy;
+  lastSkippedAt: string | null;
   timerId: string;
   kind: TimerKind;
   name: string;
@@ -26,6 +48,7 @@ export interface TimerRecord {
 }
 
 export interface CreateTimerInput {
+  missedRunPolicy?: MissedRunPolicy;
   idempotencyKey?: string;
   kind: TimerKind;
   name: string;
@@ -43,6 +66,9 @@ export interface CreateTimerInput {
 }
 
 interface TimerRow {
+  missed_run_strategy: MissedRunPolicy["strategy"];
+  grace_minutes: number | null;
+  last_skipped_at: string | null;
   timer_id: string;
   kind: TimerKind;
   name: string;
@@ -64,6 +90,8 @@ interface TimerRow {
 
 function toTimer(row: TimerRow): TimerRecord {
   return {
+    missedRunPolicy: parseMissedRunPolicy({ strategy: row.missed_run_strategy, graceMinutes: row.grace_minutes ?? undefined }),
+    lastSkippedAt: row.last_skipped_at,
     timerId: row.timer_id,
     kind: row.kind,
     name: row.name,
@@ -216,6 +244,31 @@ export function nextCronOccurrence(expr: string, afterDate: Date): Date {
   throw new Error(`unable to find next cron occurrence for '${expr}' within 1 year`);
 }
 
+// Find the most recent due occurrence inside the grace window. Search by minute
+// rather than replaying an unbounded number of missed cron ticks.
+function latestDue(timer: TimerRecord, nowMs: number, graceMs: number): number {
+  const first = Date.parse(timer.nextRunAt);
+  if (timer.kind === "followup") return first;
+  if (!timer.cronExpr && timer.intervalMs) {
+    return first + Math.floor((nowMs - first) / timer.intervalMs) * timer.intervalMs;
+  }
+  if (!timer.cronExpr || (nowMs - first < 60_000 && first % 60_000 === 0)) return first;
+  let latest = first;
+  let low = Math.ceil(Math.max(first + 1, nowMs - graceMs) / 60_000);
+  let high = Math.floor(nowMs / 60_000);
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const due = nextCronOccurrence(timer.cronExpr, new Date(mid * 60_000 - 1)).getTime();
+    if (due <= nowMs) {
+      latest = due;
+      low = Math.max(mid, Math.floor(due / 60_000)) + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return latest;
+}
+
 /**
  * Durable timer store for both one-shot Follow-ups and recurring Schedules.
  * Firing a timer NEVER invokes an LLM directly — it updates timer state and
@@ -268,13 +321,14 @@ export class TimerStore {
       }
     }
 
+    const policy = parseMissedRunPolicy(input.missedRunPolicy);
     const enabled = input.enabled === false ? 0 : 1;
     this.db
       .prepare(
         `INSERT INTO timers (
            timer_id, kind, name, prompt, cron_expr, interval_ms, next_run_at, last_run_at,
-           session_id, task_id, executor_id, model, enabled, status, run_count, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`,
+           session_id, task_id, executor_id, model, enabled, status, run_count, created_at, updated_at, missed_run_strategy, grace_minutes
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?)`,
       )
       .run(
         timerId,
@@ -291,6 +345,8 @@ export class TimerStore {
         enabled,
         nowIso,
         nowIso,
+        policy.strategy,
+        policy.strategy === "latest" ? policy.graceMinutes! : null,
       );
     return this.get(timerId)!;
   }
@@ -317,10 +373,11 @@ export class TimerStore {
 
   update(
     timerId: string,
-    patch: { name?: string; prompt?: string; enabled?: boolean; cronExpr?: string; intervalMs?: number; nextRunAt?: string; now?: string },
+    patch: { missedRunPolicy?: MissedRunPolicy; name?: string; prompt?: string; enabled?: boolean; cronExpr?: string; intervalMs?: number; nextRunAt?: string; now?: string },
   ): TimerRecord | undefined {
     const existing = this.get(timerId);
     if (!existing) return undefined;
+    const policy = patch.missedRunPolicy === undefined ? existing.missedRunPolicy : parseMissedRunPolicy(patch.missedRunPolicy);
     const nowDate = patch.now ? new Date(patch.now) : new Date();
     const nowIso = toIso(nowDate);
     const nextCron = patch.cronExpr !== undefined ? patch.cronExpr.trim() || null : existing.cronExpr;
@@ -333,6 +390,9 @@ export class TimerStore {
       nextInterval = Math.floor(patch.intervalMs);
     }
 
+    if (existing.kind === "schedule" && !nextCron && !nextInterval) {
+      throw new Error("schedule timer requires cronExpr or intervalMs");
+    }
     let nextRunAt = existing.nextRunAt;
     if (patch.nextRunAt !== undefined && patch.nextRunAt.trim() !== "") {
       const parsedMs = Date.parse(patch.nextRunAt.trim());
@@ -349,7 +409,7 @@ export class TimerStore {
     this.db
       .prepare(
         `UPDATE timers
-         SET name = ?, prompt = ?, enabled = ?, cron_expr = ?, interval_ms = ?, next_run_at = ?, updated_at = ?
+         SET name = ?, prompt = ?, enabled = ?, cron_expr = ?, interval_ms = ?, next_run_at = ?, updated_at = ?, missed_run_strategy = ?, grace_minutes = ?
          WHERE timer_id = ?`,
       )
       .run(
@@ -360,6 +420,8 @@ export class TimerStore {
         nextInterval,
         nextRunAt,
         nowIso,
+        policy.strategy,
+        policy.strategy === "latest" ? policy.graceMinutes! : null,
         timerId,
       );
     return this.get(timerId);
@@ -414,7 +476,24 @@ export class TimerStore {
       } else if (timer.cronExpr) {
         nextRunAt = toIso(nextCronOccurrence(timer.cronExpr, now));
       } else if (timer.intervalMs) {
-        nextRunAt = toIso(new Date(now.getTime() + timer.intervalMs));
+        const first = Date.parse(timer.nextRunAt);
+        const next = options.force ? now.getTime() + timer.intervalMs
+          : first + (Math.floor((now.getTime() - first) / timer.intervalMs) + 1) * timer.intervalMs;
+        nextRunAt = toIso(new Date(next));
+      }
+
+      const policy = timer.missedRunPolicy;
+      let expiresAt: string | undefined;
+      if (!options.force && policy.strategy !== "always") {
+        const graceMs = (policy.strategy === "latest" ? policy.graceMinutes! : 1) * 60_000;
+        const deadline = latestDue(timer, now.getTime(), graceMs) + graceMs;
+        if (now.getTime() > deadline) {
+          this.db.prepare(
+            "UPDATE timers SET status = ?, next_run_at = ?, last_skipped_at = ?, updated_at = ? WHERE timer_id = ?",
+          ).run(nextStatus, nextRunAt, nowIso, nowIso, timerId);
+          return null;
+        }
+        expiresAt = toIso(new Date(deadline));
       }
 
       const nextCount = timer.runCount + 1;
@@ -442,6 +521,7 @@ export class TimerStore {
           model: timer.model,
           runCount: nextCount,
           firedAt: nowIso,
+          expiresAt,
         },
         now: nowIso,
       });

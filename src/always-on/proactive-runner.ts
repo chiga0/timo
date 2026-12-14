@@ -95,6 +95,12 @@ export class ProactiveEventRunner {
   }
 
   async handleBatch(batch: InboxEventRecord[]): Promise<ProactiveBatchOutcome> {
+    // A timer may have been queued just before sleep or deferred for retry.
+    const now = Date.now();
+    batch = batch.filter((event) => {
+      const expiresAt = (event.payload as { expiresAt?: string } | null)?.expiresAt;
+      return event.eventType !== "timer_fired" || !expiresAt || Date.parse(expiresAt) >= now;
+    });
     if (batch.length === 0) return { outcome: "stay_quiet" };
     const settings = this.deps.settingsStore?.load();
     if (settings?.notifications?.proactiveEnabled === false) {

@@ -214,9 +214,9 @@ test("MessageOutbox enforces quiet hours, digest coalescing, past_reports dedupe
   });
 });
 
-test("runAlwaysOnEvals() passes all 7 behavioral and safety eval cases", async () => {
+test("runAlwaysOnEvals() passes all 10 behavioral and safety eval cases", async () => {
   const report = await runAlwaysOnEvals();
-  assert.equal(report.total, 7);
+  assert.equal(report.total, 10);
   assert.equal(report.failed, 0, `Eval failures: ${JSON.stringify(report.cases.filter((c) => !c.passed))}`);
-  assert.equal(report.passed, 7);
+  assert.equal(report.passed, 10);
 });

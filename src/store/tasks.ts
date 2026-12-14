@@ -24,6 +24,7 @@ export function canStop(status: TaskStatus): boolean {
 }
 
 export type WaitingReason =
+  | "coordinating" | "clarification"
   | "t3_unavailable"
   | "t3_auth"
   | "input_incomplete"
@@ -607,7 +608,7 @@ export class TaskStore {
         SELECT n.notification_id, n.task_id, n.created_at, n.rowid AS seq,
           ROW_NUMBER() OVER (PARTITION BY n.task_id ORDER BY n.created_at DESC, n.rowid DESC) AS recency
         FROM notifications n JOIN tasks t ON t.task_id = n.task_id
-        WHERE n.kind = 'task_completed' AND n.delivered_at IS NULL
+        WHERE n.task_id NOT IN (SELECT child_id FROM review_steps) AND n.kind = 'task_completed' AND n.delivered_at IS NULL
           AND t.status = 'completed' AND t.archived_at IS NULL AND t.kind <> 'assistant_chat'
       )
       SELECT notification_id AS notificationId, task_id AS taskId, COUNT(*) OVER () AS count
@@ -771,7 +772,7 @@ export class TaskStore {
   /** All tasks, newest first, with optional status and archive filtering. */
   listTasks(limit = 200, status?: string, options?: { archived?: "exclude" | "only" | "all" }): TaskRow[] {
     const archivedMode = options?.archived ?? "exclude";
-    const clauses: string[] = [];
+    const clauses: string[] = ["task_id NOT IN (SELECT child_id FROM review_steps)"];
     const params: Array<string | number> = [];
     if (status) {
       clauses.push("status = ?");
