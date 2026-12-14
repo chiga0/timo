@@ -119,7 +119,7 @@ export class TaskRunner {
   /** Second-level Chief-of-Staff triage reacting to `watchdog_signal`. */
   private readonly triage: WatchdogTriageEngine | null;
   /** Currently active live runs driven through `ExecutionAdapter`, keyed by taskId. */
-  private readonly liveRuns = new Map<string, { runId: string; executorId: string; generation: number; seq: number }>();
+  private readonly liveRuns = new Map<string, { runId: string; executorId: string; generation: number; seq: number; settled: Promise<void> }>();
   private readonly verificationControllers = new Map<string, AbortController>();
 
   constructor(private readonly options: RunnerOptions) {
@@ -657,8 +657,19 @@ export class TaskRunner {
       try {
         const adapter = this.options.executors.require(live.executorId);
         const res = await adapter.interrupt(live.runId);
-        interrupted = res.interrupted;
-        if (!res.interrupted && res.reason) message = res.reason;
+        // A signal acknowledgement alone does not establish process exit.
+        if (res.interrupted) {
+          let timeout: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([live.settled, new Promise<void>(resolve => {
+              timeout = setTimeout(resolve, 3000);
+            })]);
+          } finally {
+            clearTimeout(timeout);
+          }
+        }
+        interrupted = store.getEvidence<{ state: string }>(taskId, `executionObservation:${live.runId}`)?.state === "exited";
+        if (!interrupted) message = res.reason ?? "未收到执行退出确认。";
       } catch (error) {
         interrupted = false;
         message = error instanceof Error ? error.message : String(error);
@@ -1154,7 +1165,8 @@ export class TaskRunner {
         now: now(),
       });
 
-      const liveState = { runId, executorId: adapter.id, generation, seq: 0 };
+      const settled = Promise.withResolvers<void>();
+      const liveState = { runId, executorId: adapter.id, generation, seq: 0, settled: settled.promise };
       this.liveRuns.set(taskId, liveState);
 
       const ownsRun = () => {
@@ -1246,6 +1258,7 @@ export class TaskRunner {
         if (!this.closed && ownsRun()) throw error;
         return;
       } finally {
+        settled.resolve();
         if (this.liveRuns.get(taskId) === liveState) {
           this.liveRuns.delete(taskId);
           this.options.mcpGateway?.revoke(taskId, generation);

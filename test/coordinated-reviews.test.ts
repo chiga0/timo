@@ -129,6 +129,7 @@ test("stopping a review survives restart, including held steps and late worker r
   assert.equal(h.calls.length, 0);
   assert.equal(h.store.get(parent.taskId)?.status, "stopped");
   assert.equal(h.store.getEvidence<{ interrupted: boolean }>(parent.taskId, "stopReceipt")?.interrupted, false);
+  assert.match(h.service.getTask(parent.taskId).progress!.current, /退出未确认/);
   await assert.rejects(h.service.handoffTask(first, { toExecutor: "fake", workspaces: {} as never }), /协作计划/);
   for (const child of children) {
     assert.equal(h.service.completeAssistantChat(child.taskId, "late", "late").status, "ignored_after_stop");

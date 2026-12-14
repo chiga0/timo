@@ -547,7 +547,7 @@ function buildLiveLine(
     return describeTaskOutcome(task);
   }
   if (task.status === "stopped") {
-    return "已停止";
+    return task.progress?.current ?? "已停止";
   }
   if (task.status === "verifying") {
     return "代码已提交，正在隔离环境中运行独立验收…";

@@ -508,6 +508,12 @@ test("missed timers resume once, expire atomically and keep interval cadence aft
         { strategy: "latest", graceMinutes: 180 });
       assert.ok(timerStore.fireTimer(interval.timerId, eventInbox, now, { force: true }));
       assert.equal(eventInbox.list({}).length, 4);
+      assert.ok(timerStore.fireTimer(overlapping.timerId, eventInbox, now));
+      const claim = { inboxKey: "timer:" + overlapping.timerId, owner: "timer-test", leaseMs: 1000 };
+      const first = eventInbox.claimBatch({ ...claim, now: now.toISOString() });
+      assert.deepEqual(first.map(e => e.eventId), [queued.eventId]);
+      const retry = eventInbox.claimBatch({ ...claim, now: new Date(now.getTime() + 2000).toISOString() });
+      assert.deepEqual(retry.map(e => e.eventId), [queued.eventId]);
     } finally {
       service.close();
     }

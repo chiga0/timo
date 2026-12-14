@@ -28,7 +28,11 @@ export function taskProgress(store: TaskStore, taskId: string): TaskProgressSumm
     }
     case "verifying": return result("正在独立检查已提交的改动", "检查失败会在预算内自动修复，暂时无需操作");
     case "stopping": return result("正在停止任务并保留现场", "Timo 正在结束执行和验收进程");
-    case "stopped": return result("任务已停止，已有成果保留", "可在需要时重试或查看已有成果");
+    case "stopped":
+      if (store.getEvidence<{ interrupted: boolean }>(taskId, "stopReceipt")?.interrupted === false) {
+        return result("已停止派发，执行退出未确认", "如需重新交办，请先核对原执行是否结束");
+      }
+      return result("任务已停止，已有成果保留", "可查看已有成果");
     case "failed": return result("自动处理未能完成", "请查看阻塞说明；检查环境后重试，或调整任务目标", true);
     case "completed": return result(task.kind === "review" ? "分析报告已完成" : "任务已完成", "可查看结论与依据，无需确认");
     case "waiting":
