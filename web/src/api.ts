@@ -369,6 +369,8 @@ export interface InspectedFolder {
   detectedCheckCommand?: string;
 }
 
+export type WebhookFormat = "generic" | "feishu" | "dingtalk" | "slack";
+
 export interface NotificationPreferences {
   proactiveEnabled: boolean;
   quietHoursEnabled: boolean;
@@ -377,7 +379,24 @@ export interface NotificationPreferences {
   digestIntervalMinutes: number;
   webhookSecretKey?: string;
   webhookUrl?: string;
+  webhookFormat?: WebhookFormat;
+  timoPublicUrl?: string;
   desktopEnabled?: boolean;
+}
+
+export interface NotificationDeliveryRecord {
+  deliveryId: string;
+  outboxId: string | null;
+  channelId: string;
+  title: string;
+  category: string;
+  urgency: string;
+  taskId: string | null;
+  status: "pending" | "sent" | "failed";
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ChannelTestResult {
@@ -1033,6 +1052,14 @@ export class Api {
 
   testNotifications(): Promise<{ results: ChannelTestResult[] }> {
     return this.call("/api/notifications/test", { method: "POST", body: JSON.stringify({}) });
+  }
+
+  listNotificationDeliveries(limit = 30): Promise<{ deliveries: NotificationDeliveryRecord[] }> {
+    return this.call(`/api/notifications/deliveries?limit=${limit}`);
+  }
+
+  retryNotificationDeliveries(): Promise<{ retried: number; succeeded: number; failed: number }> {
+    return this.call("/api/notifications/deliveries/retry", { method: "POST", body: JSON.stringify({}) });
   }
 
   runAlwaysOnEvals(): Promise<AlwaysOnEvalReport> {

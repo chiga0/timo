@@ -121,8 +121,8 @@ flowchart LR
 | **外部平台** | 托管远端仓库、PR/MR 与 CI 流水线 | 不直接决定本地任务状态，由 Timo 核对精确 `headSha` 后认定 |
 
 
-## 有界协作分析
+## 有界协作分析与多 Worker 代码集成
 
-总助理一次调用 `timo_delegate_task(mode="review", steps=[...])` 提交计划。TaskCoordinator 复用 Task、SQLite 事务、Outbox 和 TaskRunner，不运行模型循环。2–6 个步骤共用总任务尝试上限和从创建起计算的时限（含等待答复、离线），同时最多放行三项。依赖全部产生报告后才放行下游。每个上游最多传 6000 个字符并标记截断，作为待核查资料。最终按计划顺序汇编完整报告，不据此批准代码交付。首版只处理只读分析，不开放递归派单或多写者集成。原生工具权限仍取决于 Runtime。
-
-子任务可通过受管工具查询总目标、约束及已有答复。必须补充的信息由用户在总任务详情回答。答复不是授权。执行器需支持 Worker MCP 才能主动提问。
+- **只读协作评审**：总助理一次调用 `timo_delegate_task(mode="review", steps=[...])` 提交 2–6 步 DAG，同时最多放行 3 项，复用 `Task`、SQLite 事务与共享预算；上游报告（上限 6000 字符）作为不可信待核查资料传给下游；支持单步或未完成步骤重跑，并把子步骤实时进度前缀透传给主对话父卡片。
+- **多 Worker 写代码协作与集成验收**：总助理调用 `timo_delegate_task(mode="repo_delivery", steps=[...])` 时，每个写代码子任务强制使用独立 `isolated` worktree（不共享可写目录），产物与冻结 commit SHA 持久化在 `task_artifacts`；上游重跑导致 `upstream_digest` 变化时，下游旧结果自动失效重跑。所有子步骤完成后，由独立集成器（`task-integrator.ts`）在隔离集成工作区按拓扑顺序合并分支（冲突则中止合并并进「待我处理」），再运行绑定最终组合 SHA 的独立验收；**任何子步骤通过但组合验收失败时，父任务一律拒收**。
+- **执行位置边界与外部通知**：任务声明 `executionLocation`（`local_only` 默认 / `remote_allowed`）。本机离线时 `local_only` 任务进入 `waiting_local_host` 等待恢复而不报错、不上传远端；`NotificationChannelHub` 支持 macOS 桌面弹窗与 Webhook（通用 / 飞书 / 钉钉 / Slack），并通过 `notification_deliveries` 记录幂等投递回执与重试，严格与审批授权隔离。部署与在线备份恢复见 [常在线部署指南](always-on-deployment.md)。

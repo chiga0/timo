@@ -233,6 +233,20 @@ export function registerAlwaysOnRoutes(router: Router, deps: ApiDeps): void {
     return { body: { results } };
   });
 
+  router.add("GET", "/api/notifications/deliveries", (context) => {
+    if (!deps.notificationDeliveryStore) return { body: { deliveries: [] } };
+    const limit = parsePositiveInt(context.query.get("limit"), 30);
+    return { body: { deliveries: deps.notificationDeliveryStore.list(limit) } };
+  });
+
+  router.add("POST", "/api/notifications/deliveries/retry", async () => {
+    if (!deps.externalChannels) {
+      return { body: { retried: 0, succeeded: 0, failed: 0 } };
+    }
+    const result = await deps.externalChannels.retryFailed();
+    return { body: result };
+  });
+
   router.add("GET", "/api/evals/always-on", async () => {
     const report = await runAlwaysOnEvals();
     return { body: report };

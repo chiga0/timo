@@ -38,6 +38,7 @@ export function taskProgress(store: TaskStore, taskId: string): TaskProgressSumm
     case "waiting":
       switch (String(task.waitingReason)) {
         case "waiting_external_ci": return result("已提交改动，正在等待检查结果", "Timo 会自动查询检查状态，无需反复刷新");
+        case "waiting_local_host": return result("等待本机上线", "该任务仅限本机执行，不会上传至远端；本机恢复后自动继续");
         case "retrying": return result("正在恢复执行", "已有成果已保存，Timo 将继续完成");
         case "needs_cos_triage": return result("正在诊断执行异常", "Timo 正在选择恢复方法，暂时无需操作");
         case "effect_unknown": return result("需要核查外部操作是否成功", "请先核查平台真实结果，避免重复提交", true);

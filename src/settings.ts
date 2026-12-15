@@ -132,6 +132,8 @@ export interface SkillConfigOverride {
   scope?: string;
 }
 
+export type WebhookFormat = "generic" | "feishu" | "dingtalk" | "slack";
+
 export interface NotificationPreferences {
   proactiveEnabled: boolean;
   quietHoursEnabled: boolean;
@@ -145,6 +147,10 @@ export interface NotificationPreferences {
   webhookSecretKey?: string;
   /** Optional outgoing webhook URL (http/https) for proactive updates & urgent alerts. */
   webhookUrl?: string;
+  /** Outgoing webhook payload preset (generic JSON / Feishu / DingTalk / Slack). */
+  webhookFormat?: WebhookFormat;
+  /** Optional view-only Timo console base URL appended to external alerts (never approval tokens). */
+  timoPublicUrl?: string;
   /** Enable native desktop notifications (macOS Notification Center) when available. */
   desktopEnabled?: boolean;
 }
@@ -446,6 +452,21 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
       // Ignore malformed URLs so invalid settings never break saves or loading.
     }
   }
+  const rawPublicUrl = cleanString(notifRaw.timoPublicUrl);
+  let validPublicUrl: string | undefined;
+  if (rawPublicUrl) {
+    try {
+      const parsed = new URL(rawPublicUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        validPublicUrl = parsed.toString().replace(/\/+$/, "");
+      }
+    } catch {
+      // Ignore malformed URLs.
+    }
+  }
+  const fmt = notifRaw.webhookFormat;
+  const webhookFormat: WebhookFormat | undefined =
+    fmt === "feishu" || fmt === "dingtalk" || fmt === "slack" || fmt === "generic" ? fmt : undefined;
 
   const notifications: NotificationPreferences = {
     proactiveEnabled: notifRaw.proactiveEnabled !== false,
@@ -458,6 +479,8 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
         : DEFAULT_NOTIFICATION_PREFERENCES.digestIntervalMinutes,
     ...(cleanString(notifRaw.webhookSecretKey) ? { webhookSecretKey: cleanString(notifRaw.webhookSecretKey) } : {}),
     ...(validWebhookUrl ? { webhookUrl: validWebhookUrl } : {}),
+    ...(webhookFormat ? { webhookFormat } : {}),
+    ...(validPublicUrl ? { timoPublicUrl: validPublicUrl } : {}),
     ...(notifRaw.desktopEnabled === true ? { desktopEnabled: true } : {}),
   };
 

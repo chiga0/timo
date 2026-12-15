@@ -244,6 +244,20 @@ export class TaskService {
     return this.coordinator.create(request, steps);
   }
 
+  createDelivery(request: CreateTaskRequest, steps: unknown, check?: (executorId: string) => void) {
+    if (steps === undefined) return this.createTask(request);
+    if (request.kind !== "repo_delivery" || !Array.isArray(steps)) {
+      throw new InvalidInputError("协作交付步骤仅适用于代码交付任务");
+    }
+    for (const step of steps) {
+      if (!step || typeof step !== "object" || (step.executorId !== undefined && typeof step.executorId !== "string")) {
+        throw new InvalidInputError("无效的协作交付步骤");
+      }
+      check?.(step.executorId?.trim() || request.executorId || "qwen-code");
+    }
+    return this.coordinator.createDelivery(request, steps);
+  }
+
   createTask(request: CreateTaskRequest, internalReviewParent = false): CreateTaskResponse & { reused: boolean } {
     const requestId = request.requestId.trim();
     if (requestId === "" || requestId.length > 200 || /[\r\n]/.test(requestId)) {
@@ -262,7 +276,7 @@ export class TaskService {
       return this.createConversationalOrReviewTask(requestId, request, kind, internalReviewParent);
     }
     if (kind === "repo_delivery") {
-      return this.createRepoDeliveryTask(requestId, request);
+      return this.createRepoDeliveryTask(requestId, request, internalReviewParent);
     }
 
     const input = request.log;
@@ -295,6 +309,7 @@ export class TaskService {
     const { task } = this.store.createTask({
       taskId,
       kind: "sse_log",
+      executionLocation: request.executionLocation ?? "local_only",
       executorId: request.executorId ?? null,
       requestId,
       requestDigest,
@@ -366,7 +381,7 @@ export class TaskService {
     return { taskId, status: this.store.get(taskId)!.status, reused: false };
   }
 
-  private createRepoDeliveryTask(requestId: string, request: CreateTaskRequest): CreateTaskResponse & { reused: boolean } {
+  private createRepoDeliveryTask(requestId: string, request: CreateTaskRequest, internalParent = false): CreateTaskResponse & { reused: boolean } {
     const repos = request.repos ?? [];
     if (repos.length === 0) {
       throw new InvalidInputError("repo_delivery tasks require at least one repo");
@@ -395,6 +410,7 @@ export class TaskService {
     const specBytes = Buffer.from(
       stableJson({
         kind: "repo_delivery",
+        ...(internalParent ? { coordinated: true } : {}),
         requestText,
         executorId: defaultExecutor,
         repos: normalizedRepos,
@@ -424,6 +440,7 @@ export class TaskService {
     this.store.createTask({
       taskId,
       kind: "repo_delivery",
+      executionLocation: request.executionLocation ?? "local_only",
       executorId: defaultExecutor,
       requestId,
       requestDigest,
@@ -546,6 +563,7 @@ export class TaskService {
     this.store.createTask({
       taskId,
       kind,
+      executionLocation: request.executionLocation ?? "local_only",
       executorId: defaultExecutor,
       requestId,
       requestDigest,

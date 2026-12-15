@@ -88,12 +88,13 @@ stateDiagram-v2
 - `needs_human_decision`：触及红线权限、需求歧义或高危变更 Diff 待确认；
 - `needs_cos_triage`：Watchdog 触发异常，等待总助理会诊纠偏；
 - `waiting_external_ci`：0-Token 后台轮询外部 CI / 平台作业；
+- `waiting_local_host`：任务标记为 `local_only` 且本机离线，等待本机上线后自动恢复（不进入待我处理，也不上传远端）；
 - `effect_unknown`：外部写回执丢失，待按原操作 ID 核查；
 - `runtime_unavailable` / `auth_expired` / `input_incomplete`：执行器不可达、凭据过期或输入缺失。
 
 
-## 协作分析与执行观测
+## 协作分析、写协作集成与执行观测
 
-`review_steps` 记录父子关系、局部步骤 id、顺序与依赖。父任务和未放行的子任务处于 waiting(coordinating)。子任务提问后 waiting(clarification)，答复后换代续做。共享总任务一次待决投影、一次未读结果。子任务失败则停止其他步骤，等待收尾后总任务失败。计划固定，拒绝独立改口和手动重试。
+`review_steps` 记录父子关系、步骤类型（`review` / `delivery`）、分配仓库（`repos_json`）、上游产物摘要（`upstream_digest`）与依赖；`task_artifacts` 记录每个协作步骤各代次的交付产物。`delivery` 子步骤强制使用独立 `isolated` worktree，全部完成后经 `JOB_INTEGRATE` 在独立集成工作区合并并跑组合独立验收，只有组合验收通过才算父任务 `completed`。
 
-原生执行按 taskId、generation、runId 核对归属。executionObservation 记录启动未确认 start_unknown、运行中 running、失联 lost、停止未确认 stop_unknown、已退出 exited。观测不代表外部效果已确认，仍按原操作对账。
+原生执行按 taskId、generation、runId 核对归属。executionObservation 记录启动未确认 start_unknown、运行中 running、失联 lost、停止未确认 stop_unknown、已退出 exited。观测不代表外部效果已确认，仍按原操作对账。`notification_deliveries` 记录外部通知渠道的幂等投递回执与重试次数。

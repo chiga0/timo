@@ -21,6 +21,7 @@ export interface ServiceConfig {
 export type T3RuntimeConfig = T3Config;
 
 export type TaskKind = "sse_log" | "repo_delivery" | "review" | "assistant_chat";
+export type ExecutionLocation = "local_only" | "remote_allowed";
 
 export interface CreateTaskRequest {
   requestId: string;
@@ -40,6 +41,8 @@ export interface CreateTaskRequest {
   verificationPlan?: VerificationPlan;
   /** Bounded in-budget auto-repair rounds on verification failure (default 2). */
   maxRepairRounds?: number;
+  /** Execution location boundary: local_only waits when local host is offline. */
+  executionLocation?: ExecutionLocation;
   /** Additional task-specific initial grants. */
   grants?: Array<{ action: string; resource: string; environment?: string | null; identity?: string | null; expiresAt?: string | null }>;
 }
@@ -81,6 +84,7 @@ export interface GetTaskResponse {
   /** Full latest request text submitted for this task. */
   requestText?: string;
   kind?: TaskKind;
+  executionLocation?: ExecutionLocation;
   executorId?: string | null;
   status: string;
   waitingReason: string | null;

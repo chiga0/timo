@@ -71,6 +71,7 @@ export function buildTaskDetail(
     archivedAt: task.archivedAt,
     requestText,
     kind: task.kind,
+    executionLocation: task.executionLocation,
     executorId: task.executorId,
     status: task.status,
     waitingReason: task.waitingReason,
@@ -118,6 +119,7 @@ export function listTaskSummaries(
   title: string;
   archivedAt: string | null;
   kind: TaskKind;
+  executionLocation: string;
   executorId: string | null;
   repoNames: string[];
   status: TaskStatus;
@@ -143,6 +145,7 @@ export function listTaskSummaries(
       title: task.titleOverride?.trim() || summarizeTaskTitle(rawText, task.kind, task.taskId),
       archivedAt: task.archivedAt,
       kind: task.kind,
+      executionLocation: task.executionLocation,
       executorId: task.executorId,
       repoNames: task.repos.map((r) => r.name),
       status: task.status,

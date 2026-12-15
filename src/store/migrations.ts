@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Database } from "./database.js";
 
 /** Each migration is applied once, in order, recorded in `schema_migrations`. */
-const MIGRATIONS: ReadonlyArray<{ id: string; sql: string }> = [
+const MIGRATIONS: ReadonlyArray<{ id: string; sql: string; run?: (raw: DatabaseSync) => void }> = [
   {
     id: "0001-init",
     sql: `
@@ -463,6 +463,53 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string }> = [
     `,
   },
   timerPolicyMigration,
+  {
+    id: "coordinated-delivery-and-location",
+    sql: `
+      CREATE TABLE IF NOT EXISTS notification_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        outbox_id TEXT,
+        channel_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        category TEXT NOT NULL,
+        urgency TEXT NOT NULL,
+        task_id TEXT,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS notification_deliveries_status ON notification_deliveries (status, updated_at DESC);
+    `,
+    run: (raw: DatabaseSync) => {
+      const hasTable = (name: string) =>
+        Boolean(raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?").get(name));
+      const hasCol = (table: string, col: string) =>
+        (raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === col);
+      if (hasTable("review_steps")) {
+        if (!hasCol("review_steps", "step_kind")) raw.exec("ALTER TABLE review_steps ADD COLUMN step_kind TEXT NOT NULL DEFAULT 'review'");
+        if (!hasCol("review_steps", "repos_json")) raw.exec("ALTER TABLE review_steps ADD COLUMN repos_json TEXT");
+        if (!hasCol("review_steps", "upstream_digest")) raw.exec("ALTER TABLE review_steps ADD COLUMN upstream_digest TEXT");
+      }
+      if (hasTable("tasks")) {
+        if (!hasCol("tasks", "execution_location")) raw.exec("ALTER TABLE tasks ADD COLUMN execution_location TEXT NOT NULL DEFAULT 'local_only'");
+        raw.exec(`
+          CREATE TABLE IF NOT EXISTS task_artifacts (
+            artifact_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+            step_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS task_artifacts_task ON task_artifacts (task_id, created_at DESC);
+        `);
+      }
+    },
+  },
 ];
 
 export interface MigrationResult {
@@ -491,7 +538,7 @@ export function migrate(db: Database): MigrationResult {
   );
   const applied: string[] = [];
   const skipped: string[] = [];
-  for (const migration of MIGRATIONS) {
+  for (const migration of MIGRATIONS as ReadonlyArray<{ id: string; sql: string; run?: (raw: DatabaseSync) => void }>) {
     if (known.has(migration.id)) {
       skipped.push(migration.id);
       continue;
@@ -499,6 +546,7 @@ export function migrate(db: Database): MigrationResult {
     raw.exec("BEGIN IMMEDIATE");
     try {
       raw.exec(migration.sql);
+      migration.run?.(raw);
       raw.prepare("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)").run(migration.id, new Date().toISOString());
       raw.exec("COMMIT");
     } catch (error) {

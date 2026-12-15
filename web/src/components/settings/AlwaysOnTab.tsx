@@ -4,9 +4,11 @@ import type {
   Api,
   ChannelTestResult,
   MemoryEntryMeta,
+  NotificationDeliveryRecord,
   OutboxMessageRecord,
   TimerRecord,
   TimoUserSettings,
+  WebhookFormat,
 } from "../../api.js";
 
 const DEFAULT_NOTIFICATIONS = {
@@ -34,6 +36,7 @@ export function AlwaysOnTab(props: {
   const [outboxMsgs, setOutboxMsgs] = useState<OutboxMessageRecord[]>([]);
   const [evalReport, setEvalReport] = useState<AlwaysOnEvalReport | null>(null);
   const [channelTestResults, setChannelTestResults] = useState<ChannelTestResult[] | null>(null);
+  const [deliveries, setDeliveries] = useState<NotificationDeliveryRecord[]>([]);
   const [newTimerKind, setNewTimerKind] = useState<"followup" | "schedule">("schedule");
   const [missedStrategy, setMissedStrategy] = useState<TimerRecord["missedRunPolicy"]["strategy"]>("always");
   const [graceMinutes, setGraceMinutes] = useState("180");
@@ -58,10 +61,16 @@ export function AlwaysOnTab(props: {
 
   const refreshAlwaysOn = async () => {
     try {
-      const [memRes, tmrRes, outRes] = await Promise.all([api.listMemory(), api.listTimers(true), api.listOutbox()]);
+      const [memRes, tmrRes, outRes, delRes] = await Promise.all([
+        api.listMemory(),
+        api.listTimers(true),
+        api.listOutbox(),
+        api.listNotificationDeliveries(20).catch(() => ({ deliveries: [] })),
+      ]);
       setMemoryEntries(memRes.entries);
       setTimers(tmrRes.timers);
       setOutboxMsgs(outRes.messages);
+      setDeliveries(delRes.deliveries);
       if (memRes.entries.some((e) => e.memoryKey === "instructions")) {
         const inst = await api.readMemory("instructions");
         setInstructionsText(inst.content);
@@ -554,13 +563,35 @@ export function AlwaysOnTab(props: {
                 onChange={(e) => patchNotifications({ webhookSecretKey: e.target.value.trim() || undefined })}
               />
             </div>
-            <div className="stack" style={{ gap: 4, gridColumn: "1 / -1" }}>
-              <span className="field-label">外部通知 Webhook URL（可选，支持推送定时摘要与「待我处理」提醒）</span>
+            <div className="stack" style={{ gap: 4 }}>
+              <span className="field-label">外部通知 Webhook URL（可选）</span>
               <input
                 className="input mono"
                 placeholder="https://example.com/webhook"
                 value={draft.notifications?.webhookUrl ?? ""}
                 onChange={(e) => patchNotifications({ webhookUrl: e.target.value.trim() || undefined })}
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <span className="field-label">Webhook 消息格式</span>
+              <select
+                className="input"
+                value={draft.notifications?.webhookFormat ?? "generic"}
+                onChange={(e) => patchNotifications({ webhookFormat: e.target.value as WebhookFormat })}
+              >
+                <option value="generic">通用 JSON</option>
+                <option value="feishu">飞书机器人</option>
+                <option value="dingtalk">钉钉机器人</option>
+                <option value="slack">Slack</option>
+              </select>
+            </div>
+            <div className="stack" style={{ gap: 4, gridColumn: "1 / -1" }}>
+              <span className="field-label">Timo 控制台访问地址（可选，仅作只读跳转链接，绝不带审批 Token）</span>
+              <input
+                className="input mono"
+                placeholder="https://timo.example.com"
+                value={draft.notifications?.timoPublicUrl ?? ""}
+                onChange={(e) => patchNotifications({ timoPublicUrl: e.target.value.trim() || undefined })}
               />
             </div>
           </div>
@@ -608,6 +639,49 @@ export function AlwaysOnTab(props: {
               <span className="muted">（{evalReport.durationMs}ms）</span>
             </div>
           )}
+          <details className="small">
+            <summary className="muted" style={{ cursor: "pointer" }}>
+              最近外部通知回执（{deliveries.length}）
+            </summary>
+            <div className="stack" style={{ gap: 6, marginTop: 8 }}>
+              {deliveries.some((d) => d.status === "failed") && (
+                <div className="row" style={{ justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={alwaysOnBusy}
+                    onClick={() =>
+                      void runAlwaysOnAction(async () => {
+                        const res = await api.retryNotificationDeliveries();
+                        props.onNotice(`已重试 ${res.retried} 条失败通知（成功 ${res.succeeded}，失败 ${res.failed}）。`);
+                        await refreshAlwaysOn();
+                      })
+                    }
+                  >
+                    重试失败通知
+                  </button>
+                </div>
+              )}
+              {deliveries.length === 0 ? (
+                <div className="muted">暂无外发回执记录。</div>
+              ) : (
+                deliveries.map((d) => (
+                  <div key={d.deliveryId} className="card-box row" style={{ justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div>
+                        <strong>{d.title}</strong>{" "}
+                        <span className="badge-pill mono">{d.channelId}</span>
+                      </div>
+                      {d.lastError && <div style={{ color: "var(--warning)" }}>{d.lastError}</div>}
+                    </div>
+                    <span className="mono muted">
+                      {d.status === "sent" ? "已送达" : d.status === "failed" ? `失败(${d.attempts})` : "发送中"}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </details>
         </div>
       </section>
     </>

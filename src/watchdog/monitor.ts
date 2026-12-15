@@ -72,7 +72,7 @@ export interface WatchdogReport {
 }
 
 /** Waiting reasons that are legitimate and must never be reported as stalls. */
-const EXEMPT_WAITING_REASONS = new Set(["waiting_external_ci", "needs_human_decision", "needs_cos_triage"]);
+const EXEMPT_WAITING_REASONS = new Set(["waiting_external_ci", "waiting_local_host", "needs_human_decision", "needs_cos_triage"]);
 
 /**
  * Stateless scanner plus a small cooldown table. It never calls a model and

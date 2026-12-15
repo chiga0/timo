@@ -51,7 +51,10 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
           : body.kind === "repo_delivery" || Array.isArray(body.repos)
             ? "repo_delivery"
             : "sse_log";
-    if (body.steps !== undefined && kind !== "review") throw new RouteError(400, "invalid_input", "steps require review");
+    const executionLocation = body.executionLocation === "remote_allowed" ? "remote_allowed" : "local_only";
+    if (body.steps !== undefined && kind !== "review" && kind !== "repo_delivery") {
+      throw new RouteError(400, "invalid_input", "steps require review or repo_delivery");
+    }
     if (kind === "assistant_chat" || kind === "review") {
       const userSettings = deps.settingsStore?.load();
       let repos: RepoRequest[] | undefined;
@@ -76,6 +79,7 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
           {
             requestId,
             kind,
+            executionLocation,
             requestText: typeof body.requestText === "string" ? body.requestText : undefined,
             executorId: typeof body.executorId === "string" ? body.executorId : userSettings?.assistant.defaultExecutor,
             model: typeof body.model === "string" ? body.model : undefined,
@@ -124,17 +128,21 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
         }
       }
       const created = withMappedErrors(() =>
-        deps.service.createTask({
-          requestId,
-          kind: "repo_delivery",
-          requestText: requestText || undefined,
-          executorId: typeof body.executorId === "string" ? body.executorId : userSettings?.assistant.defaultExecutor,
-          model: typeof body.model === "string" ? body.model : undefined,
-          repos,
-          verificationPlan,
-          maxRepairRounds:
-            typeof body.maxRepairRounds === "number" ? body.maxRepairRounds : userSettings?.assistant.defaultMaxRepairRounds,
-        }),
+        deps.service.createDelivery(
+          {
+            requestId,
+            kind: "repo_delivery",
+            executionLocation,
+            requestText: requestText || undefined,
+            executorId: typeof body.executorId === "string" ? body.executorId : userSettings?.assistant.defaultExecutor,
+            model: typeof body.model === "string" ? body.model : undefined,
+            repos,
+            verificationPlan,
+            maxRepairRounds:
+              typeof body.maxRepairRounds === "number" ? body.maxRepairRounds : userSettings?.assistant.defaultMaxRepairRounds,
+          },
+          body.steps,
+        ),
       );
       return { status: 201, body: { taskId: created.taskId, status: created.status, reused: created.reused } };
     }

@@ -313,13 +313,19 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         },
         steps: {
           type: "array", minItems: 2, maxItems: 6,
-          description: "Optional ONLY for multi-angle review. Up to 3 workers in parallel. Use dependsOn for a second round that reads earlier reports. Omit for simple work.",
+          description: "Optional ONLY for multi-angle review or multi-worker repo_delivery. Up to 3 workers in parallel. Use dependsOn for downstream steps.",
           items: { type: "object", required: ["id", "requestText"], additionalProperties: false, properties: {
             id: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" },
             requestText: { type: "string", maxLength: 4000 },
             executorId: { type: "string" },
             dependsOn: { type: "array", items: { type: "string" } },
+            repoNames: { type: "array", items: { type: "string" } },
           } },
+        },
+        executionLocation: {
+          type: "string",
+          enum: ["local_only", "remote_allowed"],
+          description: "Execution location boundary: local_only (default) waits when local host is offline; remote_allowed may run on always-on remote hosts.",
         },
         repoNames: {
           type: "array",
@@ -444,9 +450,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         ...(workspaceMode ? { workspaceMode } : {}),
       }));
 
-      if (mode !== "review" && args.steps !== undefined) {
-        return { isError: true, data: { code: "INVALID_INPUT", message: "协作步骤仅适用于只读分析。" } };
-      }
+      const executionLocation = args.executionLocation === "remote_allowed" ? "remote_allowed" : "local_only";
       const created =
         mode === "review"
           ? deps.service.createReview({
@@ -454,6 +458,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
                 ? `chief-review-${sha256Hex(Buffer.from(stableJson({ scope: session.idempotencyScope, args })))}`
                 : `chief-review-${newId()}`,
               kind: "review",
+              executionLocation,
               requestText,
               executorId,
               model,
@@ -488,18 +493,19 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
                             },
                           ],
                   };
-              return deps.service.createTask({
+              return deps.service.createDelivery({
                 requestId: session.idempotencyScope
                   ? `chief-task-${sha256Hex(Buffer.from(stableJson({ scope: session.idempotencyScope, args })))}`
                   : `chief-task-${newId()}`,
                 kind: "repo_delivery",
+                executionLocation,
                 requestText,
                 executorId,
                 model,
                 repos,
                 verificationPlan,
                 maxRepairRounds: settings?.assistant.defaultMaxRepairRounds ?? 2,
-              });
+              }, args.steps);
             })();
 
       if (!created.reused && deps.chatStore && deps.chatBus) {

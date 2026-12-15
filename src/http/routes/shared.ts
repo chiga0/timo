@@ -3,7 +3,7 @@ import { CapabilityDispatchError, type CapabilityInventory } from "../../capabil
 import type { ExecutorRegistry } from "../../adapters/execution.js";
 import type { EventInboxStore } from "../../always-on/event-inbox.js";
 import type { MessageOutboxDispatcher, MessageOutboxStore } from "../../always-on/message-outbox.js";
-import type { NotificationChannelHub } from "../../always-on/notification-channels.js";
+import type { NotificationChannelHub, NotificationDeliveryStore } from "../../always-on/notification-channels.js";
 import type { ProactiveEventRunner } from "../../always-on/proactive-runner.js";
 import type { TimerStore } from "../../always-on/timers.js";
 import { ProposalConflictError } from "../../auth/proposals.js";
@@ -75,6 +75,7 @@ export interface ApiDeps {
   messageOutbox?: MessageOutboxStore;
   outboxDispatcher?: MessageOutboxDispatcher;
   externalChannels?: NotificationChannelHub;
+  notificationDeliveryStore?: NotificationDeliveryStore;
   proactiveRunner?: ProactiveEventRunner;
 }
 

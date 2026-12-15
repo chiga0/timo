@@ -41,6 +41,7 @@ import { MessageOutboxDispatcher, MessageOutboxStore } from "../always-on/messag
 import {
   DesktopNotificationChannel,
   NotificationChannelHub,
+  NotificationDeliveryStore,
   WebhookNotificationChannel,
 } from "../always-on/notification-channels.js";
 import { ProactiveEventRunner } from "../always-on/proactive-runner.js";
@@ -150,12 +151,14 @@ export async function serve(): Promise<void> {
   const eventInbox = new EventInboxStore(db);
   service.attachEventInbox(eventInbox);
   const timerStore = new TimerStore(db);
+  const notificationDeliveryStore = new NotificationDeliveryStore(db);
   const externalChannels = new NotificationChannelHub(
     [
       new WebhookNotificationChannel(settingsStore),
       new DesktopNotificationChannel(settingsStore),
     ],
     (error) => log(`external notification: ${error instanceof Error ? error.message : String(error)}`),
+    notificationDeliveryStore,
   );
   const messageOutbox = new MessageOutboxStore(db, { settingsStore, memoryStore });
   const outboxDispatcher = new MessageOutboxDispatcher({
@@ -175,6 +178,7 @@ export async function serve(): Promise<void> {
       const title = task?.titleOverride?.trim() || "任务执行失败 · 待你处理";
       const detail = typeof payload.detail === "string" && payload.detail.trim() ? payload.detail.trim() : "任务执行失败，请查看详情处理。";
       void externalChannels.dispatch({
+        deliveryKey: `event:${event.eventId}`,
         title,
         body: detail.slice(0, 180),
         category: "human_attention",
@@ -195,6 +199,7 @@ export async function serve(): Promise<void> {
             ? "需要你补充信息"
             : "外部操作结果未知，待你核查";
       void externalChannels.dispatch({
+        deliveryKey: `event:${event.eventId}`,
         title: `Timo 待你处理 · ${label}`,
         body: typeof payload.detail === "string" && payload.detail.trim() ? payload.detail.trim().slice(0, 180) : label,
         category: "human_attention",
@@ -367,6 +372,7 @@ export async function serve(): Promise<void> {
     messageOutbox,
     outboxDispatcher,
     externalChannels,
+    notificationDeliveryStore,
     proactiveRunner,
     interruptActive: (id: string) => runner.interruptTask(id),
     steer: (taskId: string, message: string) => runner.steerTask(taskId, message),

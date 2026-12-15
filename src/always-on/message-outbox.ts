@@ -316,7 +316,11 @@ export class MessageOutboxDispatcher {
     const first = messages[0]!;
     const title = messages.length === 1 ? first.title : `定期汇总（${messages.length} 项）`;
     const body = messages.length === 1 ? first.body : content;
+    const deliveryKey =
+      messages.length === 1 ? `outbox:${first.outboxId}` : `digest:${messages.map((m) => m.outboxId).join(",")}`;
     void this.options.externalChannels?.dispatch({
+      deliveryKey,
+      outboxId: first.outboxId,
       title,
       body,
       category: messages.length === 1 ? first.category : "digest",

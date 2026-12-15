@@ -10,7 +10,7 @@ import { isTerminal } from "../store/tasks.js";
 import type { ArtifactStore } from "../store/artifacts.js";
 import type { TaskService } from "../service/task-service.js";
 import type { TransitionWriter } from "../events/writer.js";
-import { JOB_DISPATCH, JOB_POLL_CI, JOB_STOP } from "../events/writer.js";
+import { JOB_DISPATCH, JOB_INTEGRATE, JOB_POLL_CI, JOB_STOP } from "../events/writer.js";
 import type { TypedEventBus } from "../events/bus.js";
 import { toIso, newId } from "../util.js";
 import { SSE_CANDIDATE_SCHEMA } from "../sse/contract.js";
@@ -35,6 +35,7 @@ import { formatResolvedDeferredCallsBlock, type DeferredCallStore } from "../aut
 import { buildNativeAdapterPrompt, extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 import { observeExecution, parkRecoveryFailure, type VerificationCheckpoint } from "./task-recovery.js";
 import { pollTaskExternalCi, resumeTaskVerification, runPipelineVerification, type RunnerVerificationDeps } from "./runner-verification.js";
+import { integrateCoordinatedDelivery } from "./task-integrator.js";
 import { connectT3Client, finishCompletedT3Run, finishRemoteT3Run, reconcileT3Task, withT3Retry, type RunnerT3Deps } from "./runner-t3.js";
 
 export { extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
@@ -92,6 +93,8 @@ export interface RunnerOptions {
   memoryStore?: MemoryStore;
   /** Optional DeferredCallStore for resuming approved deferred tool calls. */
   deferredCalls?: DeferredCallStore;
+  /** Returns whether the local host is online (used for `local_only` location boundary). */
+  localHostOnline?: () => boolean;
   log: (line: string) => void;
 }
 
@@ -431,17 +434,40 @@ export class TaskRunner {
    * and spawns eligible tasks up to `this.concurrency` without blocking future
    * ticks or Watchdog scans.
    */
+  private isLocalHostOnline(): boolean {
+    return this.options.localHostOnline ? this.options.localHostOnline() : process.env.TIMO_LOCAL_HOST_OFFLINE !== "1";
+  }
+
+  private parkLocalHostOffline(taskId: string, now: string): void {
+    const { store, writer } = this.options;
+    const task = store.get(taskId);
+    if (!task || isTerminal(task.status) || task.status === "stopping") return;
+    if (task.status === "waiting" && task.waitingReason === "waiting_local_host") return;
+    const generation = store.executionFor(taskId)?.generation ?? 1;
+    writer.commit({
+      taskId,
+      type: "task_waiting",
+      payload: { waitingReason: "waiting_local_host", executionLocation: task.executionLocation },
+      options: { idempotencyKey: `wait-local:${taskId}:g${generation}`, now },
+      project: () => {
+        store.setStatus(taskId, "waiting", "waiting_local_host", now);
+        for (const job of writer.outbox.byTask(taskId)) writer.outbox.complete(job.jobId, now);
+      },
+    });
+  }
+
   private pump(): Promise<void>[] {
     if (this.closed) return [];
     const now = toIso(new Date());
+    const localOnline = this.isLocalHostOnline();
     this.options.service.coordinator.tick();
     this.renewActiveLeases(now);
 
     const availableSlots = Math.max(0, this.concurrency - this.active.size);
-    const work = new Map<string, "dispatch" | "reconcile" | "recover_native" | "verify" | "stop" | "poll_ci">();
+    const work = new Map<string, "dispatch" | "reconcile" | "recover_native" | "verify" | "integrate" | "stop" | "poll_ci">();
 
     // Always claim JOB_STOP even when all concurrency slots are busy so stop never stalls.
-    const claimKinds = availableSlots > 0 ? [JOB_DISPATCH, JOB_STOP, JOB_POLL_CI] : [JOB_STOP];
+    const claimKinds = availableSlots > 0 ? [JOB_DISPATCH, JOB_STOP, JOB_POLL_CI, JOB_INTEGRATE] : [JOB_STOP];
     const claimed = this.options.writer.outbox.claim({
       owner: this.owner,
       now,
@@ -458,8 +484,12 @@ export class TaskRunner {
       const task = this.options.store.get(job.taskId);
       if (!task) continue;
       if (task.status === "stopping") work.set(job.taskId, "stop");
-      else if (job.kind === JOB_POLL_CI && task.status === "waiting" && task.waitingReason === "waiting_external_ci") {
+      else if (job.kind === JOB_INTEGRATE && task.status === "verifying") {
+        work.set(job.taskId, "integrate");
+      } else if (job.kind === JOB_POLL_CI && task.status === "waiting" && task.waitingReason === "waiting_external_ci") {
         work.set(job.taskId, "poll_ci");
+      } else if (task.executionLocation === "local_only" && !localOnline && task.status === "accepted") {
+        this.parkLocalHostOffline(task.taskId, now);
       } else if (this.isTaskRunnable(task)) {
         if (!work.has(job.taskId) || work.get(job.taskId) === "reconcile") work.set(job.taskId, "dispatch");
       }
@@ -468,8 +498,12 @@ export class TaskRunner {
     // 内存中的 active 集合只负责本进程；重启后的原生运行必须先换代隔离。
     for (const task of this.options.store.listRecoverableNativeTasks()) {
       if (this.active.has(task.taskId)) continue;
-      if (task.status === "verifying") work.set(task.taskId, "verify");
-      else if (task.status === "running") work.set(task.taskId, "recover_native");
+      if (task.status === "verifying") {
+        const isCoordinatedDelivery = this.options.store.getEvidence<string>(task.taskId, "coordinatedKind") === "delivery";
+        work.set(task.taskId, isCoordinatedDelivery ? "integrate" : "verify");
+      } else if (task.status === "running") {
+        work.set(task.taskId, "recover_native");
+      }
     }
 
     // A stop intent that outlived its job (restart, lease expiry) is still honoured.
@@ -479,8 +513,24 @@ export class TaskRunner {
     if (availableSlots > 0) {
       for (const item of this.options.store.listPendingDispatches()) {
         const task = this.options.store.get(item.taskId);
-        if (!task || !this.isTaskRunnable(task)) continue;
+        if (!task) continue;
+        if (task.executionLocation === "local_only" && !localOnline) {
+          this.parkLocalHostOffline(task.taskId, now);
+          continue;
+        }
+        if (!this.isTaskRunnable(task)) continue;
         if (!work.has(item.taskId)) work.set(item.taskId, "dispatch");
+      }
+      if (localOnline) {
+        const parkedLocal = this.options.store.db
+          .prepare("SELECT task_id FROM tasks WHERE status = 'waiting' AND waiting_reason = 'waiting_local_host'")
+          .all() as Array<{ task_id: string }>;
+        for (const { task_id } of parkedLocal) {
+          const task = this.options.store.get(task_id);
+          if (task && this.isTaskRunnable(task) && !work.has(task_id)) {
+            work.set(task_id, "dispatch");
+          }
+        }
       }
       for (const item of this.options.store.listInflightTasks()) {
         if (!this.isTaskRunnable(item)) continue;
@@ -522,6 +572,16 @@ export class TaskRunner {
       const promise = (
         mode === "recover_native" ? this.recoverNativeTask(taskId)
           : mode === "verify" ? resumeTaskVerification(this.verificationDeps(), taskId)
+          : mode === "integrate" ? integrateCoordinatedDelivery({
+              store: this.options.store,
+              service: this.options.service,
+              writer: this.options.writer,
+              workspaces: this.options.workspaces,
+              platformVerifier: this.options.platformVerifier,
+              log: this.options.log,
+              runVerification: (id, plan, ctx) => runPipelineVerification(this.verificationDeps(), id, plan, ctx),
+              commitFailure: (id, input) => this.commitFailure(id, input),
+            }, taskId)
           : mode === "dispatch"
           ? this.advance(taskId)
           : mode === "poll_ci"
@@ -574,9 +634,11 @@ export class TaskRunner {
     return status === "accepted" || status === "running" || status === "waiting";
   }
 
-  private isTaskRunnable(task: { kind?: string; status: TaskStatus; waitingReason: WaitingReason | null; executorId?: string | null }): boolean {
+  private isTaskRunnable(task: { kind?: string; executionLocation?: string; status: TaskStatus; waitingReason: WaitingReason | null; executorId?: string | null }): boolean {
+    if (task.executionLocation === "local_only" && !this.isLocalHostOnline()) return false;
     if (task.status === "accepted" || task.status === "running") return true;
     if (task.status !== "waiting") return false;
+    if (task.waitingReason === "waiting_local_host") return this.isLocalHostOnline();
     if (task.waitingReason === "effect_unknown" && task.executorId && (task.executorId !== "t3" || task.kind === "review" || task.kind === "repo_delivery")) return false;
     // Human-gated, incomplete, budget-exhausted, and external-CI waits must never be auto-dispatched.
     if (task.waitingReason === null) return true;

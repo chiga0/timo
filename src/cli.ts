@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
+import { join } from "node:path";
 import { resolveHome } from "./home.js";
 import { defaultConfig } from "./config.js";
 import { serve } from "./service/serve.js";
+import { backupTimoHome, restoreTimoHome } from "./store/backup.js";
 
 const EXIT_OK = 0;
 const EXIT_ERROR = 1;
@@ -15,8 +17,11 @@ const USAGE = `用法：
   timo serve                          前台启动任务服务与本机 Web（默认 8790，TIMO_HTTP_PORT=0 关闭 Web）
   timo create --request-id ID --log FILE [--request TEXT]
                                       提交一份 SSE 日志诊断
-  timo create --request-id ID --repo PATH[:BASE[:NAME]]... --request TEXT [--branch BRANCH] [--isolated] [--executor ID] [--check CMD]... [--model MODEL] [--max-repair N]
+  timo create --request-id ID --repo PATH[:BASE[:NAME]]... --request TEXT [--branch BRANCH] [--isolated] [--location local_only|remote_allowed] [--executor ID] [--check CMD]... [--model MODEL] [--max-repair N]
                                       提交一个多仓代码交付任务（默认按分支复用平铺 worktree，并发自动隔离 + 声明式验收）
+  timo backup [--out DIR] [--include-credentials]
+                                      在线备份数据库与配置（默认不包含明文凭证）
+  timo restore --from DIR             从备份目录校验 SHA-256 并恢复到当前 TIMO_HOME
   timo get TASK_ID                    查询任务
   timo list [--status STATUS] [--limit N]
                                       列出任务，最新在前
@@ -65,6 +70,8 @@ async function main(argv: string[]): Promise<number> {
   if (command === "timers") return runTimers(rest);
   if (command === "memory") return runMemory(rest);
   if (command === "outbox") return runOutbox(rest);
+  if (command === "backup") return runBackup(rest);
+  if (command === "restore") return runRestore(rest);
   process.stderr.write(`未知命令：${command}\n\n${USAGE}\n`);
   return EXIT_INVALID_INPUT;
 }
@@ -117,7 +124,7 @@ async function runCreate(args: string[]): Promise<number> {
   try {
     flags = parseFlags(
       filteredArgs,
-      new Set(["request-id", "log", "request", "repo", "branch", "executor", "model", "check", "max-repair"]),
+      new Set(["request-id", "log", "request", "repo", "branch", "location", "executor", "model", "check", "max-repair"]),
       new Set(["repo", "check"]),
     );
     if (!first(flags, "request-id")) throw new UsageError("缺少 --request-id");
@@ -127,6 +134,12 @@ async function runCreate(args: string[]): Promise<number> {
   } catch (error) {
     return fail(EXIT_INVALID_INPUT, error instanceof Error ? error.message : String(error));
   }
+
+  const locationRaw = first(flags, "location")?.trim();
+  if (locationRaw && locationRaw !== "local_only" && locationRaw !== "remote_allowed") {
+    return fail(EXIT_INVALID_INPUT, "--location 必须是 local_only 或 remote_allowed");
+  }
+  const executionLocation = locationRaw === "remote_allowed" ? "remote_allowed" : "local_only";
 
   const repoSpecs = flags.get("repo") ?? [];
   if (repoSpecs.length > 0) {
@@ -149,6 +162,7 @@ async function runCreate(args: string[]): Promise<number> {
     const response = await call("POST", "/api/tasks", {
       requestId: first(flags, "request-id"),
       kind: "repo_delivery",
+      executionLocation,
       requestText,
       executorId: first(flags, "executor") ?? "qwen-code",
       ...(first(flags, "model") ? { model: first(flags, "model") } : {}),
@@ -177,6 +191,7 @@ async function runCreate(args: string[]): Promise<number> {
   }
   const response = await call("POST", "/api/tasks", {
     requestId: first(flags, "request-id"),
+    executionLocation,
     log: Buffer.from(bytes).toString("base64"),
     requestText: first(flags, "request") ?? "",
     ...(first(flags, "executor") ? { executorId: first(flags, "executor") } : {}),
@@ -380,6 +395,41 @@ function splitPositional(args: string[], known: Set<string>, repeatable = new Se
     }
   }
   return { positional, flags: parseFlags(flagArgs, known, repeatable) };
+}
+
+function runBackup(args: string[]): number {
+  let includeCredentials = false;
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (arg === "--include-credentials") includeCredentials = true;
+    else rest.push(arg);
+  }
+  let flags: Map<string, string[]>;
+  try {
+    flags = parseFlags(rest, new Set(["out"]));
+  } catch (error) {
+    return fail(EXIT_INVALID_INPUT, error instanceof Error ? error.message : String(error));
+  }
+  const home = resolveHome(process.env);
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const outputDir = first(flags, "out") ?? join(home, "backups", `timo-${stamp}`);
+  const result = backupTimoHome(home, outputDir, { includeCredentials });
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return EXIT_OK;
+}
+
+function runRestore(args: string[]): number {
+  let flags: Map<string, string[]>;
+  try {
+    flags = parseFlags(args, new Set(["from"]));
+    if (!first(flags, "from")) throw new UsageError("缺少 --from DIR");
+  } catch (error) {
+    return fail(EXIT_INVALID_INPUT, error instanceof Error ? error.message : String(error));
+  }
+  const home = resolveHome(process.env);
+  const result = restoreTimoHome(first(flags, "from")!, home);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return EXIT_OK;
 }
 
 /**

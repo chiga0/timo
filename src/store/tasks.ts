@@ -1,6 +1,6 @@
 import type { Database } from "./database.js";
 import type { SseCandidate, SseIncident, SseVerdict } from "../sse/contract.js";
-import type { RepoDeliveryState, TaskKind } from "../config.js";
+import type { ExecutionLocation, RepoDeliveryState, TaskKind } from "../config.js";
 import type { VerificationFinding, VerificationPlan } from "../verify/pipeline.js";
 
 export type TaskStatus =
@@ -33,6 +33,8 @@ export type WaitingReason =
   | "budget_exhausted"
   /** Waiting on external CI checks with 0 model calls. */
   | "waiting_external_ci"
+  /** Waiting on local host to come back online (local_only tasks never upload remotely). */
+  | "waiting_local_host"
   /** A red-line permission request is parked until the user decides. */
   | "needs_human_decision";
 
@@ -57,6 +59,7 @@ export interface TaskResult {
 export interface TaskRow {
   taskId: string;
   kind: TaskKind;
+  executionLocation: ExecutionLocation;
   executorId: string | null;
   requestId: string;
   requestDigest: string;
@@ -119,6 +122,7 @@ export interface TaskRecordView {
 export interface NewTaskInput {
   taskId: string;
   kind?: TaskKind;
+  executionLocation?: ExecutionLocation;
   executorId?: string | null;
   requestId: string;
   requestDigest: string;
@@ -143,6 +147,7 @@ export class RequestConflictError extends Error {
 interface TaskDbRow {
   task_id: string;
   kind?: TaskKind | null;
+  execution_location?: ExecutionLocation | null;
   executor_id?: string | null;
   request_id: string;
   request_digest: string;
@@ -167,6 +172,7 @@ function toTaskRow(row: TaskDbRow): TaskRow {
   return {
     taskId: row.task_id,
     kind: row.kind ?? "sse_log",
+    executionLocation: row.execution_location === "remote_allowed" ? "remote_allowed" : "local_only",
     executorId: row.executor_id ?? null,
     requestId: row.request_id,
     requestDigest: row.request_digest,
@@ -205,13 +211,14 @@ export class TaskStore {
       }
       this.db
         .prepare(
-          `INSERT INTO tasks (task_id, kind, executor_id, request_id, request_digest, status, waiting_reason, input_digest, artifact_path,
+          `INSERT INTO tasks (task_id, kind, execution_location, executor_id, request_id, request_digest, status, waiting_reason, input_digest, artifact_path,
              thread_id, run_id, result_json, failure_reason, repos_json, verification_plan_json, max_repair_rounds, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'accepted', NULL, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, 'accepted', NULL, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.taskId,
           input.kind ?? "sse_log",
+          input.executionLocation ?? "local_only",
           input.executorId ?? null,
           input.requestId,
           input.requestDigest,

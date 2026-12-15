@@ -17,6 +17,7 @@ export const WAITING_REASON_LABEL: Record<string, string> = {
   needs_human_decision: "需要你处理",
   needs_cos_triage: "总助理会诊中",
   waiting_external_ci: "等待 CI",
+  waiting_local_host: "等待本机上线",
   effect_unknown: "待核查外部结果",
   runtime_unavailable: "执行器不可用",
   auth_expired: "凭据已过期",
