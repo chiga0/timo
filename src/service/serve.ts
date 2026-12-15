@@ -38,6 +38,11 @@ import { MemoryDreamer } from "../memory/dreamer.js";
 import { EventInboxStore } from "../always-on/event-inbox.js";
 import { TimerScheduler, TimerStore } from "../always-on/timers.js";
 import { MessageOutboxDispatcher, MessageOutboxStore } from "../always-on/message-outbox.js";
+import {
+  DesktopNotificationChannel,
+  NotificationChannelHub,
+  WebhookNotificationChannel,
+} from "../always-on/notification-channels.js";
 import { ProactiveEventRunner } from "../always-on/proactive-runner.js";
 import { DeferredCallStore } from "../auth/deferred.js";
 import { RiskClassifier } from "../auth/risk-classifier.js";
@@ -103,6 +108,19 @@ export async function serve(): Promise<void> {
       event: "task_progress",
       data: { taskId: event.taskId, runId: event.runId, type: event.type, summary: event.summary, at: event.at },
     });
+    const step = service.coordinator.stepInfoOf(event.taskId);
+    if (step) {
+      chatBus.publish({
+        event: "task_progress",
+        data: {
+          taskId: step.parentId,
+          runId: event.runId,
+          type: event.type,
+          summary: `[${step.stepId}] ${event.summary}`,
+          at: event.at,
+        },
+      });
+    }
   });
   const executors = new ExecutorRegistry();
   // Register the 4 resident native CLI agents: pi, qwen-code, codex, opencode (+ optional t3).
@@ -132,13 +150,59 @@ export async function serve(): Promise<void> {
   const eventInbox = new EventInboxStore(db);
   service.attachEventInbox(eventInbox);
   const timerStore = new TimerStore(db);
+  const externalChannels = new NotificationChannelHub(
+    [
+      new WebhookNotificationChannel(settingsStore),
+      new DesktopNotificationChannel(settingsStore),
+    ],
+    (error) => log(`external notification: ${error instanceof Error ? error.message : String(error)}`),
+  );
   const messageOutbox = new MessageOutboxStore(db, { settingsStore, memoryStore });
   const outboxDispatcher = new MessageOutboxDispatcher({
     outboxStore: messageOutbox,
     chatStore,
     chatBus,
     memoryStore,
+    externalChannels,
     onError: (error) => log(`outbox dispatcher: ${String(error)}`),
+  });
+  bus.on("*", (event) => {
+    if (settingsStore.load().notifications?.proactiveEnabled === false) return;
+    if (service.coordinator.parentOf(event.taskId)) return;
+    const payload = (event.payload ?? {}) as { waitingReason?: string; detail?: string };
+    if (event.type === "task_failed") {
+      const task = store.get(event.taskId);
+      const title = task?.titleOverride?.trim() || "任务执行失败 · 待你处理";
+      const detail = typeof payload.detail === "string" && payload.detail.trim() ? payload.detail.trim() : "任务执行失败，请查看详情处理。";
+      void externalChannels.dispatch({
+        title,
+        body: detail.slice(0, 180),
+        category: "human_attention",
+        urgency: "urgent",
+        taskId: event.taskId,
+        sentAt: event.createdAt,
+      });
+    } else if (
+      event.type === "task_waiting" &&
+      (payload.waitingReason === "authorization" ||
+        payload.waitingReason === "clarification" ||
+        payload.waitingReason === "effect_unknown")
+    ) {
+      const label =
+        payload.waitingReason === "authorization"
+          ? "需要你的授权确认"
+          : payload.waitingReason === "clarification"
+            ? "需要你补充信息"
+            : "外部操作结果未知，待你核查";
+      void externalChannels.dispatch({
+        title: `Timo 待你处理 · ${label}`,
+        body: typeof payload.detail === "string" && payload.detail.trim() ? payload.detail.trim().slice(0, 180) : label,
+        category: "human_attention",
+        urgency: "urgent",
+        taskId: event.taskId,
+        sentAt: event.createdAt,
+      });
+    }
   });
   const deferredCalls = new DeferredCallStore(db);
   const riskClassifier = new RiskClassifier();
@@ -302,6 +366,7 @@ export async function serve(): Promise<void> {
     timerStore,
     messageOutbox,
     outboxDispatcher,
+    externalChannels,
     proactiveRunner,
     interruptActive: (id: string) => runner.interruptTask(id),
     steer: (taskId: string, message: string) => runner.steerTask(taskId, message),
@@ -386,10 +451,10 @@ export async function serve(): Promise<void> {
     closing = true;
     log(`received ${signal}, stopping (press Ctrl+C again to force exit)`);
     const forceTimer = setTimeout(() => {
-      log("shutdown timed out after 3.5s, forcing exit");
+      log("shutdown timed out after 9s, forcing exit");
       try { lock.release(); } catch { /* ignore */ }
       process.exit(130);
-    }, 3_500);
+    }, 9_000);
     forceTimer.unref?.();
 
     const withTimeout = <T>(promise: Promise<T>, ms: number) =>
@@ -398,10 +463,12 @@ export async function serve(): Promise<void> {
     timerScheduler.stop();
     clearTimeout(initialMaintenanceTimer);
     clearInterval(periodicMaintenanceTimer);
-    await withTimeout(proactiveRunner.stop(1_000), 1_200);
     outboxDispatcher.stop();
-    await withTimeout(chatRunner.shutdown(), 1_000);
-    await withTimeout(runner.stop(2_500), 2_800);
+    await Promise.allSettled([
+      withTimeout(proactiveRunner.stop(1_500), 1_800),
+      withTimeout(chatRunner.shutdown(), 1_500),
+      withTimeout(runner.stop(4_500), 4_800),
+    ]);
     await withTimeout(mcpGateway.close(), 500);
     for (const listener of listeners.reverse()) {
       await withTimeout(listener.close(), 500);

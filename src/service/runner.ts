@@ -34,6 +34,8 @@ import type { MemoryStore } from "../memory/store.js";
 import { formatResolvedDeferredCallsBlock, type DeferredCallStore } from "../auth/deferred.js";
 import { buildNativeAdapterPrompt, extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 import { observeExecution, parkRecoveryFailure, type VerificationCheckpoint } from "./task-recovery.js";
+import { pollTaskExternalCi, resumeTaskVerification, runPipelineVerification, type RunnerVerificationDeps } from "./runner-verification.js";
+import { connectT3Client, finishCompletedT3Run, finishRemoteT3Run, reconcileT3Task, withT3Retry, type RunnerT3Deps } from "./runner-t3.js";
 
 export { extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 
@@ -519,12 +521,12 @@ export class TaskRunner {
       let threwError: string | null = null;
       const promise = (
         mode === "recover_native" ? this.recoverNativeTask(taskId)
-          : mode === "verify" ? this.resumeVerification(taskId)
+          : mode === "verify" ? resumeTaskVerification(this.verificationDeps(), taskId)
           : mode === "dispatch"
           ? this.advance(taskId)
           : mode === "poll_ci"
-            ? this.pollExternalCi(taskId)
-            : this.reconcileTask(taskId)
+            ? pollTaskExternalCi(this.verificationDeps(), taskId)
+            : reconcileT3Task(this.t3Deps(), taskId)
       )
         .catch((error: unknown) => {
           threwError = error instanceof Error ? error.message : String(error);
@@ -681,8 +683,8 @@ export class TaskRunner {
       } else {
         let client: T3Client | null = null;
         try {
-          client = await this.connect(t3);
-          const outcome = await this.withRetry(new RetryTracker(this.options.retryPolicy ?? DEFAULT_RETRY_POLICY), client, () =>
+          client = await connectT3Client(this.options.clientFactory, t3);
+          const outcome = await withT3Retry(new RetryTracker(this.options.retryPolicy ?? DEFAULT_RETRY_POLICY), client, () =>
             client!.stop({ threadId: task.threadId!, runId: task.runId }),
           );
           if (!outcome.ok) {
@@ -714,107 +716,34 @@ export class TaskRunner {
    * completed remote run is carried through the same `readCandidate ->
    * acceptCandidate` closure as a live one; nothing is trusted from memory.
    */
-  private async reconcileTask(taskId: string): Promise<void> {
-    const { store, t3 } = this.options;
-    const task = store.get(taskId);
-    if (task?.executorId && task.executorId !== "t3") return;
-    if (!task || !task.threadId || !task.runId) return;
-    if (!t3) return;
-    const now = () => toIso(new Date());
-    const retry = new RetryTracker(this.options.retryPolicy ?? DEFAULT_RETRY_POLICY);
-    let client: T3Client | null = null;
-    try {
-      client = await this.connect(t3);
-      const outcome = await this.withRetry(retry, client, () =>
-        client!.wait({ threadId: task.threadId!, runId: task.runId!, timeoutMs: this.options.waitTimeoutMs }),
-      );
-      if (!outcome.ok) {
-        if (outcome.error.kind === "auth") this.markWaiting(taskId, "t3_auth", outcome.error.message);
-        return;
-      }
-      if (outcome.value.timedOut) return;
-      if (outcome.value.status !== "completed") {
-        await this.finishRemoteRun(taskId, task.threadId, task.runId, outcome.value.status);
-        return;
-      }
-      await this.finishCompletedRun(taskId, task.threadId, task.runId, outcome.value.output, retry);
-    } catch (error) {
-      const t3Error = error instanceof T3Error ? error : null;
-      if (t3Error?.kind === "auth") this.markWaiting(taskId, "t3_auth", t3Error.message);
-      else this.options.log(`reconcile ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      await client?.close().catch(() => undefined);
-    }
-  }
-  /** Records a definite non-completed remote outcome and fails the task. */
-  private async finishRemoteRun(taskId: string, threadId: string, runId: string, status: string): Promise<void> {
-    const { store } = this.options;
-    if (store.get(taskId)?.runId !== runId) return;
-    const now = toIso(new Date());
-    store.upsertRunReference({
-      taskId,
-      executionId: store.executionFor(taskId)?.executionId ?? `${taskId}:g1`,
-      threadId,
-      runId,
-      providerInstanceId: store.executionFor(taskId)?.providerInstanceId ?? "unknown",
-      status,
-      now,
-    });
-    this.commitFailure(taskId, { reason: `run_${status}`, detail: `t3 run ended as ${status}` });
+  private t3Deps(): RunnerT3Deps {
+    return {
+      store: this.options.store,
+      service: this.options.service,
+      writer: this.options.writer,
+      t3: this.options.t3,
+      waitTimeoutMs: this.options.waitTimeoutMs,
+      retryPolicy: this.options.retryPolicy,
+      clientFactory: this.options.clientFactory,
+      log: this.options.log,
+      markWaiting: (taskId, reason, detail) => this.markWaiting(taskId, reason, detail),
+      commitFailure: (taskId, input) => this.commitFailure(taskId, input),
+    };
   }
 
-  /**
-   * Completes the pipeline for a `completed` run: persist the observation, move
-   * to verifying, read the candidate and let the verifier decide. Shared by the
-   * live dispatch path and reconciliation so the two cannot diverge.
-   */
-  private async finishCompletedRun(taskId: string, threadId: string, runId: string, output: unknown, retry: RetryTracker): Promise<void> {
-    const { store, service } = this.options;
-    const now = toIso(new Date());
-    if (store.get(taskId)?.runId !== runId) return;
-    const generation = store.executionFor(taskId)?.generation;
-    store.upsertRunReference({
-      taskId,
-      executionId: store.executionFor(taskId)?.executionId ?? `${taskId}:g1`,
-      threadId,
-      runId,
-      providerInstanceId: store.executionFor(taskId)?.providerInstanceId ?? "unknown",
-      status: "completed",
-      now,
-    });
-    const current = store.get(taskId);
-    // A task stopped while the run was finishing must not be resurrected.
-    if (!current || isTerminal(current.status) || current.status === "stopping") return;
-    this.options.writer.commit({
-      taskId,
-      type: "run_observed",
-      payload: { threadId, runId, runStatus: "completed" },
-      options: { idempotencyKey: `observed:${runId}:completed`, now },
-      project: () => {
-        store.setEvidence(taskId, "hasProgress", true, now);
-        store.setEvidence(taskId, "lastActivityAt", now, now);
-        store.setStatus(taskId, "verifying", null, now);
-      },
-    });
-
-    let client: T3Client | null = null;
-    try {
-      client = await this.connect(this.options.t3!);
-      const reading = await this.readCandidate(store, client, threadId, runId, taskId, output);
-      if (store.get(taskId)?.runId !== runId || store.executionFor(taskId)?.generation !== generation) return;
-      if ("reason" in reading) return this.commitFailure(taskId, { reason: reading.reason, detail: reading.reason });
-      const verdict = service.acceptCandidate(taskId, reading.candidate, runId, generation);
-      this.options.log(`task ${taskId}: verifier ${verdict.status}`);
-    } finally {
-      await client?.close().catch(() => undefined);
-    }
-  }
-  private async connect(t3: T3RuntimeConfig): Promise<T3Client> {
-    try {
-      return await this.options.clientFactory(t3);
-    } catch (error) {
-      throw error instanceof T3Error ? error : new T3Error("transient", error instanceof Error ? error.message : String(error));
-    }
+  private verificationDeps(): RunnerVerificationDeps {
+    return {
+      store: this.options.store,
+      service: this.options.service,
+      writer: this.options.writer,
+      workspaces: this.options.workspaces,
+      verifiers: this.options.verifiers,
+      platformVerifier: this.options.platformVerifier,
+      ciPollIntervalMs: this.options.ciPollIntervalMs,
+      verificationControllers: this.verificationControllers,
+      isClosed: () => this.closed,
+      recoverNativeTask: (taskId, reason) => this.recoverNativeTask(taskId, reason),
+    };
   }
 
   private async advance(taskId: string): Promise<void> {
@@ -841,7 +770,7 @@ export class TaskRunner {
 
     // Already dispatched: only reconcile known objects.
     if (operation.status === "done") {
-      if (task.threadId && task.runId) await this.reconcileTask(taskId);
+      if (task.threadId && task.runId) await reconcileT3Task(this.t3Deps(), taskId);
       return;
     }
 
@@ -898,7 +827,7 @@ export class TaskRunner {
       let runId: string | null = null;
       if (!threadId) {
         store.setOperationStatus(operation.operationId, "in_flight", { phase: "launch" }, now());
-        const launched = await this.withRetry(retry, client ??= await connect(), () =>
+        const launched = await withT3Retry(retry, client ??= await connect(), () =>
           client!.launch({
             title: `timo · ${taskId.slice(0, 8)}`,
             prompt,
@@ -919,7 +848,7 @@ export class TaskRunner {
       //    return only once T3 holds the structured candidate.
       let awaitedOutput: unknown;
       if (!runId) {
-        const submitted = await this.withRetry(retry, client, () =>
+        const submitted = await withT3Retry(retry, client, () =>
           client!.send({ threadId: threadId!, prompt, outputSchema: SSE_CANDIDATE_SCHEMA, clientRequestId: operation.clientRequestId }),
         );
         if (!submitted.ok) return this.failFromError(taskId, submitted.error, attemptId, "submit", { externalEffect: true });
@@ -954,7 +883,7 @@ export class TaskRunner {
           await this.stopTask(taskId);
           return;
         }
-        const waited = await this.withRetry(retry, client, () =>
+        const waited = await withT3Retry(retry, client, () =>
           client!.wait({ threadId: threadId!, runId: resolveRunId, timeoutMs: this.options.waitTimeoutMs }),
         );
         if (store.get(taskId)?.status === "stopping") {
@@ -984,11 +913,11 @@ export class TaskRunner {
       //    wait is a definite external outcome. A server that keeps timing out
       //    never reaches here and lands in `effect_unknown` above.
       if (finalStatus !== "completed") {
-        await this.finishRemoteRun(taskId, threadId, resolveRunId, finalStatus);
+        await finishRemoteT3Run(this.t3Deps(), taskId, threadId, resolveRunId, finalStatus);
         return;
       }
 
-      await this.finishCompletedRun(taskId, threadId, resolveRunId, awaitedOutput, retry);
+      await finishCompletedT3Run(this.t3Deps(), taskId, threadId, resolveRunId, awaitedOutput);
     } catch (error) {
       const kind = error instanceof T3Error ? error : null;
       if (kind?.kind === "auth" || kind?.kind === "transient" || kind?.kind === "timeout") {
@@ -1357,7 +1286,7 @@ export class TaskRunner {
           store.setStatus(taskId, "verifying", null, afterRunIso);
         },
       });
-      const outcome = await this.runVerification(taskId, plan, {
+      const outcome = await runPipelineVerification(this.verificationDeps(), taskId, plan, {
         taskId,
         briefVersion: view?.briefVersion ?? 1,
         repos: candidateRefs,
@@ -1462,115 +1391,6 @@ export class TaskRunner {
     }
   }
 
-  private async resumeVerification(taskId: string): Promise<void> {
-    const { store, service, workspaces } = this.options;
-    const task = store.get(taskId);
-    if (!task || task.status !== "verifying") return;
-    const checkpoint = store.getEvidence<VerificationCheckpoint>(taskId, "verificationCheckpoint");
-    const generation = store.executionFor(taskId)?.generation ?? 1;
-    const briefVersion = store.view(taskId)?.briefVersion ?? 1;
-    if (!checkpoint || checkpoint.generation !== generation || checkpoint.briefVersion !== briefVersion ||
-        (task.runId !== null && checkpoint.runId !== task.runId)) {
-      // 旧版本未保存验收快照，回到隔离执行恢复，而不是留在“验收中”。
-      await this.recoverNativeTask(taskId);
-      return;
-    }
-    try {
-      const outcome = await this.runVerification(taskId, checkpoint.plan, {
-        taskId, briefVersion, repos: checkpoint.repos, requireRepoChanges: true, workspaces,
-        platformVerifier: this.options.platformVerifier,
-      });
-      if (!outcome) return;
-      const rejected = outcome.status === "rejected" || outcome.status === "incomplete";
-      const verdict = service.recordPipelineVerification(taskId, checkpoint.runId, outcome, {
-        expectedGeneration: generation, expectedBriefVersion: briefVersion, assistantText: checkpoint.assistantText,
-        finalFailure: false,
-      });
-      if (rejected && verdict.status === outcome.status && store.get(taskId)?.status === "verifying") {
-        await this.recoverNativeTask(taskId);
-      }
-    } catch (error) {
-      if (!this.closed) {
-        parkRecoveryFailure(store, this.options.writer, taskId, `重新验收失败：${String(error)}`);
-      }
-    }
-  }
-
-  private async runVerification(taskId: string, plan: VerificationPlan, context: VerificationContext): Promise<PipelineOutcome | null> {
-    const controller = new AbortController();
-    this.verificationControllers.set(taskId, controller);
-    try {
-      const result = await (this.options.verifiers ?? this.options.service.verifiers).run(plan, { ...context, signal: controller.signal });
-      return controller.signal.aborted || this.closed ? null : result;
-    } catch (error) {
-      if (controller.signal.aborted || this.closed) return null;
-      throw error;
-    } finally { this.verificationControllers.delete(taskId); }
-  }
-
-  /**
-   * 0-Token CI polling (Step 4.2): re-runs the declarative verification
-   * pipeline for a task waiting on external CI without ever invoking an LLM or
-   * ExecutionAdapter.
-   */
-  private async pollExternalCi(taskId: string): Promise<void> {
-    const { store, service, workspaces } = this.options;
-    const task = store.get(taskId);
-    if (!task || task.status !== "waiting" || task.waitingReason !== "waiting_external_ci") return;
-    if (!task.verificationPlan) return;
-
-    const candidateRefs: RepoCandidateRef[] = task.repos.map((repo) => ({
-      name: repo.name,
-      sourcePath: repo.sourcePath,
-      baseRef: repo.baseRef,
-      baseSha: repo.baseSha ?? "",
-      headSha: repo.headSha ?? repo.baseSha ?? "",
-      worktreePath: repo.worktreePath ?? undefined,
-      branch: repo.branch ?? undefined,
-    }));
-
-    const view = store.view(taskId);
-    const generation = view?.execution?.generation ?? 1;
-    const outcome = await this.runVerification(taskId, task.verificationPlan, {
-      taskId,
-      briefVersion: view?.briefVersion ?? 1,
-      repos: candidateRefs,
-      workspaces,
-      platformVerifier: this.options.platformVerifier,
-    });
-    const current = store.get(taskId);
-    if (!outcome || store.executionFor(taskId)?.generation !== generation || current?.status !== "waiting" ||
-        current.waitingReason !== "waiting_external_ci" || current.runId !== task.runId) return;
-    const evidenceOptions = {
-      expectedGeneration: generation, expectedBriefVersion: view?.briefVersion,
-      assistantText: store.getEvidence<VerificationCheckpoint>(taskId, "verificationCheckpoint")?.assistantText,
-    };
-
-    const runId = task.runId ?? `ci-poll-${newId().slice(0, 6)}`;
-    if (outcome.status === "accepted") {
-      service.recordPipelineVerification(taskId, runId, outcome, evidenceOptions);
-    } else if (outcome.status === "rejected") {
-      const repairs = store.getEvidence<number>(taskId, "ciRepairCount") ?? 0;
-      const canRepair = repairs < task.maxRepairRounds;
-      const verdict = service.recordPipelineVerification(taskId, runId, outcome, { ...evidenceOptions, finalFailure: !canRepair });
-      if (canRepair && verdict.status === "rejected") {
-        store.setEvidence(taskId, "ciRepairCount", repairs + 1, toIso(new Date()));
-        await this.recoverNativeTask(taskId, "外部检查失败：已保留失败依据，自动修复后重新验收");
-      }
-    } else if (outcome.status === "waiting_external") {
-      // Keep waiting without consuming model tokens; schedule next poll.
-      const delay = this.options.ciPollIntervalMs ?? 2_000;
-      const runAfter = toIso(new Date(Date.now() + delay));
-      this.options.writer.outbox.enqueue({
-        taskId,
-        kind: JOB_POLL_CI,
-        dedupeKey: `ci-poll:${Date.now()}:${newId().slice(0, 6)}`,
-        runAfter,
-        now: toIso(new Date()),
-      });
-    }
-  }
-
   private buildAdapterPromptWithDeferred(
     taskId: string,
     workspace: PreparedWorkspace | null,
@@ -1595,48 +1415,6 @@ export class TaskRunner {
       reviewTmpDir,
     });
     return { prompt, approvedCallIds: approvedCalls.map((c) => c.callId) };
-  }
-
-  /**
-   * Resolves the structured candidate. `t3_thread_wait` with `untilOutput`
-   * returns what the run submitted against the `outputSchema`; if T3 finished
-   * without one, a JSON object in the assistant text is parsed as a fallback and
-   * still verified deterministically.
-   */
-  private async readCandidate(
-    store: TaskStore,
-    client: T3Client,
-    threadId: string,
-    runId: string,
-    taskId: string,
-    awaitedOutput: unknown,
-  ): Promise<{ candidate: unknown } | { candidate: undefined; reason: string }> {
-    if (awaitedOutput !== undefined && awaitedOutput !== null) return { candidate: awaitedOutput };
-    const retry = new RetryTracker();
-    const outcome = await this.withRetry(retry, client, () => client!.read({ threadId, runId }));
-    if (!outcome.ok) return { candidate: undefined, reason: `read failed: ${outcome.error.message}` };
-    const reading = outcome.value;
-    store.setEvidence(taskId, "assistantText", reading.assistantText ?? "", toIso(new Date()));
-    const parsed = extractJsonObject(reading.assistantText);
-    if (parsed === undefined) return { candidate: undefined, reason: "t3 run completed without a structured JSON candidate" };
-    return { candidate: parsed };
-  }
-
-  private async withRetry<T>(retry: RetryTracker, client: T3Client | null, call: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; error: T3Error }> {
-    for (;;) {
-      if (!client) return { ok: false, error: new T3Error("transient", "no client") };
-      try {
-        const value = await call();
-        retry.reset();
-        return { ok: true, value };
-      } catch (error) {
-        const t3Error = error instanceof T3Error ? error : new T3Error("protocol", String(error));
-        if (!t3Error.retryable) return { ok: false, error: t3Error };
-        const decision = retry.record(failureFingerprint(t3Error));
-        if (!decision.retry) return { ok: false, error: t3Error };
-        await new Promise((resolve) => setTimeout(resolve, retry.delayMs()));
-      }
-    }
   }
 
   /**

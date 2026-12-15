@@ -30,6 +30,7 @@ import { useImeGuard } from "./ime.js";
 export function TaskDetailView(props: {
   detail: TaskDetail | null;
   onAnswer: (taskId: string, questionId: string, answer: string) => void;
+  onRetryCoordinatedSteps?: (taskId: string, stepId?: string) => void;
   events: TaskEvent[];
   executors: ExecutorDescriptor[];
   executorProviders?: Record<string, ExecutorProviderCatalog>;
@@ -456,11 +457,33 @@ export function TaskDetailView(props: {
             <div className="task-page-main stack" style={{ gap: 14 }}>
               {detail.reviewSteps && (
                 <section className="card" aria-label="协作分工">
-                  <header className="card-head">协作分工</header>
+                  <header className="card-head">
+                    <span>协作分工</span>
+                    {detail.coordinated && (detail.status === "failed" || detail.status === "stopped") && props.onRetryCoordinatedSteps && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => props.onRetryCoordinatedSteps?.(detail.taskId)}
+                      >
+                        重试未完成步骤
+                      </button>
+                    )}
+                  </header>
                   <div className="card-body stack small">
                     {detail.reviewSteps.map(step => (
                       <div key={step.taskId} className="stack" style={{ overflowWrap: "anywhere" }}>
-                        <strong>{step.id} · {agentLabel(step.executorId)} · {step.waitingReason === "coordinating" ? "等待前置步骤或空位" : formatTaskStatus(step.status, step.waitingReason)}</strong>
+                        <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <strong>{step.id} · {agentLabel(step.executorId)} · {step.waitingReason === "coordinating" ? "等待前置步骤或空位" : formatTaskStatus(step.status, step.waitingReason)}</strong>
+                          {detail.coordinated && (detail.status === "failed" || detail.status === "stopped") && (step.status === "failed" || step.status === "stopped") && props.onRetryCoordinatedSteps && (
+                            <button
+                              type="button"
+                              className="btn btn-outline-muted btn-sm"
+                              onClick={() => props.onRetryCoordinatedSteps?.(detail.taskId, step.id)}
+                            >
+                              重试此步骤
+                            </button>
+                          )}
+                        </div>
                         <div>{step.requestText}</div>
                         {step.dependsOn.length > 0 && <span className="muted">依据前序报告 · {step.dependsOn.join("、")}</span>}
                         {step.report && <details><summary>查看分析报告</summary><Markdown content={step.report} /></details>}

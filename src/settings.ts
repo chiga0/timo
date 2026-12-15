@@ -143,6 +143,10 @@ export interface NotificationPreferences {
   digestIntervalMinutes: number;
   /** Logical credential key in credentials.json for verifying incoming webhooks. */
   webhookSecretKey?: string;
+  /** Optional outgoing webhook URL (http/https) for proactive updates & urgent alerts. */
+  webhookUrl?: string;
+  /** Enable native desktop notifications (macOS Notification Center) when available. */
+  desktopEnabled?: boolean;
 }
 
 export interface TimoUserSettings {
@@ -432,6 +436,17 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
       : cleanString(notifRaw.digestIntervalMinutes) !== ""
         ? Number(cleanString(notifRaw.digestIntervalMinutes))
         : NaN;
+  const rawWebhookUrl = cleanString(notifRaw.webhookUrl);
+  let validWebhookUrl: string | undefined;
+  if (rawWebhookUrl) {
+    try {
+      const parsed = new URL(rawWebhookUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") validWebhookUrl = parsed.toString();
+    } catch {
+      // Ignore malformed URLs so invalid settings never break saves or loading.
+    }
+  }
+
   const notifications: NotificationPreferences = {
     proactiveEnabled: notifRaw.proactiveEnabled !== false,
     quietHoursEnabled: notifRaw.quietHoursEnabled === true,
@@ -442,6 +457,8 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
         ? Math.floor(digestRaw)
         : DEFAULT_NOTIFICATION_PREFERENCES.digestIntervalMinutes,
     ...(cleanString(notifRaw.webhookSecretKey) ? { webhookSecretKey: cleanString(notifRaw.webhookSecretKey) } : {}),
+    ...(validWebhookUrl ? { webhookUrl: validWebhookUrl } : {}),
+    ...(notifRaw.desktopEnabled === true ? { desktopEnabled: true } : {}),
   };
 
   return {

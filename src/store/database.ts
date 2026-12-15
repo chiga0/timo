@@ -40,12 +40,22 @@ export class Database {
     this.raw.exec(sql);
   }
 
-  /** Runs `fn` in an immediate transaction; nested calls join the outer one. */
+  /** Runs `fn` in an immediate transaction; nested calls use SAVEPOINT for partial rollback. */
   transaction<T>(fn: () => T): T {
     if (this.depth > 0) {
+      const sp = `sp_${this.depth}`;
+      const savedCallbacks = this.callbacks.length;
+      this.raw.exec(`SAVEPOINT ${sp}`);
       this.depth++;
       try {
-        return fn();
+        const result = fn();
+        this.raw.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (error) {
+        this.callbacks.length = savedCallbacks;
+        this.raw.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.raw.exec(`RELEASE SAVEPOINT ${sp}`);
+        throw error;
       } finally {
         this.depth--;
       }

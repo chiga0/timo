@@ -1,6 +1,7 @@
 import type { Database } from "../store/database.js";
 import type { ChatStore, ChatStreamBus } from "../store/chat.js";
 import type { MemoryStore } from "../memory/store.js";
+import type { NotificationChannelHub } from "./notification-channels.js";
 import { DEFAULT_NOTIFICATION_PREFERENCES, type NotificationPreferences, type SettingsStore } from "../settings.js";
 import { newId, toIso } from "../util.js";
 
@@ -284,6 +285,7 @@ export interface MessageOutboxDispatcherOptions {
   chatStore: ChatStore;
   chatBus: ChatStreamBus;
   memoryStore?: MemoryStore;
+  externalChannels?: NotificationChannelHub;
   pollIntervalMs?: number;
   now?: () => Date;
   onError?: (error: unknown) => void;
@@ -311,6 +313,17 @@ export class MessageOutboxDispatcher {
       return message;
     });
     this.options.chatBus.publish({ event: "chat_message", data: appended });
+    const first = messages[0]!;
+    const title = messages.length === 1 ? first.title : `定期汇总（${messages.length} 项）`;
+    const body = messages.length === 1 ? first.body : content;
+    void this.options.externalChannels?.dispatch({
+      title,
+      body,
+      category: messages.length === 1 ? first.category : "digest",
+      urgency: messages.some((m) => m.urgency === "urgent") ? "urgent" : first.urgency,
+      taskId: messages.length === 1 ? first.taskId : null,
+      sentAt: now,
+    });
   }
 
   constructor(private readonly options: MessageOutboxDispatcherOptions) {

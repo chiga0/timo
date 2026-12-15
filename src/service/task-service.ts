@@ -1,4 +1,7 @@
 import { TaskCoordinator } from "./task-coordinator.js";
+import { assertTaskActionAllowed } from "./task-capabilities.js";
+import { buildTaskDetail, buildUnreadResults, listTaskSummaries } from "./task-queries.js";
+import { cancelTaskProposal, confirmTaskProposal, createTaskProposal, listPendingProposals } from "./task-proposals.js";
 import type { Database } from "../store/database.js";
 import { Database as DatabaseClass } from "../store/database.js";
 import { migrate } from "../store/migrations.js";
@@ -23,9 +26,9 @@ import type { ServiceConfig, CreateTaskRequest, CreateTaskResponse, GetTaskRespo
 import { AuthorizationEvaluator } from "../auth/evaluator.js";
 import { DEFAULT_POLICY, describePolicy, type LoadedPolicy, type StandingPolicy } from "../auth/policy.js";
 import { Inbox, type InboxItem } from "../auth/inbox.js";
-import { ProposalStore, ProposalConflictError, type Proposal, type ProposalChange } from "../auth/proposals.js";
+import { ProposalStore, type Proposal, type ProposalChange } from "../auth/proposals.js";
 import { DeferredCallStore, type DeferredCallRecord } from "../auth/deferred.js";
-import { taskProgress, type TaskProgressSummary } from "./task-progress.js";
+import { type TaskProgressSummary } from "./task-progress.js";
 import type { EventInboxStore } from "../always-on/event-inbox.js";
 import {
   VerifierRegistry,
@@ -627,31 +630,14 @@ export class TaskService {
     return { status: "completed" };
   }
 
-  private assertStandalone(taskId: string): void {
-    if (this.coordinator.isMember(taskId)) throw new TaskConflictError("invalid_state", "协作计划已固定，请在总任务中停止或重新交办。");
-  }
-
-  private reviewSummary(taskId: string, details = true) {
-    const progress = taskProgress(this.store, taskId);
-    const steps = this.coordinator.children(taskId);
-    if (!steps.length) return { progress };
-    const reviewSteps = steps.map(step => ({
-      ...step, question: this.pendingQuestion(step.taskId),
-      report: details && step.status === "completed" ? this.store.get(step.taskId)?.result?.assistantText : undefined,
-    }));
-    if (this.store.get(taskId)?.waitingReason === "coordinating") {
-      const count = steps.filter(s => s.status === "completed").length;
-      progress.completed = `已完成 ${count}/${steps.length} 项分析`;
-      progress.needsUser = reviewSteps.some(s => s.question);
-      progress.current = progress.needsUser ? "需要你补充信息" : `协作分析中 · ${progress.completed}`;
-      progress.next = progress.needsUser ? "在下方回答问题后继续" : "各项分析完成后，将在这里汇总报告";
-    }
-    return { coordinated: true, progress, ...(details ? { reviewSteps } : {}) };
-  }
-
   private pendingQuestion(taskId: string) {
     if (this.store.get(taskId)?.waitingReason !== "clarification") return undefined;
     return this.store.getEvidence<{ id: string; text: string }>(taskId, "reviewQuestion");
+  }
+
+  retryCoordinatedSteps(parentId: string, stepId?: string) {
+    assertTaskActionAllowed(this.coordinator, parentId, "retry_steps");
+    return this.coordinator.retryUnfinished(parentId, stepId);
   }
 
   askCoordinator(taskId: string, question: string, needsDecision: boolean) {
@@ -702,55 +688,7 @@ export class TaskService {
   }
 
   getTask(taskId: string): GetTaskResponse {
-    const view = this.store.view(taskId);
-    if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    const { task } = view;
-    const operations = this.store.listOperations(taskId);
-    const requestText = this.store.latestRequestText(taskId);
-    const title = task.titleOverride?.trim() || summarizeTaskTitle(requestText || view.brief.goal, task.kind, task.taskId);
-    return {
-      ...this.reviewSummary(taskId),
-      executionObservation: this.store.getEvidence(taskId, "executionObservation"),
-      taskId: task.taskId,
-      title,
-      archivedAt: task.archivedAt,
-      requestText,
-      kind: task.kind,
-      executorId: task.executorId,
-      status: task.status,
-      waitingReason: task.waitingReason,
-      inputDigest: task.inputDigest,
-      threadId: task.threadId,
-      runId: task.runId,
-      result: task.result,
-      failureReason: task.failureReason,
-      verification: view.verification
-        ? {
-            result: view.verification.result,
-            verifierVersion: view.verification.verifierVersion,
-            findings: view.verification.findings,
-            createdAt: view.verification.createdAt,
-            stale: view.verification.stale,
-            candidateDigest: view.verification.candidateDigest,
-          }
-        : null,
-      repos: task.repos,
-      verificationPlan: task.verificationPlan,
-      operations: operations.map((op) => ({
-        operationId: op.operationId,
-        kind: op.kind,
-        status: op.status,
-        operationKey: op.operationKey,
-        clientRequestId: op.clientRequestId,
-        receipt: op.receipt,
-        reconciledAt: op.reconciledAt,
-      })),
-      createdAt: task.createdAt,
-      updatedAt: task.updatedAt,
-      lastObservedAt: task.updatedAt,
-      // Callers need this to send a correct `expectedBriefVersion` to amend.
-      briefVersion: view.briefVersion,
-    };
+    return buildTaskDetail(this.store, this.coordinator, taskId);
   }
 
   /** Internal: raw row for the runner. */
@@ -1093,7 +1031,7 @@ export class TaskService {
    * the existing revision is left untouched.
    */
   amendTask(taskId: string, input: AmendTaskInput): { briefVersion: number } {
-    this.assertStandalone(taskId);
+    assertTaskActionAllowed(this.coordinator, taskId, "amend");
     const view = this.store.view(taskId);
     if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
     if (view.task.status === "completed") throw new TaskConflictError("task_terminated", `task ${taskId} is ${view.task.status} and cannot be amended`);
@@ -1214,45 +1152,15 @@ export class TaskService {
     createdAt: string;
     updatedAt: string;
   }> {
-    const rows = this.store.listTasks(limit, status, options);
-    return rows.map((task) => {
-      const rawText = this.store.latestRequestText(task.taskId);
-      const assistantText =
-        task.result && typeof task.result === "object" && typeof task.result.assistantText === "string"
-          ? task.result.assistantText.trim()
-          : "";
-      return {
-        taskId: task.taskId,
-        title: task.titleOverride?.trim() || summarizeTaskTitle(rawText, task.kind, task.taskId),
-        archivedAt: task.archivedAt,
-        kind: task.kind,
-        executorId: task.executorId,
-        repoNames: task.repos.map((r) => r.name),
-        status: task.status,
-        waitingReason: task.waitingReason,
-        inputDigest: task.inputDigest,
-        resultSummary: assistantText || null,
-        ...this.reviewSummary(task.taskId, false),
-        failureReason: task.failureReason,
-        createdAt: task.createdAt,
-        updatedAt: task.updatedAt,
-      };
-    });
+    const summaries = listTaskSummaries(this.store, this.coordinator, limit, status, options);
+    return summaries;
   }
 
   unreadResults(): {
     count: number;
     latest: { notificationId: string; taskId: string; title: string; summary: string | null } | null;
   } {
-    const { count, latest } = this.store.unreadCompletionSnapshot();
-    if (!latest) return { count, latest: null };
-    const task = this.store.get(latest.taskId)!;
-    const title = task.titleOverride?.trim() || summarizeTaskTitle(this.store.latestRequestText(task.taskId), task.kind, task.taskId);
-    const text = task.result && "assistantText" in task.result && typeof task.result.assistantText === "string"
-      ? task.result.assistantText.replace(/\s+/g, " ").trim()
-      : "";
-    const summary = text.length > 140 ? `${text.slice(0, 140)}…` : text || null;
-    return { count, latest: { ...latest, title, summary } };
+    return buildUnreadResults(this.store);
   }
 
   markResultRead(notificationId: string): void {
@@ -1290,7 +1198,7 @@ export class TaskService {
    * enqueuing a fresh dispatch job.
    */
   assertRetryAllowed(taskId: string): void {
-    this.assertStandalone(taskId);
+    assertTaskActionAllowed(this.coordinator, taskId, "retry");
     const task = this.store.get(taskId);
     if (!task) throw new TaskNotFoundError(`task ${taskId} not found`);
     if (this.blockUnresolvedEffects(taskId)) throw new TaskConflictError("invalid_state", "请先核查外部操作结果，不能直接重试。");
@@ -1393,7 +1301,7 @@ export class TaskService {
     const existing = this.store.get(taskId);
     if (!existing) throw new TaskNotFoundError(`task ${taskId} not found`);
     const children = this.coordinator.children(taskId);
-    if (this.coordinator.parentOf(taskId)) this.assertStandalone(taskId);
+    if (this.coordinator.parentOf(taskId)) assertTaskActionAllowed(this.coordinator, taskId, "delete_child");
     if (children.length && (!isTerminal(existing.status) || children.some(c => !isTerminal(c.status)))) {
       throw new TaskConflictError("task_active", "请先停止协作分析，等待各项结束后再删除。");
     }
@@ -1642,11 +1550,20 @@ export class TaskService {
     return this.deferredCalls.listByTask(taskId);
   }
 
+  private get proposalDeps() {
+    return {
+      store: this.store,
+      proposalStore: this.proposalStore,
+      writer: this.writer,
+      inboxStore: this.inboxStore,
+      coordinator: this.coordinator,
+      now: this.now,
+    };
+  }
+
   /** Pending proposals for one task so the UI can render Amendment Diff cards. */
   listProposals(taskId: string): Proposal[] {
-    const task = this.store.get(taskId);
-    if (!task) throw new TaskNotFoundError(`task ${taskId} not found`);
-    return this.proposalStore.listPending(taskId);
+    return listPendingProposals(this.proposalDeps, taskId);
   }
 
   /** Current brief requirements for drafting diff proposals. */
@@ -1658,67 +1575,16 @@ export class TaskService {
 
   /** Two-phase change: records the diff card without touching the task. */
   proposeChange(taskId: string, input: { change: ProposalChange; reason: string }): Proposal {
-    this.assertStandalone(taskId);
-    const view = this.store.view(taskId);
-    if (!view) throw new TaskNotFoundError(`task ${taskId} not found`);
-    if (view.task.status === "completed") {
-      throw new TaskConflictError("task_terminated", `task ${taskId} is ${view.task.status} and cannot be changed`);
-    }
-    return this.proposalStore.create({
-      taskId,
-      change: input.change,
-      expectedBriefVersion: view.briefVersion,
-      expectedGrantVersion: view.authorizationVersion,
-      reason: input.reason,
-    });
+    return createTaskProposal(this.proposalDeps, taskId, input);
   }
 
-  /**
-   * Applies a confirmed proposal. The revision guard runs again here: if the task
-   * moved since the proposal was drafted, the change is refused rather than
-   * clobbering newer work.
-   */
+  /** Applies a confirmed proposal with optimistic brief/grant revision checks. */
   confirmProposal(proposalId: string): { applied: boolean; briefVersion: number } {
-    const proposal = this.proposalStore.get(proposalId);
-    if (!proposal) throw new TaskNotFoundError(`proposal ${proposalId} not found`);
-    const view = this.store.view(proposal.taskId);
-    if (!view) throw new TaskNotFoundError(`task ${proposal.taskId} not found`);
-    if (view.briefVersion !== proposal.expectedBriefVersion || view.authorizationVersion !== proposal.expectedGrantVersion) {
-      throw new ProposalConflictError("stale_revision", `proposal ${proposalId} was drafted on an older revision`);
-    }
-    this.proposalStore.markConfirmed(proposalId);
-    const now = toIso(this.now());
-    let briefVersion = view.briefVersion;
-    if (proposal.change.kind === "brief" && proposal.change.brief) {
-      const brief = proposal.change.brief;
-      this.writer.commit({
-        taskId: proposal.taskId,
-        type: "task_amended",
-        payload: { fromVersion: view.briefVersion, brief, proposalId },
-        options: { idempotencyKey: `amended:${view.briefVersion + 1}`, now },
-        project: () => {
-          briefVersion = this.store.appendBriefRevision(proposal.taskId, proposal.reason, brief, now);
-        },
-      });
-    } else if (proposal.change.kind === "grant" && proposal.change.grants) {
-      const grants = proposal.change.grants;
-      this.writer.commit({
-        taskId: proposal.taskId,
-        type: "run_observed",
-        payload: { authorization: { granted: grants.length, proposalId } },
-        options: { idempotencyKey: `grant-proposal:${proposalId}`, now },
-        project: () => {
-          this.store.appendGrantRevision(proposal.taskId, [...view.grants, ...grants], now);
-        },
-      });
-    }
-    this.inboxStore.resolve(proposal.taskId, "decision_required", now);
-    return { applied: true, briefVersion };
+    return confirmTaskProposal(this.proposalDeps, proposalId);
   }
 
   cancelProposal(proposalId: string): { status: string } {
-    const proposal = this.proposalStore.markCancelled(proposalId);
-    return { status: proposal.status };
+    return cancelTaskProposal(this.proposalDeps, proposalId);
   }
 
   /** Inbox projection: only the three attention-worthy classes ever appear here. */
@@ -1769,8 +1635,13 @@ export class TaskService {
     capsule: HandoffCapsule;
   }> {
     const parentId = this.coordinator.parentOf(taskId);
-    if (!input.recovery || !parentId || this.store.get(parentId)?.waitingReason !== "coordinating"
-        || this.store.get(taskId)?.status !== "running") this.assertStandalone(taskId);
+    const recoveryHandoff = Boolean(
+      input.recovery &&
+        parentId &&
+        this.store.get(parentId)?.waitingReason === "coordinating" &&
+        this.store.get(taskId)?.status === "running",
+    );
+    assertTaskActionAllowed(this.coordinator, taskId, "handoff", { recoveryHandoff });
     const result = await executeHandoffTask(
       {
         store: this.store,
@@ -1852,24 +1723,6 @@ function isValidUtf8(bytes: Uint8Array): boolean {
   } catch {
     return false;
   }
-}
-
-const GENERIC_HEADING_RE =
-  /^#{1,6}\s*(goal|objective|task|summary|background|context|目标|任务|需求|背景)\s*:?$/i;
-
-function summarizeTaskTitle(raw: string, kind: TaskKind, taskId: string): string {
-  const firstLine = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && !GENERIC_HEADING_RE.test(line));
-  if (!firstLine) {
-    return kind === "sse_log" ? `日志诊断 · ${taskId.slice(0, 8)}` : `开发任务 · ${taskId.slice(0, 8)}`;
-  }
-  const cleaned = firstLine.replace(/^#{1,6}\s+/, "").replace(/^[-*]\s+/, "").trim();
-  if (!cleaned) {
-    return kind === "sse_log" ? `日志诊断 · ${taskId.slice(0, 8)}` : `开发任务 · ${taskId.slice(0, 8)}`;
-  }
-  return cleaned.length > 48 ? `${cleaned.slice(0, 47)}…` : cleaned;
 }
 
 export { RequestConflictError };

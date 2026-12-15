@@ -337,7 +337,7 @@ export class TaskStore {
     this.db.prepare("UPDATE tasks SET thread_id = ?, updated_at = ? WHERE task_id = ?").run(threadId, now, taskId);
   }
 
-  setRun(taskId: string, runId: string, now: string): void {
+  setRun(taskId: string, runId: string | null, now: string): void {
     this.db.prepare("UPDATE tasks SET run_id = ?, updated_at = ? WHERE task_id = ?").run(runId, now, taskId);
   }
 

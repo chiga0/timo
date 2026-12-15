@@ -939,6 +939,7 @@ export function App(): React.JSX.Element {
             {view === "task" ? (
               <TaskDetailView
                 onAnswer={(taskId, questionId, answer) => run(async () => { await api.answer(taskId, questionId, answer); })}
+                onRetryCoordinatedSteps={(taskId, stepId) => run(async () => { await api.retryCoordinatedSteps(taskId, stepId); })}
                 detail={state.detail}
                 events={state.events}
                 executors={state.executors}

@@ -376,6 +376,16 @@ export interface NotificationPreferences {
   quietHoursEnd: string;
   digestIntervalMinutes: number;
   webhookSecretKey?: string;
+  webhookUrl?: string;
+  desktopEnabled?: boolean;
+}
+
+export interface ChannelTestResult {
+  id: string;
+  name: string;
+  enabled: boolean;
+  ok: boolean;
+  error?: string;
 }
 
 export interface MemoryEntryMeta {
@@ -1012,6 +1022,17 @@ export class Api {
 
   flushOutbox(): Promise<{ delivered: number; coalescedDigests: number }> {
     return this.call("/api/outbox/flush", { method: "POST", body: JSON.stringify({ forceAll: true }) });
+  }
+
+  retryCoordinatedSteps(taskId: string, stepId?: string): Promise<{ taskId: string; status: string; retriedSteps: string[]; round: number }> {
+    return this.call(`/api/tasks/${encodeURIComponent(taskId)}/retry-steps`, {
+      method: "POST",
+      body: JSON.stringify(stepId ? { stepId } : {}),
+    });
+  }
+
+  testNotifications(): Promise<{ results: ChannelTestResult[] }> {
+    return this.call("/api/notifications/test", { method: "POST", body: JSON.stringify({}) });
   }
 
   runAlwaysOnEvals(): Promise<AlwaysOnEvalReport> {
