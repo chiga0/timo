@@ -409,7 +409,7 @@ function InlineTaskCard(props: {
   const status = task?.status ?? "accepted";
   const isRunning = status === "accepted" || status === "running" || status === "verifying";
   const canStop = isRunning || status === "waiting";
-  const canRetry = status === "failed" || status === "stopped";
+  const canRetry = !task?.coordinated && (status === "failed" || status === "stopped");
   const decision = props.inboxItems.find((i) => i.decisionKey === "decision_required");
   const blocked = props.inboxItems.find((i) => i.decisionKey === "task_blocked_final");
   const title = task?.title || props.message.content.split("\n")[0]?.slice(0, 48) || "后台任务";
@@ -547,7 +547,7 @@ function buildLiveLine(
     return describeTaskOutcome(task);
   }
   if (task.status === "stopped") {
-    return "已停止";
+    return task.progress?.current ?? "已停止";
   }
   if (task.status === "verifying") {
     return "代码已提交，正在隔离环境中运行独立验收…";

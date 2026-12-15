@@ -242,6 +242,11 @@ export class CapabilityMcpGateway {
 
   /** Evaluates whether `tool` is currently visible/callable for `taskId`. */
   isToolAllowed(taskId: string, tool: GatewayToolDefinition): boolean {
+    if (this.options.service.coordinator.parentOf(taskId)) {
+      return ["timo_ask_coordinator", "timo_memory_list", "timo_memory_read", "timo_update_task_progress"].includes(tool.name)
+        && this.options.service.getTaskView(taskId)?.task.status === "running";
+    }
+    if (tool.name === "timo_ask_coordinator") return false;
     if (!tool.requiredAction) return true;
     const view = this.options.service.getTaskView(taskId);
     if (!view) return false;
@@ -665,6 +670,16 @@ export class CapabilityMcpGateway {
   }
 
   private registerBuiltinRequestGrant(): void {
+    this.registerTool({
+      name: "timo_ask_coordinator",
+      description: "Recall the shared goal, constraints and prior answers. Only set needsDecision when a missing human decision blocks this review. Never grants permissions.",
+      inputSchema: { type: "object", required: ["question"], properties: {
+        question: { type: "string", maxLength: 800 }, needsDecision: { type: "boolean" },
+      } },
+      handler: async (args, ctx) => ({
+        data: ctx.service.askCoordinator(ctx.taskId, typeof args.question === "string" ? args.question : "", args.needsDecision === true),
+      }),
+    });
     this.registerTool({
       name: "timo_request_grant",
       description: "Request a permission grant for the current task. Tier 1 grants silently; Tier 2 pauses the task for human approval.",

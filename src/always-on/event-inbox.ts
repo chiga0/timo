@@ -213,7 +213,9 @@ export class EventInboxStore {
            ORDER BY created_at ASC
            LIMIT ?`,
         )
-        .all(targetKey, now, now, ...typeParams, limit) as InboxEventRow[];
+        // A timer occurrence owns its notification key across all retries.
+        // Keep the same per-timer lease, but never regroup different runs.
+        .all(targetKey, now, now, ...typeParams, targetKey.startsWith("timer:") ? 1 : limit) as InboxEventRow[];
 
       const claimed: InboxEventRecord[] = [];
       for (const row of rows) {

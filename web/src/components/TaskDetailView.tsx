@@ -1,3 +1,4 @@
+import { Markdown } from "./Markdown.js";
 import { useEffect, useRef, useState } from "react";
 import type {
   ExecutorDescriptor,
@@ -28,6 +29,7 @@ import { useImeGuard } from "./ime.js";
  */
 export function TaskDetailView(props: {
   detail: TaskDetail | null;
+  onAnswer: (taskId: string, questionId: string, answer: string) => void;
   events: TaskEvent[];
   executors: ExecutorDescriptor[];
   executorProviders?: Record<string, ExecutorProviderCatalog>;
@@ -156,7 +158,7 @@ export function TaskDetailView(props: {
   const providerSwitched = Boolean(activeExecutorId && detail.executorId && activeExecutorId !== detail.executorId);
   const modelSwitched = Boolean(effectiveModel && effectiveModel !== savedDefaultModel);
   const wantsSwitch = providerSwitched || modelSwitched;
-  const canInteract = detail.status !== "completed" && detail.status !== "stopping";
+  const canInteract = !detail.coordinated && detail.status !== "completed" && detail.status !== "stopping";
 
   const submitTaskComposer = (msg: string) => {
     const trimmed = msg.trim();
@@ -319,7 +321,7 @@ export function TaskDetailView(props: {
               >
                 {detail.archivedAt ? "取消归档" : "归档"}
               </button>
-              <button type="button" className="btn btn-danger btn-sm" onClick={() => setConfirmDelete(true)}>
+              <button type="button" disabled={detail.coordinated && !isTerminal} className="btn btn-danger btn-sm" onClick={() => setConfirmDelete(true)}>
                 删除
               </button>
             </>
@@ -380,7 +382,7 @@ export function TaskDetailView(props: {
               </header>
               <div className="card-body row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
                 <div className="small" style={{ color: "var(--error)" }}>{describeBlocker(blocked.summary)}<details><summary>技术详情</summary><pre style={{ whiteSpace: "pre-wrap" }}>{blocked.summary}</pre></details></div>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => props.onRetry(detail.taskId)}>
+                <button type="button" hidden={detail.coordinated} className="btn btn-primary btn-sm" onClick={() => props.onRetry(detail.taskId)}>
                   重新执行
                 </button>
               </div>
@@ -452,6 +454,29 @@ export function TaskDetailView(props: {
           <div className="task-page-grid">
             {/* Primary Left Column: Codex-style Chat Timeline (auto-collapsed tools + Markdown conclusion + Steer) */}
             <div className="task-page-main stack" style={{ gap: 14 }}>
+              {detail.reviewSteps && (
+                <section className="card" aria-label="协作分工">
+                  <header className="card-head">协作分工</header>
+                  <div className="card-body stack small">
+                    {detail.reviewSteps.map(step => (
+                      <div key={step.taskId} className="stack" style={{ overflowWrap: "anywhere" }}>
+                        <strong>{step.id} · {agentLabel(step.executorId)} · {step.waitingReason === "coordinating" ? "等待前置步骤或空位" : formatTaskStatus(step.status, step.waitingReason)}</strong>
+                        <div>{step.requestText}</div>
+                        {step.dependsOn.length > 0 && <span className="muted">依据前序报告 · {step.dependsOn.join("、")}</span>}
+                        {step.report && <details><summary>查看分析报告</summary><Markdown content={step.report} /></details>}
+                        {step.question && <form key={step.question.id} className="stack" onSubmit={event => {
+                          event.preventDefault();
+                          const answer = String(new FormData(event.currentTarget).get("answer") ?? "").trim();
+                          if (answer && step.question) props.onAnswer(detail.taskId, step.question.id, answer);
+                        }}>
+                          <label>{step.question.text}<textarea className="input" name="answer" maxLength={2000} required /></label>
+                          <button type="submit" className="btn btn-primary btn-sm">答复并继续分析</button>
+                        </form>}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
               {detail.progress && (
                 <section className="card" aria-label="任务进展">
                   <header className="card-head">{detail.progress.current}</header>
@@ -699,6 +724,7 @@ export function TaskDetailView(props: {
                     </div>
                     {watchdog && <div className="muted mono">{String((watchdog.payload as Record<string, unknown>).detail ?? "")}</div>}
                     <dl className="kv">
+                      {detail.executionObservation && <><dt>执行观测</dt><dd>{detail.executionObservation.state} · {formatDateTime(detail.executionObservation.observedAt)}</dd></>}
                       <dt>输入摘要</dt>
                       <dd className="mono">{detail.inputDigest.slice(0, 16)}…</dd>
                       <dt>thread</dt>
@@ -729,7 +755,7 @@ export function TaskDetailView(props: {
                     </details>
                   </div>
 
-                  {!isTerminal && (
+                  {!isTerminal && !detail.coordinated && (
                     <div className="stack small" style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
                       <div style={{ fontWeight: 600 }}>目标变更 Diff</div>
                       <input

@@ -938,6 +938,7 @@ export function App(): React.JSX.Element {
             )}
             {view === "task" ? (
               <TaskDetailView
+                onAnswer={(taskId, questionId, answer) => run(async () => { await api.answer(taskId, questionId, answer); })}
                 detail={state.detail}
                 events={state.events}
                 executors={state.executors}

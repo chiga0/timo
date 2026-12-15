@@ -71,7 +71,7 @@ export class TransitionWriter {
       return appended;
     });
     // Publish outside the transaction: subscribers may read or enqueue again.
-    this.bus.publish(event, this.onError);
+    this.db.afterCommit(() => this.bus.publish(event, this.onError));
     return event;
   }
 }

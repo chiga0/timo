@@ -29,6 +29,8 @@ export interface OutboxMessageRecord {
 }
 
 export interface EnqueueOutboxMessageInput {
+  /** Stable identity of an automatic timer report, independent of generated prose. */
+  timerEventId?: string;
   channel?: string;
   targetSessionId?: string | null;
   taskId?: string | null;
@@ -159,13 +161,22 @@ export class MessageOutboxStore {
     const prefs = this.getPrefs();
 
     return this.db.transaction(() => {
+      const outboxId = input.timerEventId ? `out-timer-${input.timerEventId}` : `out-${newId()}`;
+      if (input.timerEventId) {
+        const prior = this.get(outboxId);
+        if (prior) return { message: prior, deduplicated: true, suppressed: prior.status === "sent" || prior.status === "suppressed" };
+      }
+      let duplicatePending = false;
       if (dedupeKey) {
         const existing = this.db
           .prepare(
             "SELECT * FROM message_outbox WHERE dedupe_key = ? AND (status IN ('pending', 'deferred_quiet') OR (? = 1 AND status != 'failed')) LIMIT 1",
           )
           .get(dedupeKey, dedupeKey.startsWith("event-message:") ? 1 : 0) as OutboxRow | undefined;
-        if (existing) {
+        // Retain a suppressed receipt for this occurrence even if a previous
+        // occurrence already queued the same prose. A retry may rephrase it.
+        duplicatePending = Boolean(existing);
+        if (existing && !input.timerEventId) {
           return { message: toRecord(existing), deduplicated: true, suppressed: existing.status === "sent" || existing.status === "suppressed" };
         }
       }
@@ -176,7 +187,7 @@ export class MessageOutboxStore {
       let status: OutboxStatus = "pending";
       let deliverAfter = nowIso;
 
-      if (alreadyReported) {
+      if (duplicatePending || alreadyReported) {
         status = "suppressed";
       } else if (prefs.quietHoursEnabled && urgency !== "urgent" && isWithinQuietHours(nowDate, prefs)) {
         status = "deferred_quiet";
@@ -185,7 +196,6 @@ export class MessageOutboxStore {
         deliverAfter = toIso(new Date(nowDate.getTime() + prefs.digestIntervalMinutes * 60_000));
       }
 
-      const outboxId = `out-${newId()}`;
       this.db
         .prepare(
           `INSERT INTO message_outbox (
@@ -210,7 +220,7 @@ export class MessageOutboxStore {
         );
 
       const created = this.get(outboxId)!;
-      return { message: created, deduplicated: false, suppressed: status === "suppressed" };
+      return { message: created, deduplicated: duplicatePending, suppressed: status === "suppressed" };
     });
   }
 

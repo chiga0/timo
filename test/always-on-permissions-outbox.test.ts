@@ -214,9 +214,28 @@ test("MessageOutbox enforces quiet hours, digest coalescing, past_reports dedupe
   });
 });
 
-test("runAlwaysOnEvals() passes all 7 behavioral and safety eval cases", async () => {
+test("runAlwaysOnEvals() passes all 10 behavioral and safety eval cases", async () => {
   const report = await runAlwaysOnEvals();
-  assert.equal(report.total, 7);
+  assert.equal(report.total, 10);
   assert.equal(report.failed, 0, `Eval failures: ${JSON.stringify(report.cases.filter((c) => !c.passed))}`);
-  assert.equal(report.passed, 7);
+  assert.equal(report.passed, 10);
+});
+
+test("a suppressed timer occurrence stays suppressed when its retry rephrases a pending report", async () => {
+  await withTempDir(home => {
+    const { service, db } = TaskService.open(defaultConfig({}, home));
+    try {
+      const outbox = new MessageOutboxStore(db);
+      const report = { category: "timer_report" as const, dedupeKey: "timer:check:1", title: "检查", body: "完成" };
+      outbox.enqueue({ ...report, timerEventId: "first" });
+      const suppressed = outbox.enqueue({ ...report, timerEventId: "second" });
+      assert.equal(suppressed.suppressed, true);
+      const retry = outbox.enqueue({ ...report, timerEventId: "second", body: "已完成", dedupeKey: "timer:check:2" });
+      assert.equal(retry.message.outboxId, suppressed.message.outboxId);
+      assert.equal(retry.suppressed, true);
+      assert.equal(outbox.list().filter(m => m.status !== "suppressed").length, 1);
+    } finally {
+      service.close();
+    }
+  });
 });

@@ -95,6 +95,13 @@ export class ProactiveEventRunner {
   }
 
   async handleBatch(batch: InboxEventRecord[]): Promise<ProactiveBatchOutcome> {
+    const idempotencyScope = batch.map(event => event.eventId).sort().join(":");
+    // A timer may have been queued just before sleep or deferred for retry.
+    const now = Date.now();
+    batch = batch.filter((event) => {
+      const expiresAt = (event.payload as { expiresAt?: string } | null)?.expiresAt;
+      return event.eventType !== "timer_fired" || !expiresAt || Date.parse(expiresAt) >= now;
+    });
     if (batch.length === 0) return { outcome: "stay_quiet" };
     const settings = this.deps.settingsStore?.load();
     if (settings?.notifications?.proactiveEnabled === false) {
@@ -141,7 +148,7 @@ export class ProactiveEventRunner {
       model,
       readOnly: hasWebhook,
       proactiveState,
-      idempotencyScope: batch.map((event) => event.eventId).sort().join(":"),
+      idempotencyScope,
     });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
     const hasNativeMcp = Boolean(chiefToken && adapterDesc?.capabilities?.mcpGateway);
@@ -211,6 +218,7 @@ export class ProactiveEventRunner {
       const normalizedHash = sha256Hex(Buffer.from(trimmed.replace(/\s+/g, " "))).slice(0, 16);
       const dedupeKey = `${first.inboxKey}:${normalizedHash}`;
       const enqueued = this.deps.messageOutbox.enqueue({
+        timerEventId: isTimer ? first.eventId : undefined,
         targetSessionId,
         taskId: targetTaskId,
         category,

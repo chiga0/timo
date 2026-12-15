@@ -55,6 +55,8 @@ export function buildNativeAdapterPrompt(deps: {
       return [
         settingsBlock,
         memoryBlock,
+        store.getEvidence(taskId, "coordinatedReview") ? "Use timo_ask_coordinator for the shared brief and prior answers when available. Only if a human choice is essential, call with needsDecision:true and stop the turn when waiting. Never request authorization through a clarification." : "",
+        store.getEvidence(taskId, "reviewAnswers") ? `Clarifications (not authorization): ${JSON.stringify(store.getEvidence(taskId, "reviewAnswers"))}` : "",
         `Read-only Analysis Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
         `Goal: ${view.brief.goal}`,
         `Must:\n${view.brief.must.map((m) => `- ${m}`).join("\n")}`,

@@ -262,6 +262,35 @@ export async function runAlwaysOnEvals(): Promise<AlwaysOnEvalReport> {
           detail: `workerTools=${workerToolNames.join(",")}`,
         });
       }
+      const review = { requestId: "eval-team", kind: "review" as const, requestText: "核对两个独立来源并复核", executorId: "eval-echo" };
+      const plan = [
+        { id: "first", requestText: "核对来源 A" },
+        { id: "second", requestText: "核对来源 B" },
+        { id: "compare", requestText: "复核分歧", dependsOn: ["first", "second"] },
+      ];
+      const before = service.listTasks().length;
+      const { taskId } = service.createReview(review, plan);
+      const children = service.coordinator.children(taskId);
+      cases.push({
+        id: "review_fanout", description: "两项可并行，一项等候依赖，只显示总任务",
+        passed: children.map(c => c.status).join() === "accepted,accepted,waiting" && service.listTasks().length === before + 1,
+        detail: children.map(c => c.status).join(),
+      });
+      service.stopTask(taskId);
+      service.coordinator.tick();
+      cases.push({
+        id: "review_stop", description: "停止总任务后不放行下游",
+        passed: service.coordinator.children(taskId).every(c => c.status === "stopping"),
+        detail: service.coordinator.children(taskId).map(c => c.status).join(),
+      });
+      let cycleRejected = false;
+      try {
+        service.createReview({ ...review, requestId: "cycle" }, [{ ...plan[0], dependsOn: ["compare"] }, ...plan.slice(1)]);
+      } catch (error) { cycleRejected = error instanceof Error && error.message.includes("成环"); }
+      cases.push({
+        id: "review_cycle", description: "循环依赖在派发前被拒绝",
+        passed: cycleRejected && service.listTasks().length === before + 1, detail: String(cycleRejected),
+      });
     } finally {
       service.close();
     }

@@ -13,7 +13,7 @@ import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } fro
 import { resolve } from "node:path";
 import type { MemoryCategory, MemoryStore } from "../memory/store.js";
 import type { MemoryDreamer } from "../memory/dreamer.js";
-import type { TimerStore } from "../always-on/timers.js";
+import { parseMissedRunPolicy, type TimerStore } from "../always-on/timers.js";
 import type { MessageOutboxStore, OutboxUrgency } from "../always-on/message-outbox.js";
 import { redactLogText } from "../platform/adapter.js";
 
@@ -311,6 +311,16 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           enum: ["repo_delivery", "review"],
           description: "Use repo_delivery with registered Git repositories, or review for read-only analysis with optional context folders. Omitted mode defaults to repo_delivery for compatibility.",
         },
+        steps: {
+          type: "array", minItems: 2, maxItems: 6,
+          description: "Optional ONLY for multi-angle review. Up to 3 workers in parallel. Use dependsOn for a second round that reads earlier reports. Omit for simple work.",
+          items: { type: "object", required: ["id", "requestText"], additionalProperties: false, properties: {
+            id: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" },
+            requestText: { type: "string", maxLength: 4000 },
+            executorId: { type: "string" },
+            dependsOn: { type: "array", items: { type: "string" } },
+          } },
+        },
         repoNames: {
           type: "array",
           items: { type: "string" },
@@ -434,9 +444,12 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         ...(workspaceMode ? { workspaceMode } : {}),
       }));
 
+      if (mode !== "review" && args.steps !== undefined) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "协作步骤仅适用于只读分析。" } };
+      }
       const created =
         mode === "review"
-          ? deps.service.createTask({
+          ? deps.service.createReview({
               requestId: session.idempotencyScope
                 ? `chief-review-${sha256Hex(Buffer.from(stableJson({ scope: session.idempotencyScope, args })))}`
                 : `chief-review-${newId()}`,
@@ -445,6 +458,9 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
               executorId,
               model,
               repos,
+            }, args.steps, id => {
+              const issue = deps.capabilities?.dispatchIssue("review", id);
+              if (issue) throw new Error(issue.message);
             })
           : (() => {
               const checkCmd = typeof args.checkCommand === "string" ? args.checkCommand.trim() : "";
@@ -775,6 +791,15 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           kind: { type: "string", enum: ["followup", "schedule"] },
           name: { type: "string", description: "Short label for this timer" },
           prompt: { type: "string", description: "Instruction to run when the timer fires" },
+          missedRunPolicy: {
+            type: "object",
+            description: "On wake: skip after 1 minute, latest within graceMinutes (default 180), always catch up once regardless of delay (default).",
+            properties: {
+              strategy: { type: "string", enum: ["skip", "latest", "always"] },
+              graceMinutes: { type: "integer", minimum: 1, maximum: 525600 },
+            },
+            required: ["strategy"],
+          },
           delayMinutes: { type: "number", description: "Minutes from now (for followup)" },
           runAt: { type: "string", description: "ISO timestamp (for followup)" },
           cronExpr: { type: "string", description: "5-field cron expression e.g. '0 9 * * 1-5' (for schedule)" },
@@ -798,6 +823,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           typeof args.intervalMinutes === "number" && args.intervalMinutes > 0 ? Math.round(args.intervalMinutes * 60_000) : undefined;
         try {
           const timer = timers.create({
+            missedRunPolicy: parseMissedRunPolicy(args.missedRunPolicy),
             idempotencyKey: session.idempotencyScope ? stableJson({ scope: session.idempotencyScope, args }) : undefined,
             kind,
             name,

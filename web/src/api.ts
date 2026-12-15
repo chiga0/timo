@@ -189,6 +189,7 @@ export interface UnreadResults {
 }
 
 export interface TaskSummary {
+  coordinated?: boolean;
   progress?: { current: string; completed: string; next: string; needsUser: boolean; lastActivityAt: string };
   taskId: string;
   title?: string;
@@ -209,6 +210,9 @@ export interface TaskSummary {
 }
 
 export interface TaskDetail extends TaskSummary {
+  reviewSteps?: Array<{ id: string; taskId: string; executorId: string; requestText: string; dependsOn: string[];
+    status: string; waitingReason: string | null; report?: string; question?: { id: string; text: string } }>;
+  executionObservation?: { state: string; observedAt: string };
   requestText?: string;
   kind?: "sse_log" | "repo_delivery" | "review" | "assistant_chat";
   executorId?: string | null;
@@ -386,6 +390,8 @@ export interface MemoryEntryMeta {
 }
 
 export interface TimerRecord {
+  missedRunPolicy: { strategy: "skip" | "latest" | "always"; graceMinutes?: number };
+  lastSkippedAt: string | null;
   timerId: string;
   kind: "followup" | "schedule";
   name: string;
@@ -871,6 +877,12 @@ export class Api {
     });
   }
 
+  answer(taskId: string, questionId: string, answer: string) {
+    return this.call(`/api/tasks/${encodeURIComponent(taskId)}/answer`, {
+      method: "POST", body: JSON.stringify({ questionId, answer }),
+    });
+  }
+
   stop(taskId: string): Promise<{ status: string }> {
     return this.call(`/api/tasks/${encodeURIComponent(taskId)}/stop`, { method: "POST", body: JSON.stringify({ reason: "user_requested" }) });
   }
@@ -964,6 +976,7 @@ export class Api {
   }
 
   createTimer(input: {
+    missedRunPolicy?: TimerRecord["missedRunPolicy"];
     kind: "followup" | "schedule";
     name: string;
     prompt: string;
@@ -974,7 +987,7 @@ export class Api {
     return this.call("/api/timers", { method: "POST", body: JSON.stringify(input) });
   }
 
-  updateTimer(timerId: string, patch: { enabled?: boolean }): Promise<{ timer: TimerRecord }> {
+  updateTimer(timerId: string, patch: { enabled?: boolean; missedRunPolicy?: TimerRecord["missedRunPolicy"] }): Promise<{ timer: TimerRecord }> {
     return this.call(`/api/timers/${encodeURIComponent(timerId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),

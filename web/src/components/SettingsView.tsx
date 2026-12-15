@@ -107,6 +107,8 @@ export function SettingsView(props: {
   const [outboxMsgs, setOutboxMsgs] = useState<OutboxMessageRecord[]>([]);
   const [evalReport, setEvalReport] = useState<AlwaysOnEvalReport | null>(null);
   const [newTimerKind, setNewTimerKind] = useState<"followup" | "schedule">("schedule");
+  const [missedStrategy, setMissedStrategy] = useState<TimerRecord["missedRunPolicy"]["strategy"]>("always");
+  const [graceMinutes, setGraceMinutes] = useState("180");
   const [newTimerName, setNewTimerName] = useState("");
   const [newTimerPrompt, setNewTimerPrompt] = useState("");
   const [newTimerSpec, setNewTimerSpec] = useState("0 9 * * 1-5");
@@ -1792,6 +1794,21 @@ export function SettingsView(props: {
                         onChange={(e) => setNewTimerPrompt(e.target.value)}
                       />
                     </div>
+                    <label className="stack" style={{ gap: 4 }}>
+                      <span className="field-label">电脑休眠或服务离线时错过跟进</span>
+                      <select className="input" value={missedStrategy} onChange={(e) => setMissedStrategy(e.target.value as typeof missedStrategy)}>
+                        <option value="always">恢复后补一次</option>
+                        <option value="latest">在指定时间内补一次</option>
+                        <option value="skip">延迟超过 1 分钟就跳过</option>
+                      </select>
+                    </label>
+                    {missedStrategy === "latest" && (
+                      <label className="stack" style={{ gap: 4 }}>
+                        <span className="field-label">距最近一次计划最多延迟（分钟）</span>
+                        <input className="input" type="number" min={1} max={525600} value={graceMinutes}
+                          onChange={(e) => setGraceMinutes(e.target.value)} />
+                      </label>
+                    )}
                   </div>
                   <div className="row" style={{ justifyContent: "flex-end" }}>
                     <button
@@ -1804,12 +1821,19 @@ export function SettingsView(props: {
                             setErrorMsg("请填写定时器名称与执行指令。");
                             return;
                           }
+                          const grace = Number(graceMinutes);
+                          if (missedStrategy === "latest" && (!Number.isInteger(grace) || grace < 1 || grace > 525600)) {
+                            setErrorMsg("最大延迟应为 1 至 525600 之间的整数分钟。");
+                            return;
+                          }
+                          const missedRunPolicy = { strategy: missedStrategy, graceMinutes: missedStrategy === "latest" ? grace : undefined };
                           if (newTimerKind === "schedule") {
                             const [hour, minute] = scheduleTime.split(":").map(Number);
                             if (schedulePreset !== "advanced" && (!Number.isInteger(hour) || !Number.isInteger(minute) || hour! < 0 || hour! > 23 || minute! < 0 || minute! > 59)) {
                               setErrorMsg("请选择有效的跟进时间。"); return;
                             }
                             await api.createTimer({
+                              missedRunPolicy,
                               kind: "schedule",
                               name: newTimerName.trim(),
                               prompt: newTimerPrompt.trim(),
@@ -1822,6 +1846,7 @@ export function SettingsView(props: {
                               return;
                             }
                             await api.createTimer({
+                              missedRunPolicy,
                               kind: "followup",
                               name: newTimerName.trim(),
                               prompt: newTimerPrompt.trim(),
@@ -1854,7 +1879,14 @@ export function SettingsView(props: {
                             </div>
                             <div className="muted" style={{ fontSize: 12 }}>{t.prompt}</div>
                             {t.status === "active" && t.enabled && <div className="muted small">下次跟进：{new Date(t.nextRunAt).toLocaleString()}</div>}
-                            <details className="small muted"><summary>计划详情</summary>{t.cronExpr ?? "仅跟进一次"}</details>
+                            {t.lastSkippedAt && (!t.lastRunAt || t.lastSkippedAt > t.lastRunAt) &&
+                              <div className="muted small">已跳过过期跟进（{new Date(t.lastSkippedAt).toLocaleString()}）</div>}
+                            <details className="small muted">
+                              <summary>计划详情</summary>
+                              {t.cronExpr ?? (t.intervalMs ? `每 ${t.intervalMs / 60_000} 分钟` : "仅跟进一次")} · {" "}
+                              {t.missedRunPolicy.strategy === "skip" ? "延迟超过 1 分钟就跳过" :
+                                t.missedRunPolicy.strategy === "latest" ? `延迟 ${t.missedRunPolicy.graceMinutes} 分钟内补一次` : "恢复后补一次"}
+                            </details>
                           </div>
                           <div className="row" style={{ gap: 6 }}>
                             {t.status === "active" && (

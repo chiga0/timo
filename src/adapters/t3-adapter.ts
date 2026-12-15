@@ -75,7 +75,7 @@ export class T3ExecutionAdapter implements ExecutionAdapter {
         emit("status", `t3 run ${waited.status}`);
         const status = waited.status === "completed" ? "succeeded" : "failed";
         return {
-          runId,
+          runId: request.runId,
           externalId: launched.threadId,
           status,
           exitCode: status === "succeeded" ? 0 : 1,
@@ -83,11 +83,11 @@ export class T3ExecutionAdapter implements ExecutionAdapter {
         };
       }
       emit("error", "t3 run exceeded the deadline");
-      return { runId, externalId: launched.threadId, status: "timed_out", exitCode: null, output: "" };
+      return { runId: request.runId, externalId: launched.threadId, status: "timed_out", exitCode: null, output: "" };
     } catch (error) {
       const message = error instanceof T3Error ? `${error.kind}: ${error.message}` : error instanceof Error ? error.message : String(error);
       emit("error", message);
-      return { runId: request.runId, externalId: null, status: "failed", exitCode: null, output: "" };
+      return { runId: request.runId, externalId: this.runs.get(request.runId)?.threadId ?? null, status: "failed", exitCode: null, output: "" };
     } finally {
       await client.close().catch(() => undefined);
     }
@@ -97,7 +97,7 @@ export class T3ExecutionAdapter implements ExecutionAdapter {
   async resume(runId: string): Promise<SpawnResult> {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`run ${runId} is not known to this process; it cannot be resumed`);
-    return { runId: run.runId, externalId: run.threadId, status: "failed", exitCode: null, output: "resume requires a fresh read; handled by the scheduler" };
+    return { runId, externalId: run.threadId, status: "failed", exitCode: null, output: "resume requires a fresh read; handled by the scheduler" };
   }
 
   /** T3 has no message injection into a running turn. */

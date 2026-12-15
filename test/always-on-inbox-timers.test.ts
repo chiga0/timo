@@ -179,6 +179,7 @@ test("Cron parser, TimerStore/Scheduler (no wake storm), and ProactiveEventRunne
       assert.equal(scheduler.tick(new Date("2026-12-08T12:05:00.000Z")), 1);
       assert.equal(timerStore.get(fu.timerId)?.status, "done");
 
+      let output = "[NO_OP]";
       // ProactiveEventRunner with [NO_OP] stays completely quiet
       const registry = new ExecutorRegistry();
       registry.register({
@@ -187,7 +188,7 @@ test("Cron parser, TimerStore/Scheduler (no wake storm), and ProactiveEventRunne
           return { id: "qwen-code", kind: "cli", available: true, capabilities: {} };
         },
         async spawn(req) {
-          return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "[NO_OP]" };
+          return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output };
         },
         async resume() {
           return { runId: "r", externalId: null, status: "succeeded", exitCode: 0, output: "[NO_OP]" };
@@ -215,6 +216,14 @@ test("Cron parser, TimerStore/Scheduler (no wake storm), and ProactiveEventRunne
       assert.equal(outboxStore.list().length, 0);
       assert.equal(chatStore.list(20).length, 0);
       assert.equal(service.listInbox().length, 0);
+      const event = eventInbox.list({}).find(item => item.inboxKey === "timer:" + sched.timerId)!;
+      output = "CI 已通过";
+      const original = await proactive.handleBatch([event]);
+      output = "所有检查均已通过";
+      const retry = await proactive.handleBatch([event]);
+      assert.equal(original.outcome, "outbox_enqueued");
+      assert.deepEqual(retry, original);
+      assert.equal(outboxStore.list().length, 1);
     } finally {
       service.close();
     }
@@ -459,6 +468,82 @@ test("Audit regressions: TimerStore impossible cron fast-fail, update nextRunAt,
       assert.equal(outboxStore.list().length, 0);
     } finally {
       await gateway.close();
+      service.close();
+    }
+  });
+});
+
+test("missed timers resume once, expire atomically and keep interval cadence after a restart", async () => {
+  await withTempDir(async (home) => {
+    const initial = TaskService.open(defaultConfig({}, home));
+    const timers = new TimerStore(initial.db);
+    const start = new Date(2026, 0, 12, 9, 0);
+    const nextRunAt = start.toISOString();
+    const now = new Date(2026, 0, 12, 12, 10);
+    const base = { name: "check", prompt: "fixture", nextRunAt };
+    const expired = timers.create({ ...base, kind: "followup", missedRunPolicy: { strategy: "skip" } });
+    const hourly = timers.create({
+      ...base, kind: "schedule", cronExpr: "0 * * * *", missedRunPolicy: { strategy: "latest", graceMinutes: 10 },
+    });
+    const interval = timers.create({
+      ...base, kind: "schedule", intervalMs: 3_600_000, missedRunPolicy: { strategy: "latest", graceMinutes: 9 },
+    });
+    const legacy = timers.create({ ...base, kind: "followup" });
+    initial.service.close();
+
+    const { service, db } = TaskService.open(defaultConfig({}, home));
+    try {
+      const timerStore = new TimerStore(db);
+      const eventInbox = new EventInboxStore(db);
+      const scheduler = new TimerScheduler({ timerStore, eventInbox });
+      assert.equal(scheduler.tick(now), 2);
+      assert.equal(scheduler.tick(now), 0);
+      assert.equal(timerStore.get(expired.timerId)?.status, "done");
+      assert.equal(timerStore.get(expired.timerId)?.lastRunAt, null);
+      assert.equal(timerStore.get(expired.timerId)?.lastSkippedAt, now.toISOString());
+      assert.equal(timerStore.get(interval.timerId)?.nextRunAt, new Date(2026, 0, 12, 13, 0).toISOString());
+      assert.equal(timerStore.get(interval.timerId)?.runCount, 0);
+      assert.equal(timerStore.get(hourly.timerId)?.runCount, 1);
+      const overlapping = timerStore.create({
+        ...base, kind: "schedule", intervalMs: 3_600_000, missedRunPolicy: { strategy: "latest", graceMinutes: 180 },
+      });
+      const queued = timerStore.fireTimer(overlapping.timerId, eventInbox, start)!;
+      const payload = eventInbox.list({}).find(e => e.eventId === queued.eventId)!.payload as { expiresAt: string };
+      assert.equal(Date.parse(payload.expiresAt), start.getTime() + 3_600_000 - 1);
+      assert.equal(timerStore.get(legacy.timerId)?.runCount, 1);
+      assert.equal(eventInbox.list({}).length, 3);
+      assert.throws(() => timerStore.update(interval.timerId, { missedRunPolicy: { strategy: "latest", graceMinutes: 0 } }));
+      assert.deepEqual(timerStore.update(interval.timerId, { missedRunPolicy: { strategy: "latest" } })?.missedRunPolicy,
+        { strategy: "latest", graceMinutes: 180 });
+      assert.ok(timerStore.fireTimer(interval.timerId, eventInbox, now, { force: true }));
+      assert.equal(eventInbox.list({}).length, 4);
+      assert.ok(timerStore.fireTimer(overlapping.timerId, eventInbox, now));
+      const claim = { inboxKey: "timer:" + overlapping.timerId, owner: "timer-test", leaseMs: 1000 };
+      const first = eventInbox.claimBatch({ ...claim, now: now.toISOString() });
+      assert.deepEqual(first.map(e => e.eventId), [queued.eventId]);
+      const retry = eventInbox.claimBatch({ ...claim, now: new Date(now.getTime() + 2000).toISOString() });
+      assert.deepEqual(retry.map(e => e.eventId), [queued.eventId]);
+    } finally {
+      service.close();
+    }
+  });
+});
+
+test("queued follow-up past its grace window is consumed without invoking the executor", async () => {
+  await withTempDir(async (home) => {
+    const { service, db } = TaskService.open(defaultConfig({}, home));
+    try {
+      const eventInbox = new EventInboxStore(db);
+      const timers = new TimerStore(db);
+      const nextRunAt = new Date(Date.now() - 120_000);
+      const timer = timers.create({ kind: "followup", name: "meeting", prompt: "fixture",
+        nextRunAt: nextRunAt.toISOString(), missedRunPolicy: { strategy: "skip" } });
+      const event = timers.fireTimer(timer.timerId, eventInbox, nextRunAt);
+      assert.ok(event);
+      const runner = new ProactiveEventRunner({ service, eventInbox, home, executors: new ExecutorRegistry() });
+      const outcome = await runner.handleBatch(eventInbox.list({}));
+      assert.equal(outcome.outcome, "stay_quiet");
+    } finally {
       service.close();
     }
   });

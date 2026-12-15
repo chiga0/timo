@@ -32,3 +32,28 @@ export function parkRecoveryFailure(
     },
   });
 }
+
+/** 仅记录可证实的进程状态。发送中断请求本身不能证明进程已经退出。 */
+export interface ExecutionObservation {
+  state: "start_unknown" | "running" | "exited" | "lost" | "stop_unknown";
+  generation: number;
+  runId: string;
+  observedAt: string;
+}
+
+export function observeExecution(
+  store: TaskStore, taskId: string, generation: number, runId: string, state: ExecutionObservation["state"],
+): void {
+  const task = store.get(taskId);
+  if (!task) return;
+  const key = `executionObservation:${runId}`;
+  const previous = store.getEvidence<ExecutionObservation>(taskId, key);
+  if (previous?.state === "exited" || previous?.state === state) return;
+  if (previous?.state === "stop_unknown" && state !== "exited") return;
+  const observedAt = new Date().toISOString();
+  const observation: ExecutionObservation = { state, generation, runId, observedAt };
+  store.setEvidence(taskId, key, observation, observedAt);
+  if (task.runId === runId && store.executionFor(taskId)?.generation === generation) {
+    store.setEvidence(taskId, "executionObservation", observation, observedAt);
+  }
+}

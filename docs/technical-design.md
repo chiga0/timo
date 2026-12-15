@@ -134,3 +134,16 @@ sequenceDiagram
 5. 独立验收环境和任务总预算，覆盖远端资源、会诊、重试与退出清理。
 
 云端能力只有在真实环境通过断网恢复、旧运行撤权、制品一致性和独立验收后才可标为可用。当前界面不提供未实现的云端选项。
+
+
+## 协作评审接口
+
+`POST /api/tasks` 与总助理派单工具的只读分析支持 steps。HTTP 示例：
+
+```json
+{"kind":"review","requestId":"sample-review","executorId":"codex","requestText":"复核方案","steps":[{"id":"logic","requestText":"检查逻辑"},{"id":"compat","requestText":"检查兼容性"},{"id":"verify","dependsOn":["logic","compat"],"requestText":"逐条验证发现"}]}
+```
+
+子任务可选 executorId。详情 reviewSteps 展示依赖、执行器、状态和待答问题。Worker 调用 timo_ask_coordinator({question,needsDecision})，默认只查约定，确需用户决定才设为 true。通过 POST /api/tasks/:id/answer 提交 questionId、answer，按问题编号防重复。
+
+定时器 missedRunPolicy.strategy 默认 always，恢复后补一次。skip 允许一分钟调度抖动，latest 只补有效期内最近一次，graceMinutes 默认 180。已入队事件在消费前再次核对过期时间。

@@ -269,3 +269,7 @@ provider CLI 版本 / instance 标识 / model：
 证据仅使用合成数据，导出前去除 token、配对 URL、账号信息、真实目录与对话内容。若使用 Usage 面板，标注其为 API 等价估算，不能当订阅账单或完整任务成本；部分文本生成调用不在统计中。[统计边界](https://github.com/pingdotgg/t3code/blob/9e385083d6255d4f4a94153ed25533f309f0da16/docs/user/usage.md#L9)。
 
 优先采用已经通过探测的最小路径。只有选用外部事件订阅时，才要求其重连与权限断言通过；不为它或第三执行器增加首版门槛。任何失败先缩小到具体版本、接口与输入，不因源码存在或一次模型回答正确就宣布集成完成。
+
+### 执行回执归属（统一适配器）
+
+`T3ExecutionAdapter` 的 `spawn` 结果和事件沿用调用方的 `request.runId`，与执行代次一起核对。上游返回的运行编号仅供该适配器对原线程调用 `wait`、`stop`；不直接替代本地派发编号。T3 MCP 命令和版本不变。用 `npm run build:server` 后执行 `node --test dist/test/execution-ownership.test.js` 核对合成传输的两套编号。本次未运行真实 T3。
