@@ -6,8 +6,13 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { defaultConfig } from "../src/config.js";
+import { TaskService } from "../src/service/task-service.js";
+import { TimerStore } from "../src/always-on/timers.js";
+import { ChatStore } from "../src/store/chat.js";
+import { EventLedger } from "../src/events/ledger.js";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const script = resolve("scripts/soak-72h.mjs");
@@ -135,39 +140,172 @@ test("launchd workload waits for readiness, skips missed slots and collects once
   }
 });
 
-test("functional acceptance checks all scheduled receipts, automatic routes and key results independently of uptime", async () => {
+async function acceptanceFixture(elapsed = 4320, pendingAssistant = false) {
   const { exercise, evaluate } = await import(pathToFileURL(resolve("scripts/soak-workload.mjs")).href);
-  const text = "验收提醒 R72";
-  const receipts = Array.from({ length: 153 }, (_, i) => ({
-    category: "timer_report", status: "sent", body: i < 144 ? text : "余量 86",
-    sentAt: new Date(first + minute * (i < 144 ? 4 + i * 30 : 5 + (i - 144) * 480)).toISOString(),
-  }));
-  const messages: Array<{ role: string; content: string; taskId?: string; executorId?: string; status?: string; updatedAt?: string }> = [];
-  const tasks = [];
-  for (let i = 0; i < 6; i++) {
+  const sessionId = "synthetic-chat";
+  const iso = (minutes: number) => new Date(first + minutes * minute).toISOString();
+  const timers = [
+    { timerId: "timer-r", sessionId, action: "reminder", name: "耐久验收 · 原文", runCount: 0 },
+    { timerId: "timer-a", sessionId, action: "assistant", name: "耐久验收 · 核算", runCount: 0 },
+  ];
+  const events = [], receipts = [], tasks = [];
+  const messages: Array<{
+    sessionId: string; role: string; content: string; status: string; createdAt: string;
+    taskId?: string; executorId?: string; updatedAt?: string;
+  }> = [];
+  for (const timer of timers) {
+    const { timerId, action } = timer;
+    const reminder = action === "reminder";
+    const pending = !reminder && pendingAssistant;
+    for (let at = reminder ? 4 : 5; at <= elapsed; at += reminder ? 30 : 480) {
+      const runCount = ++timer.runCount;
+      const eventId = "evt-" + timerId + "-" + runCount;
+      events.push({
+        eventId, source: "timer", sourceEventId: timerId + ":run:" + runCount, sessionId,
+        eventType: "timer_fired", status: pending ? "processing" : "done",
+        payload: { timerId, action, runCount, firedAt: iso(at) },
+      });
+      if (pending) continue;
+      const sentAt = iso(at + 0.1);
+      const title = reminder ? "提醒" : "定时跟进：耐久验收 · 核算";
+      const body = reminder ? "验收提醒 R72" : "余量 86";
+      receipts.push({
+        outboxId: "out-timer-" + eventId, channel: "main_chat", targetSessionId: sessionId,
+        category: "timer_report", status: "sent", title, body, sentAt,
+      });
+      messages.push({ sessionId, role: "assistant", status: "done", createdAt: sentAt, content: "**" + title + "**\n\n" + body });
+    }
+  }
+  for (let i = 0; i < 6 && i * 720 < elapsed; i++) {
     const { expected, direct, text } = exercise(i);
-    const updatedAt = new Date(first + minute * (i * 720 + 3)).toISOString();
-    messages.push({ role: "user", content: text });
-    messages.push({ role: "assistant", updatedAt, executorId: "qwen-code", status: "done", content: direct ? expected : "开始核对" });
+    const updatedAt = iso(i * 720 + 3);
+    const turn = { sessionId, createdAt: iso(i * 720), status: "done" };
+    messages.push({ ...turn, role: "user", content: text });
+    messages.push({ ...turn, role: "assistant", updatedAt, executorId: "qwen-code", content: direct ? expected : "开始核对" });
     if (!direct) {
-      messages.push({ role: "task_card", taskId: String(i), content: "对账" });
+      messages.push({ ...turn, role: "task_card", taskId: String(i), content: "对账" });
       tasks.push({ taskId: String(i), updatedAt, kind: "review", status: "completed", result: { assistantText: "应收合计 " + expected } });
     }
   }
-  messages.push(...receipts.map(m => ({ role: "assistant", content: m.body })));
+  messages.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const sample = {
-    startMs: first, now: first + 4320 * minute, final: true, messages, receipts, tasks,
-    timers: [{ action: "reminder", name: "耐久验收 · 原文", runCount: 144 },
-      { action: "assistant", name: "耐久验收 · 核算", runCount: 9 }],
+    startMs: first, now: first + elapsed * minute, final: elapsed === 4320,
+    sessionId, messages, receipts, tasks, timers, events,
   };
+  return { sample, evaluate };
+}
+
+test("functional acceptance checks all scheduled receipts, automatic routes and key results independently of uptime", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const { messages, receipts, tasks } = sample;
   assert.deepEqual(evaluate(sample).issues, []);
   for (const patch of [
     { messages: messages.slice(1) }, { messages: messages.slice(0, -1) }, { messages: [messages[0], ...messages] },
     { receipts: receipts.slice(1) }, { receipts: [...receipts, receipts[0]] }, { tasks: [] },
     { timers: sample.timers.slice(1) },
   ]) assert.ok(evaluate({ ...sample, ...patch }).issues.length > 0);
-  const late = receipts.map((r, i) => i ? r : { ...r, sentAt: new Date(first + 8 * minute).toISOString() });
-  assert.ok(evaluate({ ...sample, receipts: late }).issues.length > 0);
+  const sentAt = new Date(first + 8 * minute).toISOString();
+  const late = receipts.map((r, i) => i ? r : { ...r, sentAt });
+  const lateMessages = messages.map(m => m.createdAt === receipts[0]!.sentAt ? { ...m, createdAt: sentAt } : m);
+  assert.ok(evaluate({ ...sample, receipts: late, messages: lateMessages }).issues.length > 0);
+  const failedStep = tasks.map((t, i) => i ? t : { ...t, reviewSteps: [{ status: "failed" }] });
+  assert.ok(evaluate({ ...sample, tasks: failedStep }).issues.length > 0);
   tasks[0]!.result.assistantText = "账面合计错误 11789.01";
   assert.equal(evaluate(sample).reviews.length, 2);
+});
+
+test("timer acceptance rejects altered reminders and incorrect answers even if chat mirrors the outbox", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  for (const [index, body] of [[0, "改写：验收提醒 R72"], [144, "余量 -86"], [144, "余量 86.5"], [144, "余量 186"]] as const) {
+    const changed = structuredClone(sample);
+    const receipt = changed.receipts[index]!;
+    receipt.body = body;
+    changed.messages.find(m => m.createdAt === receipt.sentAt)!.content = "**" + receipt.title + "**\n\n" + body;
+    assert.ok(evaluate(changed).issues.length > 0, body);
+  }
+});
+
+test("each occurrence must have its own event, matching receipt and one visible message in the requested session", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const { messages, receipts, events } = sample;
+  const firstReminder = messages.find(m => m.createdAt === receipts[0]!.sentAt)!;
+  const duplicate = messages.map(m => m.createdAt === receipts[1]!.sentAt ? firstReminder : m);
+  const quote = { ...firstReminder, executorId: "qwen-code", content: "你说的是验收提醒 R72，对吗？" };
+  assert.deepEqual(evaluate({ ...sample, messages: [...messages, quote] }).issues, []);
+  const bad: Record<string, Partial<typeof sample>> = {
+    "ordinary reply cannot replace a reminder": { messages: messages.map(m => m === firstReminder ? quote : m) },
+    "extra visible copy has a new timestamp": { messages: [...messages, { ...firstReminder, createdAt: started }] },
+    "duplicate visible reminder hides a missing one": { messages: duplicate },
+    "chat in another session": { messages: messages.map(m => m === firstReminder ? { ...m, sessionId: "other" } : m) },
+    "wrong receipt target": { receipts: receipts.map((r, i) => i ? r : { ...r, targetSessionId: "other" }) },
+    "wrong receipt channel": { receipts: receipts.map((r, i) => i ? r : { ...r, channel: "other" }) },
+    "duplicate receipt id": { receipts: receipts.map((r, i) => i ? r : { ...r, outboxId: receipts[1]!.outboxId }) },
+    "wrong event source": { events: events.map((e, i) => i ? e : { ...e, sourceEventId: events[1]!.sourceEventId }) },
+    "wrong event session": { events: events.map((e, i) => i ? e : { ...e, sessionId: "other" }) },
+    "wrong event occurrence": { events: events.map((e, i) => i ? e : { ...e, payload: { ...e.payload, runCount: 2 } }) },
+    "wrong timer id": { events: events.map((e, i) => i ? e : { ...e, payload: { ...e.payload, timerId: "other" } }) },
+    "wrong timer target": { timers: sample.timers.map((t, i) => i ? t : { ...t, sessionId: "other" }) },
+    "missing event": { events: events.slice(1) },
+  };
+  for (const [reason, patch] of Object.entries(bad)) {
+    assert.ok(evaluate({ ...sample, ...patch }).issues.length > 0, reason);
+  }
+});
+
+test("assistant delivery pending 25 minutes after firing is valid until its 30-minute deadline", async () => {
+  const { sample, evaluate } = await acceptanceFixture(30, true);
+  const result = evaluate(sample);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.timerResults.find((t: { action: string }) => t.action === "assistant").pending, 1);
+  // The second reminder is already due at +34 minutes. Only the assistant is missing.
+  const { sample: due } = await acceptanceFixture(35, true);
+  assert.deepEqual(evaluate({ ...due, now: due.now - 1 }).issues, []);
+  assert.ok(evaluate(due).issues.length > 0);
+});
+
+test("independent inspection replays committed samples and sees failures after recovery without modifying the database", async t => {
+  const root = directory(t);
+  const home = join(root, "home");
+  const results = join(root, "results");
+  mkdirSync(home);
+  mkdirSync(results);
+  const { service, db } = TaskService.open(defaultConfig({}, home));
+  t.after(() => service.close());
+  const sessionId = new ChatStore(db).defaultSessionId();
+  const timers = new TimerStore(db);
+  timers.create({ name: "耐久验收 · 原文", prompt: "synthetic-test-only", action: "reminder", kind: "schedule", sessionId, intervalMs: 30 * minute });
+  timers.create({ name: "耐久验收 · 核算", prompt: "synthetic-test-only", action: "assistant", kind: "schedule", sessionId, intervalMs: 480 * minute });
+  const url = "http://127.0.0.1:18872";
+  const { advance } = await import(pathToFileURL(script).href);
+  const sample = { ...entry(0), at: Date.now(), url };
+  const log = JSON.stringify(sample) + "\n";
+  const state = { ...advance({}, sample), url, offset: Buffer.byteLength(log) };
+  const save = (name: string, data: unknown) => writeFileSync(join(results, name), JSON.stringify(data));
+  writeFileSync(join(root, "versions.json"), JSON.stringify({ url }));
+  save("checkpoint.json", state);
+  save("supervisor.json", { starts: 1, lastSlot: 0 });
+  writeFileSync(join(results, "samples.ndjson"), log + '{"uncommitted"');
+  const cmd = [resolve("scripts/soak-inspect.mjs"), root];
+  const changes = () => db.prepare("PRAGMA data_version").get();
+  const before = changes();
+  const inspected = await invoke(process.execPath, cmd);
+  assert.equal(JSON.parse(inspected.stdout).status, "running");
+  assert.doesNotMatch(inspected.stdout, /synthetic-test-only/);
+  assert.deepEqual(changes(), before);
+  assert.equal(readFileSync(join(results, "samples.ndjson"), "utf8"), log + '{"uncommitted"');
+  const task = service.createTask({ requestId: "recover", kind: "review", requestText: "synthetic-test-only" });
+  new EventLedger(db).append({ type: "task_failed", taskId: task.taskId, idempotencyKey: "earlier-attempt", payload: {} });
+  service.completeAssistantChat(task.taskId, "fixture", "synthetic-test-only");
+  assert.equal(service.getTask(task.taskId).status, "completed");
+  save("checkpoint.json", { ...state, samples: 2 });
+  await assert.rejects(invoke(process.execPath, cmd), (err: { code: number; stdout: string }) => {
+    assert.equal(err.code, 1);
+    const data = JSON.parse(err.stdout);
+    assert.equal(data.failures, 1);
+    assert.match(data.issues.join(","), /采样重放不符/);
+    assert.doesNotMatch(err.stdout, /synthetic-test-only/);
+    return true;
+  });
+  writeFileSync(join(results, "samples.ndjson"), "");
+  await assert.rejects(invoke(process.execPath, cmd), { code: 2 });
 });

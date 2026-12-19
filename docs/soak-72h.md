@@ -31,6 +31,7 @@ node scripts/soak-launchd.mjs install "$ROOT"
 
 ```sh
 node scripts/soak-launchd.mjs status "$ROOT"
+node scripts/soak-inspect.mjs "$ROOT"
 cat "$ROOT/results/report.md" "$ROOT/results/acceptance.md"
 tail "$ROOT/results/supervisor.ndjson"
 launchctl print "gui/$(id -u)/io.timo.soak-18872"
@@ -51,6 +52,14 @@ launchctl print "gui/$(id -u)/io.timo.soak-18872"
 - 每半小时写入 `workload.ndjson` 和中文 `acceptance.md`，最后一次检查核对总数。观察期间可以按需查看合成任务详情，避免手动向隔离实例添加消息或任务。
 
 本轮要求文字提醒在计划时间后 90 秒内送达，定时核算与对话每轮在 30 分钟内完成。计时以真实回执和任务更新时间为准，缺失检查轮次也计为异常。
+
+## 独立复核
+
+在本仓库完成构建后，运行上方的 `soak-inspect.mjs`。它可以在运行中或结束后复查已启动的验收，使用本次验收的独立 SQLite 和采样文件。它以只读事务取得一致的任务、聊天与定时记录，重放检查点已确认的健康采样，检查失败事件、监督进程状态和工作负载轮次。命令输出汇总数字和问题类型，无需登录令牌，也不会修改原来的快照或报告。
+
+- 每次触发都按计划 ID 和次数找到唯一事件。核对发送回执的目标、渠道、时间和正文，再逐条匹配主聊天中的同一条消息。一次缺失和另一次重复会分别被发现。普通回答里引用提醒内容不计为投递。
+- `pending` 代表仍在交付时限内。执行中且尚无异常显示 `running`，进程结束且各项通过才显示 `passed`。发现异常时返回 `check` 并退出 1。无法取得完整证据时退出 2，先检查目录、构建和服务状态。
+- 旧快照的原报告采用总量核对。若独立复核和原报告不一致，保留两份证据并查明原因。服务是否仍存活还需结合 launchctl、端口和健康接口确认。
 
 ## 验收与排障
 

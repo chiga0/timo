@@ -20,7 +20,65 @@ export function exercise(i) {
     "逐笔核算，交叉核对两批应收合计，查出差额给出排查顺序和验收结论。只用本轮数据，无需联网或写文件。" };
 }
 
-export function evaluate({ startMs, now, timers, messages, receipts, tasks, final }) {
+// Verify individual runs. A duplicate chat message must never make up for a missing one.
+// The outbox transaction stamps the chat row and its receipt with exactly the same time.
+function checkDeliveries(spec, sample, issues) {
+  const { action, name, intervalMs, offset, prompt } = spec;
+  const { startMs, now, timers, events, receipts, messages, sessionId } = sample;
+  const expected = Math.max(0, 1 + Math.floor((now - startMs - offset) / intervalMs));
+  const matches = timers.filter(t => t.name === name && t.action === action);
+  const timer = matches[0];
+  const runs = timer?.runCount ?? 0;
+  let sent = 0, visible = 0, pending = 0;
+  const invalid = new Set();
+  if (matches.length !== 1 || !sessionId || !timer?.timerId || timer.sessionId !== sessionId ||
+      runs > expected || timer.enabled === false || timer.lastSkippedAt) invalid.add("计划");
+  const triggered = events.filter(e => e.payload?.timerId === timer?.timerId);
+  if (triggered.length !== runs) invalid.add("触发次数");
+  for (let index = 1; index <= expected; index++) {
+    const due = startMs + offset + (index - 1) * intervalMs;
+    const deadline = due + (action === "reminder" ? 90_000 : hour / 2);
+    const event = triggered.find(e => e.payload.runCount === index);
+    if (!event && index > runs && now < deadline) {
+      pending++;
+      continue;
+    }
+    if (!event || event.eventType !== "timer_fired" || event.source !== "timer" || event.sourceEventId !== timer?.timerId + ":run:" + index ||
+        event.payload.action !== action || event.sessionId !== sessionId ||
+        !Number.isFinite(Date.parse(event.payload.firedAt)) || Date.parse(event.payload.firedAt) < due) {
+      invalid.add("触发记录");
+      continue;
+    }
+    const linked = receipts.filter(r => r.outboxId === "out-timer-" + event.eventId);
+    const receipt = linked[0];
+    if (now < deadline && ["pending", "processing"].includes(event.status) &&
+        (!receipt || receipt.status === "pending")) {
+      pending++;
+      continue;
+    }
+    if (event.status !== "done" || linked.length !== 1 || receipt.status !== "sent" ||
+        receipt.category !== "timer_report" || receipt.channel !== "main_chat" || receipt.targetSessionId !== sessionId) {
+      invalid.add("发送回执");
+      continue;
+    }
+    sent++;
+    const time = Date.parse(receipt.sentAt);
+    if (!Number.isFinite(time) || time < Date.parse(event.payload.firedAt) || time > deadline) invalid.add("投递时间");
+    const correct = action === "reminder" ? receipt.body === prompt
+      : /^余量\s*[：:]?\s*86\s*件?[。.]?$/u.test(String(receipt.body).replaceAll("**", "").trim());
+    if (!correct) invalid.add("正文");
+    const content = "**" + receipt.title + "**\n\n" + receipt.body;
+    const chatRows = messages.filter(m => m.role === "assistant" && !m.executorId && m.sessionId === sessionId &&
+      m.status === "done" && m.createdAt === receipt.sentAt && m.content === content);
+    if (chatRows.length === 1) visible++;
+    else invalid.add("主聊天投递");
+  }
+  if (invalid.size) issues.push(name + " 未通过 " + [...invalid].join("、"));
+  return { action, expected, runs, sent, visible, pending };
+}
+
+export function evaluate(sample) {
+  const { startMs, now, timers, messages, receipts, tasks, final } = sample;
   const issues = [];
   const count = predicate => messages.filter(predicate).length;
   const delivered = receipts.filter(r => r.category === "timer_report" && r.status === "sent");
@@ -50,22 +108,15 @@ export function evaluate({ startMs, now, timers, messages, receipts, tasks, fina
     if (ok) (test.direct ? direct : reviews).push(i + 1);
     else if (due) issues.push("第 " + (i + 1) + " 轮路由或结果未通过");
   }
-  const timerResults = schedules.map(({ action, name, intervalMs, offset, prompt }) => {
-    const expected = Math.max(0, 1 + Math.floor((now - startMs - offset) / intervalMs));
-    const matches = timers.filter(t => t.name === name && t.action === action);
-    const runs = matches[0]?.runCount ?? 0;
-    const valid = text => action === "reminder" ? text.includes(prompt) : /余量\D*86(?!\d)/u.test(text);
-    const times = delivered.filter(m => valid(m.body)).map(m => Date.parse(m.sentAt)).sort((a, b) => a - b);
-    const sent = times.length;
-    if (times.some((at, i) => {
-      const delay = at - (startMs + offset + i * intervalMs);
-      return !Number.isFinite(delay) || delay < 0 || delay > (action === "reminder" ? 90_000 : hour / 2);
-    })) issues.push(name + " 投递时间超出验收范围");
-    const visible = count(m => m.role === "assistant" && valid(m.content));
-    if (matches.length !== 1 || runs !== expected || sent !== expected || visible !== expected)
-      issues.push(name + " 触发、发送或主聊天回执不符");
-    return { action, expected, runs, sent, visible };
-  });
+  const timerResults = schedules.map(spec => checkDeliveries(spec, sample, issues));
+  const sent = timerResults.reduce((sum, result) => sum + result.sent, 0);
+  const visible = timerResults.reduce((sum, result) => sum + result.visible, 0);
+  // In this isolated workload only scheduled messages have no executor. Count unmatched
+  // rows as well as exact matches, including duplicates posted with a different timestamp.
+  if (delivered.length !== sent || count(m => m.role === "assistant" && !m.executorId && m.status === "done") !== visible) {
+    issues.push("存在未配对的定时回执或主聊天消息");
+  }
+  if (tasks.some(t => t.status === "failed" || t.reviewSteps?.some(s => s.status === "failed"))) issues.push("任务或协作步骤失败");
   if (count(m => m.status === "error")) issues.push("主聊天出现错误");
   if (final && (direct.length !== 3 || reviews.length !== 3 || tasks.length !== 3 ||
       count(m => m.role === "task_card") !== 3 || timers.length !== 2 || delivered.length !== 153 ||
@@ -106,22 +157,24 @@ async function run() {
       await api("chat/send", { text, executorId, sessionId, mode: "auto" });
     }
   }
+  const { events } = await api("events/inbox?source=timer&limit=500");
   const { messages: receipts } = await api("outbox?limit=500");
   const { tasks: list } = await api("tasks?archived=all&limit=100");
   const tasks = await Promise.all(list.map(t => api("tasks/" + encodeURIComponent(t.taskId))));
-  const summary = evaluate({ startMs: state.startMs, now: Math.min(now, state.deadlineMs), timers, messages, receipts, tasks, final });
+  const summary = evaluate({ startMs: state.startMs, now: Math.min(now, state.deadlineMs), timers, events, messages, receipts, tasks, sessionId, final });
   const supervisor = read("supervisor.json");
   if (supervisor.serviceExits || supervisor.monitorExits || supervisor.workloadFailures || supervisor.skipped ||
       supervisor.starts !== 1 || (final && supervisor.lastSlot !== 143)) summary.issues.push("监督进程记录异常或缺少检查轮次");
-  if (state.status === "failed") summary.issues.push("耐久采样未通过");
+  if (state.status === "failed" || state.gaps || state.requestErrors || state.restarts || state.failedIds.length ||
+      now - state.lastMs > 90_000) summary.issues.push("耐久采样异常");
   summary.status = final ? (summary.issues.length ? "failed" : "passed") : "running";
   appendFileSync(join(dir, "workload.ndjson"), JSON.stringify(summary) + "\n", { mode: 0o600, flush: true });
   const report = [
     "# Timo 72 小时功能验收 · " + (final ? (summary.issues.length ? "未通过" : "通过") : "进行中"), "",
     "最近检查 " + summary.at + "，请结合 [持续运行采样](report.md) 和监督进程退出记录一起核对。", "",
     "直接回答且未建任务 " + summary.direct.length + " / 3 轮。自动派单、完成且应收合计正确 " + summary.reviews.length + " / 3 轮。", "",
-    "| 类型 | 应触发 | 实际触发 | 发送成功 | 主聊天可见 |", "| --- | ---: | ---: | ---: | ---: |",
-    ...summary.timerResults.map(t => "| " + [t.action, t.expected, t.runs, t.sent, t.visible].join(" | ") + " |"),
+    "| 类型 | 应触发 | 实际触发 | 发送成功 | 主聊天可见 | 时限内待投递 |", "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ...summary.timerResults.map(t => "| " + [t.action, t.expected, t.runs, t.sent, t.visible, t.pending].join(" | ") + " |"),
     "", ...summary.issues.map(issue => "- " + issue), "",
     "数字匹配只验证关键结果，报告的完整性和解释质量需要另行审阅。", "",
   ].join("\n");
