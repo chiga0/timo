@@ -88,23 +88,33 @@ Timo 默认只监听回环地址 `127.0.0.1:8790` 并要求会话 Token。需要
 
 ## 3. 在线备份与校验恢复
 
-Timo 使用 SQLite WAL 模式，直接拷贝 `.sqlite` 文件可能遗漏 WAL 日志。请始终使用内置在线备份命令：
+运行 `timo backup` 可在线创建 SQLite 一致快照，默认写入 `TIMO_HOME/backups/timo-<时间戳>`。也可用 `timo backup --out ~/Backups/timo/daily-snapshot` 指定其他目录。
+
+允许使用安全子目录。备份会替换输出目录中的同名快照，因此拒绝将 `TIMO_HOME` 本身或指向它的符号链接等别名作为输出目录。若某个目标文件是符号链接，备份会在替换任何文件之前停止。清理数据目录前，请将备份另存到独立存储。
+
+备份默认排除 `credentials.json`，仅在指定 `--include-credentials` 时复制。数据库和配置仍可能包含敏感信息。备份不会自动加密，请限制访问权限，存放在 Git 仓库之外，并在外传前自行加密。
+
+### 恢复前先停止服务
 
 ```bash
-# 在线快照备份（默认不包含明文 credentials.json，保证备份可安全同步）
-timo backup --out ~/.timo/backups/daily-snapshot
+# 1) 停止服务（macOS launchd）
+launchctl unload -w ~/Library/LaunchAgents/io.timo.serve.plist
+#    或 Linux systemd --user
+systemctl --user stop timo.service
 
-# 如确需连同凭证一起加密归档，显式加 --include-credentials
-timo backup --out /Volumes/EncryptedDisk/timo-backup --include-credentials
+# 2) 确认服务进程已退出（无输出即为已停止）
+pgrep -fl "cli.js serve"
+
+# 3) 校验并恢复：按 manifest.json 核对文件大小和 SHA-256，发现不一致即停止恢复。
+#    自动将原 timo.sqlite 另存为 timo.sqlite.pre-restore.<timestamp>
+timo restore --from ~/Backups/timo/daily-snapshot
+
+# 4) 确认恢复结果后再启动服务
+launchctl load -w ~/Library/LaunchAgents/io.timo.serve.plist
+#    或 systemctl --user start timo.service
 ```
 
-恢复前先停止当前 `timo serve` 进程，然后执行：
-
-```bash
-# 自动校验 manifest.json 中所有文件的 SHA-256，防篡改与损坏；
-# 自动将原 timo.sqlite 另存为 timo.sqlite.pre-restore.<timestamp>
-timo restore --from ~/.timo/backups/daily-snapshot
-```
+服务运行时，恢复会因服务锁被拒绝。重启后请核对任务、会话和设置，确认无误再删除恢复前的数据库副本。
 
 ---
 
