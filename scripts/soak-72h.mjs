@@ -153,6 +153,11 @@ function load(url, log, checkpoint) {
   return state;
 }
 
+export function nextProbeAt({ startMs, lastMs, deadlineMs }) {
+  const slot = Math.floor((lastMs - startMs) / MINUTE) + 1;
+  return Math.min(deadlineMs, Math.max(lastMs + MINUTE / 2, startMs + slot * MINUTE));
+}
+
 async function main() {
   const mode = process.argv[2] ?? "--once";
   if (!["--watch", "--once"].includes(mode) || process.argv.length > 3) throw Error("用法：node scripts/soak-72h.mjs [--once|--watch]");
@@ -178,9 +183,16 @@ async function main() {
   try {
     writeFileSync(fd, String(process.pid));
     let state = load(url, log, checkpoint);
+    let notBefore = 0;
     for (;;) {
       const at = Date.now();
       if (state.status === "running" && at < state.lastMs) throw Error("系统时钟回退，保留已有记录");
+      // A timer can wake just before a minute boundary. Recheck the same target
+      // before probing or writing, without changing first-run or resume behavior.
+      if (at < notBefore) {
+        await sleep(notBefore - at);
+        continue;
+      }
       if ((!state.status || state.status === "running") && (!state.lastMs || at >= state.deadlineMs || at - state.lastMs >= 30_000)) {
         const probe = await sample(config, at);
         const entry = {
@@ -195,8 +207,7 @@ async function main() {
       atomic(checkpoint, JSON.stringify(state, null, 2) + "\n");
       atomic(output, report(state));
       if (mode === "--once" || state.status !== "running") return;
-      const slot = Math.floor((state.lastMs - state.startMs) / MINUTE) + 1;
-      await sleep(Math.max(100, Math.max(state.lastMs + MINUTE / 2, state.startMs + slot * MINUTE) - Date.now()));
+      notBefore = nextProbeAt(state);
     }
   } finally {
     closeSync(fd);

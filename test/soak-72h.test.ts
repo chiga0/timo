@@ -42,6 +42,23 @@ test("72h requires both elapsed time and full coverage, retaining failures after
   assert.equal(advance(gap, entry(4320)).status, "failed");
 });
 
+test("watch keeps the original minute boundary on early wakeup and never waits past the deadline", async () => {
+  const { nextProbeAt, advance } = await import(pathToFileURL(script).href);
+  const state = { startMs: first, lastMs: first + 20 * minute + 2, deadlineMs: first + 4320 * minute };
+  const target = first + 21 * minute;
+  for (const early of [66, 1, 0]) {
+    const at = target - early;
+    assert.equal(nextProbeAt(state) - at, early);
+  }
+  assert.equal(nextProbeAt({ ...state, lastMs: target + 2 }), target + minute);
+  assert.equal(nextProbeAt({ ...state, lastMs: target + 45_000 }), target + 75_000);
+  assert.equal(nextProbeAt({ ...state, lastMs: state.deadlineMs - 1 }), state.deadlineMs);
+  const delayed = advance(advance({}, entry(0)), { ...entry(1), at: first + 90_001 });
+  assert.equal(delayed.samples, 2);
+  assert.equal(delayed.gaps, 1);
+  assert.equal(nextProbeAt(delayed), first + 120_001);
+});
+
 function directory(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "timo-soak-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
