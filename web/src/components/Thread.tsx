@@ -249,7 +249,6 @@ export function Thread(props: {
                   task={task}
                   inboxItems={taskInbox}
                   live={live}
-
                   onOpen={() => props.onOpenTask(msg.taskId!)}
                   onStop={() => props.onStopTask(msg.taskId!)}
                   onRetry={() => props.onRetryTask(msg.taskId!)}
@@ -395,7 +394,7 @@ function InlineTaskCard(props: {
   const conclusionRef = useRef<HTMLDivElement | null>(null);
 
   const task = props.task;
-  const status = task?.status ?? "accepted";
+  const status = task?.status;
   const isRunning = status === "accepted" || status === "running" || status === "verifying";
   const canStop = isRunning || status === "waiting";
   const canRetry = !task?.coordinated && (status === "failed" || status === "stopped");
@@ -404,7 +403,6 @@ function InlineTaskCard(props: {
   const title = task?.title || props.message.content.split("\n")[0]?.slice(0, 48) || "后台任务";
   const execId = task?.executorId || props.message.executorId;
   const conclusion = status === "completed" ? (task?.resultSummary?.trim() || "") : "";
-  const liveLine = buildLiveLine(task, props.live, decision, blocked);
 
   useEffect(() => {
     const el = conclusionRef.current;
@@ -422,6 +420,22 @@ function InlineTaskCard(props: {
     return () => ro.disconnect();
   }, [conclusion, expanded]);
 
+  if (!task || !status) {
+    return (
+      <article className="live-task-card">
+        <div className="live-task-head">
+          <span className="live-task-title">{title}</span>
+          <span className="muted" role="status">状态待同步</span>
+        </div>
+        <div className="live-task-foot">
+          <button type="button" className="btn-link" style={{ marginLeft: "auto" }} onClick={props.onOpen}>
+            查看详情 →
+          </button>
+        </div>
+      </article>
+    );
+  }
+  const liveLine = buildLiveLine(task, props.live, decision, blocked);
   return (
     <article className="live-task-card">
       <div
@@ -522,7 +536,7 @@ function buildLiveLine(
   decision: InboxItem | undefined,
   _blocked: InboxItem | undefined,
 ): string {
-  if (!task) return "任务记录已删除或同步中…";
+  if (!task) return "状态待同步";
   if (decision && task.waitingReason === "needs_human_decision") {
     return task.progress?.current ?? "需要你的决定，请查看详情后选择。";
   }

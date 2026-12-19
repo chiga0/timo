@@ -5,6 +5,8 @@ import { useImeGuard } from "./ime.js";
 
 export function Sidebar(props: {
   tasks: TaskSummary[];
+  taskLoad: "loading" | "ready" | "error";
+  onRetryTasks: () => void;
   inbox: InboxItem[];
   selectedTaskId: string | null;
   chatActive: boolean;
@@ -84,7 +86,7 @@ export function Sidebar(props: {
       <section className="sidebar-inbox" aria-label="待我处理">
         <div className="group-label" style={{ marginTop: 4 }}>
           <span>待我处理</span>
-          {props.inbox.length > 0 ? (
+          {props.taskLoad !== "ready" && !props.inbox.length ? null : props.inbox.length > 0 ? (
             <span className="badge-count mono">{props.inbox.length}</span>
           ) : (
             <span className="muted mono" style={{ marginLeft: "auto", fontSize: 11 }}>0</span>
@@ -135,7 +137,14 @@ export function Sidebar(props: {
           </button>
         </div>
 
-        {visibleTasks.length === 0 ? (
+        {props.taskLoad === "error" && (
+          <div className="empty-box" role="alert">
+            任务更新失败。<button type="button" className="btn-link" onClick={props.onRetryTasks}>重试</button>
+          </div>
+        )}
+        {props.taskLoad === "loading" ? (
+          <div className="empty-box" role="status">正在加载任务…</div>
+        ) : visibleTasks.length === 0 ? props.taskLoad === "ready" && (
           <div className="empty-box">{filter === "archived" ? "暂无已归档任务" : "暂无后台任务"}</div>
         ) : (
           <div className="nav-list">

@@ -77,6 +77,7 @@ export interface WorkbenchState {
   contextSummary: ChatContextSummary | null;
   skillsPayload: SkillsPayload | null;
   tasks: TaskSummary[];
+  taskLoad: "loading" | "ready" | "error";
   results: UnreadResults;
   inbox: InboxItem[];
   liveProgress: Record<string, TaskProgressFrame>;
@@ -137,6 +138,7 @@ export function App(): React.JSX.Element {
     contextSummary: null,
     skillsPayload: null,
     tasks: [],
+    taskLoad: "loading",
     results: { count: 0, latest: null },
     inbox: [],
     liveProgress: {},
@@ -162,6 +164,8 @@ export function App(): React.JSX.Element {
   const activeSessionRef = useRef<string | null>(null);
   const sessionViewVersion = useRef(0);
   const resultsVersion = useRef(0);
+  // A slow response must not overwrite newer data. Still accept progress while a newer request is pending.
+  const refreshVersion = useRef({ next: 0, tasks: 0, workbench: 0 });
   const pendingHistory = useRef<{ sessionId: string; version: number } | null>(null);
   const prevConnRef = useRef<WorkbenchState["connection"]>("connecting");
 
@@ -187,13 +191,31 @@ export function App(): React.JSX.Element {
     });
   };
 
+  // Task cards and the inbox share a snapshot, independent of settings and provider probes.
+  const refreshTasks = async (version: number) => {
+    try {
+      const [tasks, inbox] = await Promise.all([api.listTasks("all"), api.inbox()]);
+      if (version > refreshVersion.current.tasks) {
+        refreshVersion.current.tasks = version;
+        setState(previous => ({ ...previous, tasks: tasks.tasks, inbox: inbox.items, taskLoad: "ready" }));
+      }
+      return tasks.tasks;
+    } catch (error) {
+      if (version > refreshVersion.current.tasks) {
+        refreshVersion.current.tasks = version;
+        setState(previous => ({ ...previous, taskLoad: "error" }));
+      }
+      throw error;
+    }
+  };
+
   const refresh = async (selectId?: string | null) => {
+    const version = ++refreshVersion.current.next;
     const requestedResultsVersion = resultsVersion.current;
     try {
-      const [, tasks, inbox, policy, health, metrics, settingsPayload, skillsPayload, results] = await Promise.all([
+      const [, tasks, policy, health, metrics, settingsPayload, skillsPayload, results] = await Promise.all([
         refreshChat(),
-        api.listTasks("all"),
-        api.inbox(),
+        refreshTasks(version),
         api.policy(),
         api.health(),
         api.metrics(),
@@ -201,18 +223,19 @@ export function App(): React.JSX.Element {
         api.getSkills().catch(() => null),
         api.unreadResults().catch(() => null),
       ]);
+      if (version < refreshVersion.current.workbench) return;
       const requestedId = selectId === null ? null : (selectId ?? selectedRef.current);
-      const nextId = requestedId && tasks.tasks.some((t) => t.taskId === requestedId) ? requestedId : null;
+      const nextId = requestedId && tasks.some((t) => t.taskId === requestedId) ? requestedId : null;
       const [detail, events, proposalsRes, runsRes] = nextId
         ? await Promise.all([api.getTask(nextId), api.taskEvents(nextId, 0), api.listProposals(nextId), api.taskRuns(nextId)])
         : [null, [], { proposals: [] }, { runs: [] as string[] }];
+      if (version < refreshVersion.current.workbench) return;
+      refreshVersion.current.workbench = version;
       const nextRunId = runsRes.runs[0] ?? null;
       setState((previous) => ({
         ...previous,
         skillsPayload: skillsPayload ?? previous.skillsPayload,
-        tasks: tasks.tasks,
         results: requestedResultsVersion === resultsVersion.current && results ? results : previous.results,
-        inbox: inbox.items,
         policy,
         executors: health.executors ?? previous.executors,
         metrics,
@@ -231,6 +254,7 @@ export function App(): React.JSX.Element {
         error: null,
       }));
     } catch (error) {
+      if (version !== refreshVersion.current.next) return;
       if (isNetworkError(error)) {
         setState((previous) => ({ ...previous, connection: "reconnecting" }));
       } else {
@@ -835,6 +859,8 @@ export function App(): React.JSX.Element {
             <aside id="workbench-sidebar" className="sidebar">
               <Sidebar
                 tasks={state.tasks}
+                taskLoad={state.taskLoad}
+                onRetryTasks={() => void refresh()}
                 inbox={state.inbox}
                 selectedTaskId={view === "task" ? state.selectedId : null}
                 chatActive={view === "chat"}
