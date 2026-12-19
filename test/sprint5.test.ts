@@ -141,6 +141,8 @@ test("Step 5.1 (S02 core negative): g1->g2 handoff blocks zombie g1 writer, revo
     assert.equal(readFileSync(join(req.cwd, "notes-from-g1.txt"), "utf8"), "untracked-wip\n");
     assert.match(req.prompt, /Handoff Capsule g1 -> g2/);
     assert.match(req.prompt, /"remainingAttempts": 9/);
+    assert.doesNotMatch(req.prompt, /g1_wip|contentBase64|untracked-wip/);
+    assert.ok(!req.prompt.includes(Buffer.from("untracked-wip\n").toString("base64")));
 
     // Complete the fix in g2 and commit.
     writeFileSync(join(req.cwd, "app.mjs"), "export const fixed = true;\n");

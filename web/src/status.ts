@@ -12,7 +12,7 @@ export const STATUS_LABEL: Record<string, string> = {
 };
 
 export const WAITING_REASON_LABEL: Record<string, string> = {
-  coordinating: "协作分析中",
+  coordinating: "协作中",
   clarification: "等待补充信息",
   needs_human_decision: "需要你处理",
   needs_cos_triage: "总助理会诊中",

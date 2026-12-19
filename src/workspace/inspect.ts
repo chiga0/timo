@@ -315,8 +315,9 @@ export function scanWorkspaceRoot(rootPath: string, maxDepth = 2, limit = 40): I
 export function selectFoldersForRequest<T extends { name: string; path: string; kind?: "git" | "docs"; remoteRepo?: string }>(
   requestText: string,
   folders: T[],
+  includeDocs = false,
 ): T[] {
-  const gitFolders = folders.filter((f) => f.kind === "git" || existsSync(join(f.path, ".git")));
+  const gitFolders = includeDocs ? folders : folders.filter((f) => f.kind === "git" || existsSync(join(f.path, ".git")));
   if (gitFolders.length === 0) return [];
   const lower = requestText.toLowerCase();
   return gitFolders.filter((f) => {

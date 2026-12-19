@@ -1,3 +1,4 @@
+import { parseDailyBriefing, weatherBriefing, workBriefing } from "./daily-briefings.js";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ExecutionAdapter, ExecutorRegistry, RunStreamEvent } from "../adapters/execution.js";
@@ -20,6 +21,7 @@ export interface ProactiveEventRunnerDeps {
   settingsStore?: SettingsStore;
   memoryStore?: MemoryStore;
   memoryDreamer?: MemoryDreamer;
+  weatherFetch?: typeof fetch;
   messageOutbox?: MessageOutboxStore;
   outboxDispatcher?: MessageOutboxDispatcher;
   chatStore?: ChatStore;
@@ -112,6 +114,41 @@ export class ProactiveEventRunner {
     const firstPayload = (first.payload ?? {}) as Record<string, unknown>;
     const isTimer = first.eventType === "timer_fired";
     const hasWebhook = batch.some((e) => e.eventType === "webhook_received");
+
+    // A requested daily report must still arrive on quiet days. Do not pass
+    // external forecast data to the chief or include task context in requests.
+    if (isTimer && !hasWebhook && firstPayload.dailyBriefing !== undefined) {
+      const sessionId = first.sessionId;
+      if (!sessionId) return { outcome: "stay_quiet" };
+      const stillRequested = () => {
+        const status = this.deps.eventInbox.get(first.eventId)?.status;
+        return (status === "pending" || status === "processing") && Boolean(this.deps.chatStore?.getSession(sessionId)) &&
+          this.deps.settingsStore?.load().notifications?.proactiveEnabled !== false;
+      };
+      if (!stillRequested()) return { outcome: "stay_quiet" };
+      const { dailyBriefing, city } = parseDailyBriefing(firstPayload.dailyBriefing, firstPayload.city);
+      const outbox = this.deps.messageOutbox;
+      if (!outbox) throw new Error("简报投递未配置");
+      const prior = outbox.get(`out-timer-${first.eventId}`);
+      if (prior) {
+        this.deps.outboxDispatcher?.flush();
+        return { outcome: "outbox_enqueued", outboxId: prior.outboxId };
+      }
+      const body = dailyBriefing === "weather" ? await weatherBriefing(city!, this.deps.weatherFetch, stillRequested)
+        : workBriefing(this.deps.service);
+      if (!stillRequested()) return { outcome: "stay_quiet" };
+      const receipt = outbox.enqueue({
+        timerEventId: first.eventId,
+        targetSessionId: sessionId,
+        taskId: first.taskId,
+        category: "timer_report",
+        dedupeKey: `event-message:briefing:${first.eventId}`,
+        title: dailyBriefing === "weather" ? "天气预报" : "工作简报",
+        body,
+      });
+      this.deps.outboxDispatcher?.flush();
+      return { outcome: "outbox_enqueued", outboxId: receipt.message.outboxId };
+    }
 
     // Built-in Dreaming timer (0-Token deterministic curation; strictly gated to timer_fired)
     if (

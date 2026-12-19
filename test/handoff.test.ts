@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { WorkspaceError, WorkspaceManager } from "../src/workspace/manager.js";
 import {
   buildHandoffCapsule,
+  formatHandoffPrompt,
   serializeHandoffCapsule,
   type HandoffCapsule,
   type HandoffSnapshot,
@@ -302,4 +303,29 @@ test("HandoffCapsule keeps brief, budget, operations and failure summary across 
   } finally {
     f.dispose();
   }
+});
+
+test("worker handoff prompt bounds evidence and excludes local payloads, operation keys and verifier logs", () => {
+  const capsule = capsuleFrom({
+    taskId: "privacy", fromGeneration: 1, toGeneration: 2, frozenAt: new Date().toISOString(),
+    repos: [{
+      name: "repo", sourcePath: "/original", worktreePath: "/restored", branch: "main", baseSha: "", headSha: "",
+      diff: "fixture-private-patch".repeat(30000), diffStat: "fixture-file",
+      untracked: [{ path: "fixture-file", contentBase64: "fixture-binary", size: 10 }],
+    }],
+  });
+  capsule.existingOperations = Array.from({ length: 500 }, () => ({
+    id: "fixture-operation", kind: "mr", status: "done", detail: "fixture-key",
+    externalIds: { mrId: "1234", detail: "fixture-external" },
+  }));
+  capsule.lastVerificationFailure!.summary = "fixture-log";
+  capsule.lastVerificationFailure!.findings = Array.from({ length: 500 }, () => ({
+    code: "no_committed_changes", detail: "fixture-stderr",
+  }));
+  const prompt = formatHandoffPrompt(capsule);
+  assert.match(prompt, /no_committed_changes/);
+  assert.match(prompt, /"mrId": "1234"/);
+  assert.match(prompt, /"operationCount": 500/);
+  assert.doesNotMatch(prompt, /fixture-|contentBase64|diffStat|\/original/);
+  assert.ok(Buffer.byteLength(prompt) < 6000);
 });

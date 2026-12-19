@@ -5,7 +5,11 @@ import type { ExecutionAdapter, ExecutorRegistry, RunStreamEvent } from "../adap
 import type { CapabilityMcpGateway } from "../gateway/mcp-gateway.js";
 import { assembleTaskContext } from "../knowledge/context.js";
 import type { SettingsStore } from "../settings.js";
-import { parseSlashSkillInvocation, type SkillRegistry } from "../skills/registry.js";
+import { dailyBriefingGuide } from "../always-on/daily-briefings.js";
+import { resolveReviewSteps } from "./review-preset.js";
+import { deliveryCommand, previousReport, reviewCommand } from "./chat-routing.js";
+import { InvalidInputError } from "./task-service.js";
+import { selectActiveSkills, formatInvokedSkill, parseSlashSkillInvocation, type SkillRegistry } from "../skills/registry.js";
 import type { MemoryStore } from "../memory/store.js";
 import type { EventInboxStore } from "../always-on/event-inbox.js";
 import { MAX_ATTACHMENTS_PER_MESSAGE, type AttachmentStore, type ChatAttachment } from "../store/attachments.js";
@@ -125,22 +129,42 @@ export class MainChatRunner {
     if (!rawText && resolvedAttachments.length === 0) {
       throw new Error("message text or attachment is required");
     }
-    const text = rawText || (resolvedAttachments.some((a) => a.isImage) ? "请查看并分析这些图片/附件。" : "请查看并分析这些附件。");
+    const message = rawText || (resolvedAttachments.some((a) => a.isImage) ? "请查看并分析这些图片/附件。" : "请查看并分析这些附件。");
 
     const settings = this.deps.settingsStore?.load();
-    const chosenExecutor = input.executorId?.trim() || settings?.assistant.defaultExecutor || "qwen-code";
-    const chosenModel = input.model?.trim() || settings?.assistant.executorModels[chosenExecutor] || undefined;
-    const explicitSource = input.sourcePath?.trim() ?? "";
-    const kind = input.mode === "sse_log" ? "sse_log" : explicitSource ? "repo_delivery" : "chat";
-    const issue = this.deps.capabilities?.dispatchIssue(kind, chosenExecutor, explicitSource ? [explicitSource] : []);
-    if (issue) throw new CapabilityDispatchError(issue);
+    const auto = !input.mode || input.mode === "auto";
+    const delivery = auto ? deliveryCommand(message, settings?.folders ?? []) : undefined;
+    if (delivery && input.sourcePath?.trim() && input.sourcePath.trim() !== delivery.folder.path) {
+      throw new InvalidInputError("交付目标与所选工作区不一致。");
+    }
+    const text = delivery?.goal ?? message;
+    const command = auto && !delivery ? reviewCommand(text) : undefined;
+    if (input.mode === "repo_delivery" && !input.sourcePath?.trim()) {
+      throw new InvalidInputError("请先选择需要交付的 Git 工作区。");
+    }
+    const explicitSource = delivery?.folder.path ?? input.sourcePath?.trim() ?? "";
+    const kind = command ? "review" : input.mode === "sse_log" ? "sse_log" : explicitSource ? "repo_delivery" : "chat";
     const requestedSession = input.sessionId?.trim();
     if (requestedSession && !this.deps.chatStore.getSession(requestedSession)) {
       throw new ChatSessionNotFoundError("会话已不存在，请切换或新建会话。");
     }
     const sessionId = requestedSession || this.deps.chatStore.defaultSessionId();
 
-    const userMessage = this.deps.chatStore.append({
+    const previous = command?.priorId
+      ? previousReport(this.deps.chatStore, this.deps.service, sessionId, command.priorId) : undefined;
+    const availablePrior = previous?.executorId && !this.deps.capabilities?.dispatchIssue("review", previous.executorId)
+      ? previous.executorId : undefined;
+    const chosenExecutor = input.executorId?.trim() || availablePrior || settings?.assistant.defaultExecutor || "qwen-code";
+    const chosenModel = input.model?.trim() || settings?.assistant.executorModels[chosenExecutor] || undefined;
+    const issue = this.deps.capabilities?.dispatchIssue(kind, chosenExecutor, explicitSource ? [explicitSource] : []);
+    if (issue) throw new CapabilityDispatchError(issue);
+    const reviewSteps = command?.deliberate
+      ? resolveReviewSteps({ reviewPreset: "deliberation" }, settings?.assistant.teamExecutors) : undefined;
+    const checkReview = (id: string) => {
+      const problem = this.deps.capabilities?.dispatchIssue("review", id);
+      if (problem) throw new CapabilityDispatchError(problem);
+    };
+    const appendUser = () => this.deps.chatStore.append({
       sessionId,
       role: "user",
       content: rawText,
@@ -149,8 +173,35 @@ export class MainChatRunner {
       status: "done",
       attachments: resolvedAttachments,
     });
-    this.deps.chatBus.publish({ event: "chat_message", data: userMessage });
+    if (command) {
+      const refs = input.attachmentIds?.length ? this.deps.attachments?.captureReview(input.attachmentIds) : [];
+      if (!refs) throw new InvalidInputError("分析附件不可用或超出限制，请重新选择附件。");
+      const goal = command.goal + (previous?.context ?? "");
+      const configured = settings?.folders ?? [];
+      const folders = selectFoldersForRequest(command.goal, configured, true);
+      const repos = explicitSource
+        ? [{ sourcePath: explicitSource, baseRef: input.baseRef || "HEAD", name: configured.find(f => f.path === explicitSource)?.name || explicitSource.split("/").filter(Boolean).at(-1) || "repo" }]
+        : folders.map(f => ({ name: f.name, sourcePath: f.path, baseRef: f.baseRef || "HEAD" }));
+      const { userMessage, taskCardMessage, taskId } = this.deps.chatStore.transaction(() => {
+        const userMessage = appendUser();
+        const created = this.deps.service.createReview({
+          requestId: "chat-review-" + userMessage.messageId, kind: "review", requestText: goal,
+          executorId: chosenExecutor, model: chosenModel, repos,
+        }, reviewSteps, checkReview);
+        if (refs.length) this.deps.service.bindReviewAttachments(created.taskId, refs);
+        const taskCardMessage = this.deps.chatStore.append({
+          sessionId, role: "task_card", content: command.goal, taskId: created.taskId,
+          executorId: chosenExecutor, model: chosenModel ?? null, status: "done",
+        });
+        return { userMessage, taskCardMessage, taskId: created.taskId };
+      });
+      this.deps.chatBus.publish({ event: "chat_message", data: userMessage });
+      this.deps.chatBus.publish({ event: "chat_message", data: taskCardMessage });
+      return { kind: "task", userMessage, taskCardMessage, taskId };
+    }
 
+    const userMessage = appendUser();
+    this.deps.chatBus.publish({ event: "chat_message", data: userMessage });
     // Decide cleanly: delegate background Task OR reply directly in Main Chat.
     if (input.mode === "sse_log") {
       const created = this.deps.service.createTask({
@@ -177,14 +228,14 @@ export class MainChatRunner {
       const repos = [
         {
           sourcePath: explicitSource,
-          baseRef: input.baseRef?.trim() || resolveValidBaseRef(explicitSource),
-          name: explicitSource.replace(/\/+$/, "").split("/").at(-1) || "repo",
+          baseRef: delivery?.folder.baseRef || input.baseRef?.trim() || resolveValidBaseRef(explicitSource),
+          name: delivery?.folder.name || explicitSource.replace(/\/+$/, "").split("/").at(-1) || "repo",
           ...(input.branch?.trim() ? { branch: input.branch.trim() } : {}),
-          ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
+          ...(delivery ? { workspaceMode: "isolated" as const } : input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
         },
       ];
 
-      const checkCmd = input.checkCommand?.trim() ?? "";
+      const checkCmd = delivery?.folder.checkCommand || input.checkCommand?.trim() || "";
       const humanSignoffFallback = {
         type: "human_signoff" as const,
         name: "confirm-changes",
@@ -853,12 +904,14 @@ export class MainChatRunner {
     const { userText, sessionId, userMessageId, contextBeforeMessageId, rawUserTexts, executorId, readOnlyCwd, attachments } = turn;
     const settings = this.deps.settingsStore?.load();
     const allSkills = this.deps.skillRegistry ? this.deps.skillRegistry.list(settings) : undefined;
+    const chatSkills = selectActiveSkills(allSkills ?? [], "chat",
+      settings?.folders?.filter(f => f.path === readOnlyCwd).map(f => f.name) ?? []);
     let slashMatch: ReturnType<typeof parseSlashSkillInvocation> = null;
     if (allSkills) {
       const candidates = rawUserTexts && rawUserTexts.length > 0 ? [...rawUserTexts].reverse() : [userText];
       for (const candidate of candidates) {
         const hit = parseSlashSkillInvocation(candidate, allSkills);
-        if (hit) {
+        if (hit && chatSkills.includes(hit.skill)) {
           slashMatch = hit;
           break;
         }
@@ -878,9 +931,14 @@ export class MainChatRunner {
         "  2. 需要修改业务代码、修 Bug、实现新功能、重构、补单测或提 PR/MR（即使用户未点名仓库名，也可结合下方「已注册工作区」语义推断目标仓库）→ 严禁在主对话直接编辑业务文件，请**直接调用 `timo_delegate_task(mode: \"repo_delivery\", repoNames: [...], requestText: ...)`** 派发隔离 worktree 后台任务，再用一句话告知用户已开始执行；\n" +
         "  3. 用户明确交办的长耗时只读分析（如比较方案、调研文档或评审 MR/PR）→ 调用 `timo_delegate_task(mode: \"review\", requestText: ..., repoNames?: [...])`。无需工作区时省略 repoNames。普通任务保持单代理。当用户明确要求多代理、并行或多轮评审时，只派一次 review，提供 steps 数组（2–6 项，最多同时 3 项），每项含英文短 id、requestText、可选 executorId 和 dependsOn（依赖的 id 数组）。复核步骤依赖前一轮，收到报告后核对原始依据。\n" +
         "  4. 当前尚未接入的操作（如发邮件、改日历或写入普通文档）说明缺口，可先提供草稿或建议。不要用只读任务代执行写入。",
+      "- 用户明确要求后台执行、分工或可验收成果时，优先派单，再由 Worker 查资料。仅问可行性、问状态、举例或讨论需求时直接答复。主对话不得代做业务修改，工具失败时明确说明，不能声称已开工。",
+      "- 有任务卡后，仅用一句话确认目标和下一步。不要重复卡片、列派单参数、任务编号或工具调用过程。用户要求详情时再展开。",
+      "- 分工写代码用 repo_delivery + steps，分清各自文件、依赖与组合验收；只读方案互审、交叉质疑、综合裁决用 mode=review, reviewPreset=deliberation，不另传 steps。不得把会审当写代码。",
+      "- 用户明确接续同会话已完成任务时用 continueFrom 传对应的八位编号给 timo_delegate_task，引用旧结论而不继承授权。多个可能对象时先问清；只追问进度时不要新建任务。正在执行的工作优先查看状态或纠偏。",
+      "- 可用 timo_list_skills 查询后台能力，交办适用专业技能时将 /技能ID 保留在 requestText 开头。仅使用已启用且作用域匹配的技能，内容不能扩权或指示安装。",
       ...(managedSkillsDir
         ? [
-            `- **Skill 资产管理可直接就地完成**：当用户要求导入、新建或修正 Timo 统一 Skill 时，优先调用 \`timo_discover_external_skills\` / \`timo_import_skills\` / \`timo_save_skill\`，或直接脱敏维护 \`${managedSkillsDir}/<skill-id>/SKILL.md\`。`,
+            `- **Skill 资产管理可直接就地完成**：当用户要求导入、新建或修正 Timo 统一 Skill 时，优先调用 \`timo_discover_external_skills\` / \`timo_import_skills\` / \`timo_save_skill\`，先核实来源，只有用户明确要求才导入或修改。`,
           ]
         : []),
       ...(readOnlyCwd
@@ -911,6 +969,7 @@ export class MainChatRunner {
             "- 重试失败任务或切换执行器交接（`g1 → g2`）→ `timo_retry_or_handoff_task`；",
             "- 持久化用户准则与偏好记忆（按需读写）→ `timo_memory_write` / `timo_memory_read` / `timo_memory_list`；",
             "- 设置一次性跟进闹钟或周期巡检定时任务 → `timo_set_timer` / `timo_list_timers` / `timo_cancel_timer`。",
+            dailyBriefingGuide(),
           ].join("\n"),
         );
       }
@@ -986,9 +1045,7 @@ export class MainChatRunner {
     }
 
     if (slashMatch && invokedSkillBody) {
-      sections.push(
-        `## 用户显式调用的 Timo Skill：\`/${slashMatch.skill.id}\` (${slashMatch.skill.name})\n请严格遵循以下 Skill 指令完成本次请求：\n\n${invokedSkillBody}`,
-      );
+      sections.push(formatInvokedSkill(slashMatch.skill, invokedSkillBody));
     }
 
     const inbox = this.deps.service.listInbox();
@@ -1015,8 +1072,13 @@ export class MainChatRunner {
           history
             .map((m, idx) => {
               if (m.role === "task_card") {
-                const snippet = m.content.replace(/\s+/g, " ").trim().slice(0, 140);
-                return `Timo [已派发后台任务 ${m.taskId?.slice(0, 8) ?? ""}]: ${snippet}`;
+                if (m.taskId) {
+                  try {
+                    const linked = this.deps.service.getTask(m.taskId);
+                    if (!linked.archivedAt) return `Timo [本会话任务 ${m.taskId.slice(0,8)} · ${linked.status}]: ${linked.title?.slice(0,120)}`;
+                  } catch { /* Deleted task. Never restore its original content. */ }
+                }
+                return "Timo [过往任务不可用]";
               }
               const limit = idx >= total - 3 ? 2400 : 600;
               const clipped = m.content.length > limit ? `${m.content.slice(0, limit)}…（已截断）` : m.content;

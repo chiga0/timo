@@ -15,9 +15,17 @@ import { useImeGuard } from "./ime.js";
 const MAX_ATTACHMENTS = 8;
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
+/** The same invocation is used in the slash menu and the skill library. */
+export function skillInvocation(skill: Pick<SkillRecord, "id" | "scope">, prefix = "") {
+  const mode = prefix || (skill.scope === "task" ? "/后台 " : "");
+  const workspace = skill.scope.startsWith("repo:") ? skill.scope.slice(5) + " " : "";
+  return mode + "/" + skill.id + " " + workspace;
+}
+
 export interface ComposerDraft {
   text: string;
   mode: "repo_delivery" | "sse_log";
+  continuation?: { executorId: string; model: string };
   selectedFolderId: string;
   repoPath: string;
   baseRef: string;
@@ -113,16 +121,26 @@ export function Composer(props: {
   // Detect `/query` at the end of input to surface installed Skills cleanly.
   const slashMatch = useMemo(() => {
     if (slashDismissed) return null;
-    const match = text.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
+    const match = text.match(/^(?:\/(?:后台|会审|交付 [^\s/]+) )?\/([\p{L}\p{N}._-]*)$/u);
     if (!match) return null;
     return { full: match[0], query: (match[1] ?? "").toLowerCase(), index: match.index ?? 0 };
   }, [text, slashDismissed]);
 
   const slashItems = useMemo(() => {
     if (!slashMatch) return [];
-    const enabled = (props.skills ?? []).filter((s) => s.enabled);
+    const background = /^\/(后台|会审|交付) /.test(slashMatch.full);
+    const enabled = (props.skills ?? []).filter(s => s.enabled && (!background || s.scope !== "chat"));
     const q = slashMatch.query;
-    const filtered = enabled.filter((s) => {
+    const actions = !props.inline && !slashMatch.full.includes(" ") ? [
+      { id: "后台", name: "后台分析", description: "交给一位代理，只读分析并汇报" },
+      { id: "会审", name: "小队会审", description: "两份提案交叉审查、修订并裁决，共六步" },
+      ...(props.settings?.folders ?? []).filter(f => f.kind !== "docs").map(f => ({
+        id: "交付 " + f.id, name: f.name, description: "在 " + f.name + " 的隔离工作区开发并验收",
+      })),
+    ] : [];
+    // Keep skills discoverable even when a user has many workspaces.
+    const ordered = [...actions.slice(0, 3), ...enabled.filter(s => !actions.some(a => a.id === s.id)), ...actions.slice(3)];
+    const filtered = ordered.filter((s) => {
       if (!q) return true;
       return (
         s.id.toLowerCase().includes(q) ||
@@ -131,17 +149,18 @@ export function Composer(props: {
       );
     });
     return filtered.slice(0, 8);
-  }, [slashMatch, props.skills]);
+  }, [slashMatch, props.skills, props.inline, props.settings?.folders]);
 
   useEffect(() => {
     setSlashIndex(0);
   }, [slashMatch?.query, slashItems.length]);
 
-  const applySlashSkill = (skill: SkillRecord) => {
+  const applySlashSkill = (skill: { id: string }) => {
     if (!slashMatch) return;
-    const prefix = text.slice(0, slashMatch.index);
-    const leadingSpace = slashMatch.full.startsWith(" ") ? " " : "";
-    patchDraft({ text: `${prefix}${leadingSpace}/${skill.id} ` });
+    const prefix = text.slice(0, text.lastIndexOf("/"));
+    const item = props.skills?.find(s => s.id === skill.id);
+    const action = !prefix && (skill.id === "会审" || skill.id === "后台" || skill.id.startsWith("交付 "));
+    patchDraft({ text: item && !action && !props.inline ? skillInvocation(item, prefix) : prefix + "/" + skill.id + " " });
     setSlashDismissed(false);
   };
 
@@ -196,6 +215,7 @@ export function Composer(props: {
   const hasText = text.trim() !== "";
   const canSubmit =
     !props.disabled &&
+    !/^\/(?:会审|后台|交付(?:\s+\S+)?|续办(?:\s+[\da-f-]+)?)\s*$/i.test(text.trim()) &&
     uploadingCount === 0 &&
     (Boolean(props.allowEmptySubmit) || hasText || attachments.length > 0);
 
@@ -210,13 +230,13 @@ export function Composer(props: {
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(submittedAttachments.length > 0 ? { attachments: submittedAttachments } : {}),
     });
-    patchDraft({ text: "", attachments: [] });
+    patchDraft({ text: "", attachments: [], continuation: undefined });
     setAttachError(null);
     setSlashDismissed(false);
   };
 
   const executorOptions = props.executors.length > 0 ? props.executors : [];
-  const placeholder = props.placeholder ?? "发消息或输入 / 唤起 Skill…";
+  const placeholder = props.placeholder ?? "告诉我你想做什么，输入 / 选择工作方式或技能";
 
   const card = (
     <div
@@ -245,7 +265,7 @@ export function Composer(props: {
       {dragging && <div className="compose-drop-hint">松开添加附件</div>}
 
       {slashItems.length > 0 && (
-        <div className="slash-popover" role="listbox" aria-label="Skills">
+        <div className="slash-popover" role="listbox" aria-label="工作方式与技能">
           {slashItems.map((skill, idx) => (
             <button
               key={skill.id}
@@ -259,7 +279,7 @@ export function Composer(props: {
               }}
             >
               <span className="mono slash-item-id">/{skill.id}</span>
-              {skill.description && <span className="muted slash-item-desc">{skill.description}</span>}
+              {skill.description && <span className="muted slash-item-desc">{"scope" in skill && typeof skill.scope === "string" && skill.scope.startsWith("repo:") && "限 " + skill.scope.slice(5) + " · "}{skill.description}</span>}
             </button>
           ))}
         </div>
@@ -298,6 +318,14 @@ export function Composer(props: {
         </div>
       )}
 
+      {!props.inline && /^\/(?:后台|会审|续办|交付)(?:\s|$)/.test(text) && (
+        <div className="compose-hint" role="status">
+          {text.startsWith("/会审") ? "只读会审 · 提案、互审、修订、裁决，共 6 步"
+            : text.startsWith("/交付") ? "仓库交付 · 在隔离工作区开发，提交后独立验收"
+            : text.startsWith("/续办") ? "接着分析 · 引用原结论，重新核实，不沿用授权"
+            : "后台分析 · 只读，完成后在这里汇报"}
+        </div>
+      )}
       <div className="compose-row">
         <PlainTextInput
           id={props.inline ? undefined : "composer-input"}
@@ -306,7 +334,7 @@ export function Composer(props: {
           placeholder={placeholder}
           onChange={(next) => {
             setSlashDismissed(false);
-            patchDraft({ text: next });
+            patchDraft({ text: next, ...(/^\/续办\s+/.test(next) ? {} : { continuation: undefined }) });
           }}
           onPaste={(event) => {
             if (!props.onUploadAttachment) return;
@@ -352,7 +380,7 @@ export function Composer(props: {
               }
               if (event.key === "Tab" || event.key === "Enter") {
                 event.preventDefault();
-                applySlashSkill(slashItems[slashIndex]!);
+                applySlashSkill(slashItems[slashIndex] ?? slashItems[0]!);
                 return;
               }
               if (event.key === "Escape") {

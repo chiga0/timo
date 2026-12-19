@@ -6,12 +6,16 @@ export function AssistantTab(props: {
   draft: TimoUserSettings;
   setDraft: React.Dispatch<React.SetStateAction<TimoUserSettings>>;
   executorIds: string[];
+  availableExecutors: string[];
   executorProviders: Record<string, ExecutorProviderCatalog>;
   saving: boolean;
   onRefreshProviders: () => Promise<void>;
   onPersist: (next: TimoUserSettings, msg?: string) => Promise<boolean>;
 }): React.JSX.Element {
   const { draft, setDraft, executorIds } = props;
+  const team = draft.assistant.teamExecutors;
+  const ready = props.availableExecutors.filter((id) => ["codex", "opencode", "pi", "qwen-code"].includes(id));
+  const setTeam = (teamExecutors?: string[]) => setDraft({ ...draft, assistant: { ...draft.assistant, teamExecutors } });
   const [refreshingProviders, setRefreshingProviders] = useState(false);
   const [activeProviderByExec, setActiveProviderByExec] = useState<Record<string, string>>({});
 
@@ -171,6 +175,41 @@ export function AssistantTab(props: {
                   );
                 })}
               </div>
+            </div>
+          </details>
+
+          <details className="card-box">
+            <summary>会审小队（可选）</summary>
+            <div className="stack" style={{ gap: 8 }}>
+              <p className="muted small">
+                在主对话输入「/会审 目标」启动六次只读分析。两名代理独立提案并互审，甲修订两案，再由裁决代理给出建议。默认沿用本次会话代理，每一步独立运行。
+              </p>
+              <label className="row">
+                <input
+                  type="checkbox"
+                  checked={!!team}
+                  disabled={!team && !ready.length}
+                  onChange={(event) => setTeam(event.target.checked ? [ready[0], ready[1] ?? ready[0]] : undefined)}
+                />
+                指定会审代理
+              </label>
+              {team && ["提案甲", "提案乙", "最终裁决"].map((label, index) => (
+                <label className="field" key={label}>
+                  <span className="field-label">{label}</span>
+                  <select className="input" value={team[index] ?? ""} onChange={(event) => {
+                    const updated = [...team];
+                    if (event.target.value) updated[index] = event.target.value;
+                    else updated.pop();
+                    setTeam(updated);
+                  }}>
+                    {index === 2 && <option value="">沿用会话代理</option>}
+                    {team[index] && !ready.includes(team[index]) && (
+                      <option disabled value={team[index]}>{agentLabel(team[index])}（未就绪）</option>
+                    )}
+                    {ready.map((id) => <option key={id} value={id}>{agentLabel(id)}</option>)}
+                  </select>
+                </label>
+              ))}
             </div>
           </details>
 

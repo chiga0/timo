@@ -58,6 +58,7 @@ export interface SkillRecord {
   sourceLabel: string;
   filePath: string;
   bodyPreview: string;
+  previewTruncated?: boolean;
   updatedAt: string;
   sizeBytes?: number;
   warnings?: string[];
@@ -210,7 +211,8 @@ export interface TaskSummary {
 }
 
 export interface TaskDetail extends TaskSummary {
-  reviewSteps?: Array<{ id: string; taskId: string; executorId: string; requestText: string; dependsOn: string[];
+  deliberation?: boolean;
+  reviewSteps?: Array<{ id: string; taskId: string; lastActivityAt?: string; executorId: string; requestText: string; dependsOn: string[];
     status: string; waitingReason: string | null; report?: string; question?: { id: string; text: string } }>;
   executionObservation?: { state: string; observedAt: string };
   requestText?: string;
@@ -308,6 +310,7 @@ export interface EfficiencyMetricsSnapshot {
 export interface AssistantSettings {
   defaultExecutor: string;
   executorModels: Record<string, string>;
+  teamExecutors?: string[];
   systemPrompt: string;
   defaultMaxRepairRounds: number;
 }
@@ -419,6 +422,8 @@ export interface MemoryEntryMeta {
 }
 
 export interface TimerRecord {
+  dailyBriefing?: "weather" | "work";
+  city?: string;
   missedRunPolicy: { strategy: "skip" | "latest" | "always"; graceMinutes?: number };
   lastSkippedAt: string | null;
   timerId: string;
@@ -1005,6 +1010,9 @@ export class Api {
   }
 
   createTimer(input: {
+    sessionId?: string;
+    dailyBriefing?: "weather" | "work";
+    city?: string;
     missedRunPolicy?: TimerRecord["missedRunPolicy"];
     kind: "followup" | "schedule";
     name: string;

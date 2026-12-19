@@ -127,7 +127,8 @@ export class OpenCodeAdapter implements ExecutionAdapter {
   ): Promise<SpawnResult> {
     if (!existsSync(request.cwd)) throw new Error(`cwd does not exist: ${request.cwd}`);
     const args: string[] = ["run", "--format", "json", "--dir", request.cwd];
-    if (this.autoApprove) args.push("--auto");
+    if (request.review) args.push("--agent", "plan");
+    else if (this.autoApprove) args.push("--auto");
     if (resumeSessionId) args.push("-s", resumeSessionId);
     if (request.model && request.model !== "default" && request.model !== "pending") {
       args.push("-m", request.model);
@@ -139,6 +140,14 @@ export class OpenCodeAdapter implements ExecutionAdapter {
       ...(request.env ?? {}),
     });
 
+    if (request.review) {
+      // OpenCode's plan agent still permits shell commands and plan-file writes by default.
+      const external = Object.fromEntries(request.review.sourceDirs.flatMap(dir => [[dir, "allow"], [dir + "/*", "allow"]]));
+      workerEnv.OPENCODE_PERMISSION = JSON.stringify({
+        "*": "deny", read: { "*": "allow", "*.env": "deny", "*.env.*": "deny" }, glob: "allow", grep: "allow",
+        external_directory: { "*": "deny", ...external },
+      });
+    }
     const child = spawn(this.command, args, {
       cwd: request.cwd,
       env: workerEnv,
@@ -184,7 +193,8 @@ export class OpenCodeAdapter implements ExecutionAdapter {
             if (!parsed) continue;
             if (parsed.sessionId) {
               externalId = parsed.sessionId;
-              this.sessions.set(request.runId, {
+              // Review scratch directories are discarded after the run. Never resume with delivery permissions.
+              if (!request.review) this.sessions.set(request.runId, {
                 sessionId: parsed.sessionId,
                 cwd: request.cwd,
                 taskId: request.taskId,

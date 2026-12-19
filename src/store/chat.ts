@@ -61,7 +61,8 @@ export const DEFAULT_CHAT_SESSION_ID = "default";
 const AUTO_TITLE_LENGTH = 30;
 
 function autoTitle(content: string): string {
-  return content.replace(/\s+/g, " ").trim().slice(0, AUTO_TITLE_LENGTH);
+  return content.trim().replace(/^\/(?:会审|后台|交付\s+\S+|续办\s+[a-f0-9-]+)\s+/i, "")
+    .replace(/\s+/g, " ").trim().slice(0, AUTO_TITLE_LENGTH);
 }
 
 function toSession(row: ChatSessionRow): ChatSession {
@@ -113,6 +114,19 @@ export class ChatSessionNotFoundError extends Error {
 export class ChatStore {
 
   constructor(private readonly db: Database) {}
+
+  transaction<T>(work: () => T): T {
+    return this.db.transaction(work);
+  }
+
+  /** Match a card in this conversation even when it is outside the current history window. */
+  resolveCard(sessionId: string, prefix: string): string | undefined {
+    if (!/^[a-f0-9-]{8,36}$/i.test(prefix)) return;
+    const rows = this.db.prepare(
+      "SELECT DISTINCT task_id FROM chat_messages WHERE session_id = ? AND role = 'task_card' AND task_id LIKE ? LIMIT 2",
+    ).all(sessionId, prefix + "%") as { task_id: string }[];
+    return rows.length === 1 ? rows[0]!.task_id : undefined;
+  }
 
   /**
    * Tail of one session's timeline, oldest first. Falls back to the most recently
@@ -330,6 +344,14 @@ export class ChatStore {
   /** Deletes a session and every message it owns. Returns the number of messages removed. */
   deleteSession(sessionId: string): { deleted: boolean; removedMessages: number } {
     return this.db.transaction(() => {
+      // Stop session-bound briefings, including deliveries deferred by quiet hours.
+      // Ordinary proactive messages keep their existing fallback to the default session.
+      const now = toIso(new Date());
+      this.db.prepare("UPDATE timers SET enabled = 0, updated_at = ? WHERE session_id = ? AND daily_briefing IS NOT NULL AND status = 'active'")
+        .run(now, sessionId);
+      this.db.prepare(`UPDATE message_outbox SET status = 'suppressed', updated_at = ?
+        WHERE target_session_id = ? AND status IN ('pending', 'deferred_quiet')
+        AND category = 'timer_report' AND dedupe_key LIKE 'event-message:briefing:%'`).run(now, sessionId);
       const removedMessages = this.removeBySessionId(sessionId);
       const res = this.db.prepare("DELETE FROM chat_sessions WHERE session_id = ?").run(sessionId) as { changes?: number };
       return { deleted: Number(res.changes ?? 0) > 0, removedMessages };

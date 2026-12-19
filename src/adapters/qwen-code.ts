@@ -184,8 +184,20 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       "stream-json",
       "--include-partial-messages",
       "--approval-mode",
-      this.approvalMode,
+      request.review ? "plan" : this.approvalMode,
     ];
+    if (request.review) {
+      // Plan mode still advertises secondary agents, worktree management and desktop tools.
+      args.push("--exclude-tools",
+        "run_shell_command", "write_file", "edit", "exit_plan_mode", "notebook_edit", "agent", "create_sub_session",
+        "cron_create", "cron_delete", "cron_list", "enter_worktree", "exit_worktree", "record_artifact", "send_message",
+        "task_stop", "todo_write", "update_goal", "loop_wakeup", "skill", "tool_search",
+        "computer_use__click", "computer_use__double_click", "computer_use__right_click", "computer_use__drag",
+        "computer_use__press_key", "computer_use__hotkey", "computer_use__type_text", "computer_use__set_value",
+        "computer_use__launch_app", "computer_use__kill_app", "computer_use__start_session", "computer_use__replay_trajectory",
+      );
+      for (const dir of request.review.sourceDirs) args.push("--include-directories", dir);
+    }
     if (resumeSessionId) {
       args.push("--resume", resumeSessionId);
     }
@@ -215,6 +227,7 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       QWEN_CODE_SUPPRESS_YOLO_WARNING: "1",
       ...(request.mcpGatewayUrl ? { TIMO_MCP_GATEWAY_URL: request.mcpGatewayUrl } : {}),
       ...(request.env ?? {}),
+      ...(request.review ? { QWEN_COMPUTER_USE_AUTO_APPROVE: "0" } : {}),
     });
 
     const child = spawn(binary, args, {
@@ -285,7 +298,8 @@ export class QwenCodeAdapter implements ExecutionAdapter {
             if (parsed.sessionId) {
               externalId = parsed.sessionId;
               run.sessionId = parsed.sessionId;
-              this.sessions.set(request.runId, {
+              // Review scratch directories are discarded after the run. Never resume with delivery permissions.
+              if (!request.review) this.sessions.set(request.runId, {
                 sessionId: parsed.sessionId,
                 cwd: request.cwd,
                 taskId: request.taskId,

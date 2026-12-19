@@ -280,6 +280,7 @@ export async function serve(): Promise<void> {
   });
 
   const runner = new TaskRunner({
+    attachments,
     store,
     service,
     artifacts,

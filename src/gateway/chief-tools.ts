@@ -1,3 +1,6 @@
+import { previousReport } from "../service/chat-routing.js";
+import { parseDailyBriefing } from "../always-on/daily-briefings.js";
+import { resolveReviewSteps } from "../service/review-preset.js";
 import { externalCapabilityIds, type CapabilityInventory } from "../capabilities/inventory.js";
 import type { ExternalCapabilityId } from "../capabilities/types.js";
 import type { CapabilityMcpGateway } from "./mcp-gateway.js";
@@ -311,6 +314,15 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           enum: ["repo_delivery", "review"],
           description: "Use repo_delivery with registered Git repositories, or review for read-only analysis with optional context folders. Omitted mode defaults to repo_delivery for compatibility.",
         },
+        reviewPreset: {
+          type: "string", enum: ["deliberation"],
+          description: "Only for review when the user wants competing proposals, cross-review, revision and a final decision. Six read-only runs. Do not supply steps.",
+        },
+        teamExecutors: {
+          type: "array", minItems: 2, maxItems: 3,
+          items: { type: "string", enum: ["codex", "qwen-code", "pi", "opencode"] },
+          description: "Optional for deliberation only. Two proponents and optionally a judge. Omit to use the user's configured team.",
+        },
         steps: {
           type: "array", minItems: 2, maxItems: 6,
           description: "Optional ONLY for multi-angle review or multi-worker repo_delivery. Up to 3 workers in parallel. Use dependsOn for downstream steps.",
@@ -350,6 +362,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
             "Workspace allocation mode: 'branch' (default, reusable flat worktree) or 'isolated' (fresh per-task worktree).",
         },
         checkCommand: { type: "string", description: "Optional custom verification command (repo_delivery only)" },
+        continueFrom: { type: "string", description: "Explicit follow-up only. Task ID or unique prefix (8+ chars) of a completed, unarchived task in this chat. Carries a bounded summary, never credentials, permissions or workspaces." },
         requiredCapabilities: {
           type: "array",
           items: { type: "string", enum: externalCapabilityIds },
@@ -362,10 +375,27 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       if (session.sessionId && !deps.chatStore?.getSession(session.sessionId)) {
         return { isError: true, data: { code: "SESSION_NOT_FOUND", message: "发起会话已删除。" } };
       }
-      const requestText = typeof args.requestText === "string" ? args.requestText.trim() : "";
+      const originalRequest = typeof args.requestText === "string" ? args.requestText.trim() : "";
+      let requestText = originalRequest;
+      let priorExecutor: string | undefined;
+      if (args.continueFrom !== undefined) {
+        if (!requestText || !session.sessionId || !deps.chatStore || typeof args.continueFrom !== "string" || session.proactiveState) {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "续办需在原会话中指定原任务与新目标。" } };
+        }
+        try {
+          const prior = previousReport(deps.chatStore, deps.service, session.sessionId, args.continueFrom);
+          requestText += prior.context;
+          priorExecutor = prior.executorId ?? undefined;
+        } catch {
+          return { isError: true, data: { code: "INVALID_INPUT", message: "请核对原会话、任务编号和完成状态。" } };
+        }
+      }
       const mode = args.mode === undefined ? "repo_delivery" : args.mode;
       if (mode !== "repo_delivery" && mode !== "review") {
         return { isError: true, data: { code: "INVALID_INPUT", message: "mode must be repo_delivery or review" } };
+      }
+      if (mode !== "review" && (args.reviewPreset !== undefined || args.teamExecutors !== undefined)) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "reviewPreset and teamExecutors require review" } };
       }
       const repoNames = Array.isArray(args.repoNames)
         ? args.repoNames.filter((n): n is string => typeof n === "string" && n.trim() !== "").map((n) => n.trim())
@@ -402,7 +432,8 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       }
       const selectedFolders = matched.map(({ folder }) => folder!);
       const explicitExecutor = typeof args.executorId === "string" ? args.executorId.trim() : "";
-      const executorId = explicitExecutor || session.executorId || settings?.assistant.defaultExecutor || "qwen-code";
+      const priorAvailable = priorExecutor && !deps.capabilities?.dispatchIssue(mode, priorExecutor, selectedFolders.map(f => f.path));
+      const executorId = explicitExecutor || (priorAvailable && priorExecutor) || session.executorId || settings?.assistant.defaultExecutor || "qwen-code";
       const model = executorId === session.executorId && session.model
         ? session.model
         : settings?.assistant.executorModels[executorId];
@@ -463,7 +494,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
               executorId,
               model,
               repos,
-            }, args.steps, id => {
+            }, resolveReviewSteps(args, settings?.assistant.teamExecutors), id => {
               const issue = deps.capabilities?.dispatchIssue("review", id);
               if (issue) throw new Error(issue.message);
             })
@@ -512,7 +543,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         const card = deps.chatStore.append({
           sessionId: session.sessionId,
           role: "task_card",
-          content: requestText,
+          content: originalRequest,
           taskId: created.taskId,
           executorId,
           model: model ?? null,
@@ -799,13 +830,15 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           prompt: { type: "string", description: "Instruction to run when the timer fires" },
           missedRunPolicy: {
             type: "object",
-            description: "On wake: skip after 1 minute, latest within graceMinutes (default 180), always catch up once regardless of delay (default).",
+            description: "On wake: skip after 1 minute, latest within graceMinutes (default 180), always catch up once regardless of delay. Default latest for dailyBriefing, always otherwise.",
             properties: {
               strategy: { type: "string", enum: ["skip", "latest", "always"] },
               graceMinutes: { type: "integer", minimum: 1, maximum: 525600 },
             },
             required: ["strategy"],
           },
+          dailyBriefing: { type: "string", enum: ["weather", "work"], description: "Built-in recurring report. Use schedule and cronExpr. Work covers Timo tasks and inbox. Weather uses Open-Meteo for personal non-commercial use." },
+          city: { type: "string", description: "Weather only: explicit user-provided city name sent to Open-Meteo. Ask if missing." },
           delayMinutes: { type: "number", description: "Minutes from now (for followup)" },
           runAt: { type: "string", description: "ISO timestamp (for followup)" },
           cronExpr: { type: "string", description: "5-field cron expression e.g. '0 9 * * 1-5' (for schedule)" },
@@ -828,8 +861,11 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         const intervalMs =
           typeof args.intervalMinutes === "number" && args.intervalMinutes > 0 ? Math.round(args.intervalMinutes * 60_000) : undefined;
         try {
+          const warning = deps.settingsStore?.load().notifications?.proactiveEnabled === false
+            ? "后台主动唤醒已关闭。请在自动跟进中启用并保存，否则定时跟进不会执行。" : undefined;
           const timer = timers.create({
-            missedRunPolicy: parseMissedRunPolicy(args.missedRunPolicy),
+            ...parseDailyBriefing(args.dailyBriefing, args.city),
+            missedRunPolicy: args.missedRunPolicy === undefined ? undefined : parseMissedRunPolicy(args.missedRunPolicy),
             idempotencyKey: session.idempotencyScope ? stableJson({ scope: session.idempotencyScope, args }) : undefined,
             kind,
             name,
@@ -843,7 +879,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
             executorId: session.executorId ?? null,
             model: session.model ?? null,
           });
-          return { data: { timer } };
+          return { data: { timer, warning } };
         } catch (error) {
           return { isError: true, data: { code: "INVALID_INPUT", message: error instanceof Error ? error.message : String(error) } };
         }

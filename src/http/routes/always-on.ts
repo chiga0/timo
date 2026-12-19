@@ -1,3 +1,4 @@
+import { parseDailyBriefing } from "../../always-on/daily-briefings.js";
 import { createHmac } from "node:crypto";
 import { runAlwaysOnEvals } from "../../always-on/evals.js";
 import type { InboxEventStatus } from "../../always-on/event-inbox.js";
@@ -82,8 +83,9 @@ export function registerAlwaysOnRoutes(router: Router, deps: ApiDeps): void {
     const prompt = requireString(body.prompt, "prompt");
     try {
       const timer = deps.timerStore.create({
+        ...parseDailyBriefing(body.dailyBriefing, body.city),
         kind: kind as TimerKind,
-        missedRunPolicy: parseMissedRunPolicy(body.missedRunPolicy),
+        missedRunPolicy: body.missedRunPolicy === undefined ? undefined : parseMissedRunPolicy(body.missedRunPolicy),
         name,
         prompt,
         cronExpr: optionalString(body.cronExpr) ?? null,

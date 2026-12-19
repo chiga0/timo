@@ -39,6 +39,7 @@ export function Sidebar(props: {
   onDeleteTask: (taskId: string, force: boolean) => void;
   onOpenSettings: () => void;
 }): React.JSX.Element {
+  const [showTasks, setShowTasks] = useState(false);
   const [filter, setFilter] = useState<"active" | "archived">("active");
   const [menuTaskId, setMenuTaskId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -72,6 +73,7 @@ export function Sidebar(props: {
   const activeTasks = backgroundTasks.filter((t) => !t.archivedAt);
   const archivedTasks = backgroundTasks.filter((t) => Boolean(t.archivedAt));
   const visibleTasks = filter === "archived" ? archivedTasks : activeTasks;
+  const runningCount = activeTasks.filter(t => !isTerminalStatus(t.status)).length;
   const taskById = new Map(props.tasks.map((t) => [t.taskId, t]));
 
   useEffect(() => {
@@ -113,7 +115,7 @@ export function Sidebar(props: {
           <button
             type="button"
             className={props.chatActive ? "nav-primary-btn active" : "nav-primary-btn"}
-            onClick={props.onFocusMainChat}
+            onClick={() => { setShowTasks(false); props.onFocusMainChat(); }}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -125,7 +127,7 @@ export function Sidebar(props: {
             className="icon-btn"
             title="新建会话"
             aria-label="新建会话"
-            onClick={props.onNewSession}
+            onClick={() => { setShowTasks(false); props.onNewSession(); }}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
               <path d="M12 5v14" />
@@ -144,9 +146,7 @@ export function Sidebar(props: {
             <span className="muted mono" style={{ marginLeft: "auto", fontSize: 11 }}>0</span>
           )}
         </div>
-        {props.inbox.length === 0 ? (
-          <div className="inbox-empty">暂无待处理项</div>
-        ) : (
+        {props.inbox.length > 0 && (
           <div className="nav-list sidebar-inbox-list">
             {props.inbox.map((item) => {
               const linked = taskById.get(item.taskId);
@@ -172,20 +172,14 @@ export function Sidebar(props: {
         )}
       </section>
 
-      <div className="sidebar-scroll">
-        <div className="group-label">
-          <span>会话</span>
-          {props.chatSessions.length > 0 && <span className="muted mono" style={{ fontSize: 11 }}>{props.chatSessions.length}</span>}
-          <button
-            type="button"
-            className="sidebar-filter-btn"
-            style={{ marginLeft: "auto" }}
-            onClick={props.onNewSession}
-            title="新建会话"
-          >
-            + 新建
-          </button>
-        </div>
+      <div className="sidebar-switch" role="group" aria-label="侧栏内容">
+        <button type="button" aria-pressed={!showTasks} onClick={() => setShowTasks(false)}>会话</button>
+        <button type="button" aria-pressed={showTasks} onClick={() => setShowTasks(true)}>
+          任务{runningCount > 0 && <span className="sidebar-count" aria-label={runningCount + " 项进行中"}>{runningCount}</span>}
+        </button>
+      </div>
+      <div className="sidebar-scroll" key={showTasks ? "tasks" : "sessions"}>
+        {!showTasks ? <>
         {props.chatSessions.length === 0 ? (
           <div className="empty-box">暂无会话</div>
         ) : (
@@ -305,6 +299,7 @@ export function Sidebar(props: {
           </div>
         )}
 
+        </> : <>
         <div className="group-label">
           <span>{filter === "archived" ? "已归档任务" : "任务"}</span>
           {visibleTasks.length > 0 && <span className="muted mono" style={{ fontSize: 11 }}>{visibleTasks.length}</span>}
@@ -463,6 +458,7 @@ export function Sidebar(props: {
             })}
           </div>
         )}
+        </>}
       </div>
 
       <button type="button" className="sidebar-foot" onClick={props.onOpenSettings} title="设置">

@@ -6,7 +6,14 @@ import { toIso } from "../util.js";
 import { buildHandoffCapsule, serializeHandoffCapsule, type HandoffCapsule } from "../workspace/handoff.js";
 import type { WorkspaceManager } from "../workspace/manager.js";
 
+/** Absolute ceiling for one delivery plus its repairs. Explicit retry starts a new series. */
+export interface DeliveryRepairBudget {
+  fromGeneration: number;
+  limit: number;
+}
+
 export interface HandoffTaskInput {
+  recovery?: boolean;
   toExecutor: string;
   model?: string;
   reason?: string;
@@ -78,7 +85,18 @@ export async function executeHandoffTask(
 
   const totalAttemptsLimit = policy.budget.maxAttempts;
   const attemptsUsed = store.getEvidence<number>(taskId, "attemptsUsed") ?? view.runs.length;
-  const remainingAttempts = Math.max(0, totalAttemptsLimit - attemptsUsed);
+  let budget = store.getEvidence<DeliveryRepairBudget>(taskId, `deliveryRepairBudget:g${fromGeneration}`);
+  if (budget && !input.recovery) {
+    // Failed/stopped tasks may be explicitly retried with a snapshot. A pure runtime
+    // failure before any candidate also retains the existing one-time failover.
+    const checkpoint = store.getEvidence<{ generation: number }>(taskId, "verificationCheckpoint");
+    const runtimeOnly = view.task.status === "running" && attemptsUsed >= budget.limit &&
+      (!checkpoint || checkpoint.generation < budget.fromGeneration);
+    if (isTerminal(view.task.status) || runtimeOnly) {
+      budget = { fromGeneration: toGeneration, limit: attemptsUsed + 1 + view.task.maxRepairRounds };
+    }
+  }
+  const remainingAttempts = Math.max(0, Math.min(totalAttemptsLimit, budget?.limit ?? totalAttemptsLimit) - attemptsUsed);
 
   const existingOperations = store
     .listOperations(taskId)
@@ -168,6 +186,7 @@ export async function executeHandoffTask(
       store.setFailure(taskId, null, now);
       store.setEvidence(taskId, `handoffCapsule:g${toGeneration}`, capsule, now);
       store.setEvidence(taskId, "latestHandoffCapsule", serializeHandoffCapsule(capsule), now);
+      if (budget) store.setEvidence(taskId, `deliveryRepairBudget:g${toGeneration}`, budget, now);
       store.setEvidence(taskId, "attemptsUsed", attemptsUsed, now);
       store.setEvidence(taskId, "runStartedAt", null, now);
       store.setEvidence(taskId, "recentFailures", [], now);

@@ -1,3 +1,5 @@
+import { cleanReportText } from "./report-text.js";
+import { deliberation } from "./review-preset.js";
 import type { CreateTaskRequest, RepoDeliveryState } from "../config.js";
 import { JOB_DISPATCH, JOB_INTEGRATE, type TransitionWriter } from "../events/writer.js";
 import type { Database } from "../store/database.js";
@@ -153,7 +155,8 @@ export class TaskCoordinator {
     return db.transaction(() => {
       const parent = service.createTask({ ...base, requestId: request.requestId, requestText: request.requestText }, true);
       const parentId = parent.taskId;
-      const digest = sha256Hex(Buffer.from(stableJson({ plan, model: request.model })));
+      const preset = deliberation in steps ? { reviewPreset: "deliberation" } : {};
+      const digest = sha256Hex(Buffer.from(stableJson({ plan, model: request.model, ...preset })));
       if (parent.reused) {
         if (store.getEvidence(parentId, "reviewPlan") !== digest) throw new RequestConflictError("请求编号对应的协作计划不同");
         return parent;
@@ -161,6 +164,7 @@ export class TaskCoordinator {
       const now = this.now();
       store.setEvidence(parentId, "reviewPlan", digest, now);
       store.setEvidence(parentId, "coordinatedKind", "review", now);
+      if (preset.reviewPreset) store.setEvidence(parentId, "reviewPreset", preset.reviewPreset, now);
       this.hold(parentId, now);
       for (const [position, step] of plan.entries()) {
         const child = service.createTask({
@@ -576,7 +580,7 @@ export class TaskCoordinator {
           );
         }
       } else if (report) {
-        reports.set(child.id, report);
+        reports.set(child.id, cleanReportText(report));
       }
     }
 
@@ -659,7 +663,9 @@ export class TaskCoordinator {
       }
       const runId = `review:${parentId}${roundSuffix}`;
       store.setRun(parentId, runId, now);
-      const report = children.map((c) => `## ${c.id} · ${c.executorId}\n\n${reports.get(c.id)}`).join("\n\n---\n\n");
+      const report = store.getEvidence(parentId, "reviewPreset") === "deliberation"
+        ? reports.get("decision")!
+        : children.map((c) => `## ${c.id} · ${c.executorId}\n\n${reports.get(c.id)}`).join("\n\n---\n\n");
       service.completeAssistantChat(parentId, runId, report, store.executionFor(parentId)?.generation);
       return;
     }

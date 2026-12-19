@@ -19,11 +19,6 @@ import {
   type NavTickItem,
 } from "./ScrollNav.js";
 
-const STARTER_PROMPTS = [
-  "哪些事情需要我决定或处理？",
-  "帮我梳理一件想交办的事，先和我确认目标",
-];
-
 const CONCLUSION_COLLAPSED_HEIGHT = 240;
 
 /**
@@ -46,6 +41,9 @@ export function Thread(props: {
   hasOlderMessages?: boolean;
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
+  onDraft: (text: string, priorExecutor?: string | null) => void;
+  loadingSession: boolean;
+  hasDraft: boolean;
   onQuickPrompt: (text: string) => void;
   onOpenCapabilities: () => void;
   onOpenTask: (taskId: string) => void;
@@ -179,24 +177,17 @@ export function Thread(props: {
             </button>
           </div>
         )}
-        {props.messages.length === 0 ? (
+        {props.loadingSession && !props.messages.length ? (
+          <div className="welcome muted" role="status">正在打开会话…</div>
+        ) : props.messages.length === 0 ? (
           <div className="welcome">
-            <TimoLogo size={60} className="welcome-logo" />
-            <h1 className="welcome-title">你好，我是你的个人助理 Timo。</h1>
+            <TimoLogo size={46} className="welcome-logo" />
+            <h1 className="welcome-title">今天想完成什么？</h1>
             <div className="starter-row">
-              <button type="button" className="starter-chip" onClick={props.onOpenCapabilities}>
-                查看我当前的能力
-              </button>
-              {STARTER_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  className="starter-chip"
-                  onClick={() => props.onQuickPrompt(prompt)}
-                >
-                  {prompt}
-                </button>
-              ))}
+              <button type="button" className="starter-chip" onClick={() => props.onDraft("/后台 ")}>后台分析</button>
+              <button type="button" className="starter-chip" onClick={() => props.onDraft("/会审 ")}>小队会审</button>
+              <button type="button" className="starter-chip" disabled={props.hasDraft} title={props.hasDraft ? "请先处理当前草稿" : "填入每日工作简报示例"} onClick={() => props.onDraft("每天 10:30 告诉我今天的工作安排")}>定时简报</button>
+              <button type="button" className="starter-chip" onClick={props.onOpenCapabilities}>查看能力</button>
             </div>
           </div>
         ) : (
@@ -261,6 +252,7 @@ export function Thread(props: {
                   task={task}
                   inboxItems={taskInbox}
                   live={live}
+                  onContinue={() => props.onDraft("/续办 " + msg.taskId!.slice(0, 8) + " ", task?.executorId ?? msg.executorId)}
                   onOpen={() => props.onOpenTask(msg.taskId!)}
                   onStop={() => props.onStopTask(msg.taskId!)}
                   onRetry={() => props.onRetryTask(msg.taskId!)}
@@ -395,6 +387,7 @@ function InlineTaskCard(props: {
   task?: TaskSummary;
   inboxItems: InboxItem[];
   live?: TaskProgressFrame;
+  onContinue: () => void;
   onOpen: () => void;
   onStop: () => void;
   onRetry: () => void;
@@ -518,12 +511,12 @@ function InlineTaskCard(props: {
               </button>
             )}
             {status === "completed" && (
-              <span className="muted small">{describeTaskOutcome(task)}</span>
+              !task?.archivedAt && <button type="button" className="btn-link" onClick={props.onContinue} title="引用本次结论，新建只读分析">接着分析</button>
             )}
           </>
         )}
         <button type="button" className="btn-link" style={{ marginLeft: "auto" }} onClick={props.onOpen}>
-          {status === "failed" || blocked ? "查看完整执行流 →" : "查看详情 →"}
+          查看详情 →
         </button>
       </div>
     </article>

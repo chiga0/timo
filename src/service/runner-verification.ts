@@ -10,6 +10,7 @@ import type {
 } from "../verify/pipeline.js";
 import type { WorkspaceManager } from "../workspace/manager.js";
 import { parkRecoveryFailure, type VerificationCheckpoint } from "./task-recovery.js";
+import type { DeliveryRepairBudget } from "./task-handoff.js";
 import type { TaskService } from "./task-service.js";
 
 export interface RunnerVerificationDeps {
@@ -71,11 +72,13 @@ export async function resumeTaskVerification(deps: RunnerVerificationDeps, taskI
     });
     if (!outcome) return;
     const rejected = outcome.status === "rejected" || outcome.status === "incomplete";
+    const budget = store.getEvidence<DeliveryRepairBudget>(taskId, `deliveryRepairBudget:g${generation}`);
+    const exhausted = budget && service.coordinator.attemptsUsed(taskId) >= Math.min(budget.limit, service.standingPolicy.budget.maxAttempts);
     const verdict = service.recordPipelineVerification(taskId, checkpoint.runId, outcome, {
       expectedGeneration: generation,
       expectedBriefVersion: briefVersion,
       assistantText: checkpoint.assistantText,
-      finalFailure: false,
+      finalFailure: rejected && exhausted,
     });
     if (rejected && verdict.status === outcome.status && store.get(taskId)?.status === "verifying") {
       await deps.recoverNativeTask(taskId);

@@ -501,7 +501,7 @@ button.list-row:hover { background: var(--muted-bg); }
           <button type="button" data-nav="inbox" class="nav-btn">
             <span class="nav-btn-l">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
-              待你决定
+              待我处理
             </span>
             <span id="inbox-badge" class="badge-count mono">2</span>
           </button>
@@ -522,14 +522,19 @@ button.list-row:hover { background: var(--muted-bg); }
         </nav>
 
         <div>
-          <div class="group-label">需要关注</div>
+          <div class="group-label">待我处理</div>
           <div id="side-attention"></div>
         </div>
-        <div>
+        <div class="seg" aria-label="侧栏内容">
+          <button id="show-talks" type="button" class="active" aria-pressed="true">会话</button>
+          <button id="show-jobs" type="button" aria-pressed="false">任务</button>
+        </div>
+        <div id="topics-demo"><button type="button" class="nav-btn" data-nav="chat">今天的工作安排</button></div>
+        <div id="active-demo" hidden>
           <div class="group-label">进行中</div>
           <div id="side-active"></div>
         </div>
-        <div>
+        <div id="done-demo" hidden>
           <div class="group-label">最近完成</div>
           <div id="side-done"></div>
         </div>
@@ -613,7 +618,7 @@ button.list-row:hover { background: var(--muted-bg); }
         <p>未配置 Git 仓库的用户也可以问答、查询待办，并交办无需仓库的只读分析。只读分析展示报告与依据，仓库交付展示改动与独立验收，日志诊断展示核验过的引用。</p>
         <div class="prd-card">
           <strong>当前能力</strong>
-          <p>主对话空态「查看我当前的能力」打开设置。清单展示可交办、待配置、需核实权限和未接入的工作。缺少执行器或仓库时可直接跳到对应设置。已有凭据显示为「权限待核实」，开发 PR / MR 同时展示各工作区的常设策略预览。</p>
+          <p>主对话空态「查看能力」打开设置。清单展示可交办、待配置、需核实权限和未接入的工作。缺少执行器或仓库时可直接跳到对应设置。已有凭据显示为「权限待核实」，开发 PR / MR 同时展示各工作区的常设策略预览。</p>
           <table class="prd-table" aria-label="当前能力设置页示意">
             <thead><tr><th scope="col">工作能力</th><th scope="col">当前状态</th></tr></thead>
             <tbody>
@@ -664,6 +669,24 @@ button.list-row:hover { background: var(--muted-bg); }
 
       <section class="prd-sec">
         <h2>3. 信息架构与交互原则</h2>
+        <figure class="list-box" style="margin:0 0 16px">
+          <figcaption style="padding:12px 16px">个人助理首页 · 二栏草图（上方研发场景原型另展示工程证据）</figcaption>
+          <div style="display:grid;grid-template-columns:minmax(98px,25%) 1fr;border-top:1px solid var(--border)">
+            <div style="background:var(--sidebar);padding:12px">
+              <b>主对话　＋</b><p>待我处理　0</p>
+              <p><strong>会话</strong>　任务 1</p><small>周报与下周计划</small>
+            </div>
+            <div style="padding:16px">
+              <small>1 项结果待读　　查看结果</small>
+              <p>帮我复核这次试用的主要风险。</p>
+              <div style="border:1px solid var(--border);border-radius:12px;padding:12px">
+                <b>小队会审中</b>　已完成 4/6 步　停止　查看详情 →<br>
+                <small>完成后原卡展示裁决，可展开全文或接着分析。</small>
+              </div>
+              <p>输入 / 选择工作方式或技能</p>
+            </div>
+          </div>
+        </figure>
         <div class="list-box">
           <table class="prd-table">
             <thead>
@@ -675,6 +698,12 @@ button.list-row:hover { background: var(--muted-bg); }
               <tr><td>固定「待我处理」与任务管理</td><td>左侧栏依次为「主对话」「固定置顶的待我处理（仅红线审批/阻塞失败/效果未知，已完成绝不入待办）」「后台任务列表（支持重命名/归档/删除与活跃/已归档切换）」和底部「设置」。</td></tr>
               <tr><td>多角度协作分析</td><td>默认单代理。明确交办多角度或多轮只读评审时，主对话只显示一张总卡，例如「协作分析中 · 已完成 2/3 项分析　停止　查看详情 →」。详情显示分工、前置报告和状态。缺少必要决定时，在同一个待处理项中回答各问题。答复只补充信息。停止时撤销各分工权限并请求中断，未确认退出时在卡片和详情中说明。计划固定，变更需重新交办。报告完成不代表被评对象通过验收。</td></tr>
               <tr><td>错过定时跟进</td><td>偏好与自动跟进 → 选择恢复后补一次、仅在有效期内补最近一次或跳过过期跟进。旧计划默认补一次，手动执行不受过期策略限制。关机期间无法运行。</td></tr>
+              <tr><td>先看会话，再找任务</td><td>首页默认会话。固定「待我处理」，下面的「会话 / 任务」一次只显示一个列表。任务入口显示进行中的数量，已完成结果从全局未读进入。协作期间总卡取所有分工中的最新活动时间，详情分别显示已启动步骤的活动时间，便于识别单步停滞。空态可选后台分析、小队会审、定时简报或查看能力。选择只是填入草稿或打开设置。</td></tr>
+              <tr><td>指定工作方式</td><td>输入 <code>/</code> 选择技能或工作方式。<code>/后台</code> 只读，<code>/交付 工作区ID</code> 在登记的 Git 工作区隔离开发并验收。自然语言由总助理根据用户是否交办、执行能力和上下文决定。仅讨论可能性或问进展不派单。</td></tr>
+              <tr><td>小队会审</td><td>设置 → 助理与代理 → 会审小队，按需指定提案甲、提案乙和裁决代理。未指定时，可由同一执行器分次完成。<code>/会审</code> 在发送前提示六步成本。两份独立提案、双向审查、一次修订、一次裁决。主对话只展示总卡，详情可检查六份依据。会审不会修改代码。</td></tr>
+              <tr><td>续办与恢复</td><td>在已完成的原卡选择「接着分析」，自动带上编号，可换代理，补充目标后发送。新分析引用该会话的有限结论，保留原记录，不继承权限。进行中用详情纠偏。连续两轮未产生候选提交时，符合条件的本地独立开发可在剩余额度内自动换一次代理，再独立验收。</td></tr>
+              <tr><td>技能库</td><td>在设置中搜索、逐项导入可信技能，核实范围与内容后「试用」。主对话专用、后台专用和指定仓库分别生效。保留当前草稿和附件，遇到指令冲突需先处理。长正文预览不能作为完整原文保存。启用技能不等于已安装其依赖。</td></tr>
+              <tr><td>每日简报</td><td>在「偏好与自动跟进」选择 10:00 天气或 10:30 工作，可编辑时间并指向会话。天气需填城市，个人非商业使用的 Open-Meteo 会收到地点查询。工作只汇总 Timo 内的待处理和近期任务。按服务所在时区安排，默认限 180 分钟补最近一次。可立即执行、暂停或取消，原会话删除后暂停。</td></tr>
               <tr><td>按话题管理会话</td><td>左侧「主对话」旁的「＋」开启空白会话，下面的会话列表支持切换、重命名和确认删除。对话正文与模型近期对话上下文按会话区分，知识源、Skills、后台任务及「待我处理」仍在同一个 Timo 中共享。旧记录保存在一个会话里，向上滚动可加载更早消息。草稿、附件与本次交付选项绑定当前会话。新会话从普通对话开始，指定仓库后用「交办仓库任务」明确提交。删除会话后后台任务仍可从全局任务列表打开。</td></tr>
               <tr><td>单任务详情页（以任务为中心）</td><td>点击主对话任务卡「查看详情 →」或左侧任务项时，主区切换为宽屏单任务详情页（顶部 <code>← 返回主对话</code> + 标题重命名 + 停止/重试/归档/删除）；左主栏顶部置顶人话进度卡（当前进展 / 已有进展 / 下一步 / 是否需要我），下方固定渲染可读的「处理过程」对话时间线与自动折叠工具步骤，底部固定类 Chat 大输入框并内置 <strong>Provider + Model 切换器</strong>（运行中未换执行器发送即原地纠偏 Steer，切换执行器/模型发送即无缝 Handoff 交接，已停止/失败状态发送即自动更新目标并按新配置重跑）；右证据栏收纳原始需求、代码改动/MR/CI、折叠式结果检查，并将原始实时流、分支/SHA/路径等调试信息统一收进折叠详情。</td></tr>
               <tr><td>独立设置视图（工作区、Skills 与凭据）</td><td>按「常用（助理与代理 / 工作区 / 偏好与自动跟进 / 外观）/ 扩展（当前能力 / 技能 Skills / 平台与凭证）/ 高级（安全与运行状态，含省心统计）」分组收纳；工作目录缓存默认折叠在「工作区 → 工作目录缓存（高级）」中，按分支在 <code>workspaces/branches/&lt;repo&gt;/&lt;branch-slug&gt;</code> 平铺复用并加单任务租约锁（保留构建缓存与固定路径），并发冲突或 <code>g1 → g2</code> 交接自动派生隔离目录；主对话自动装配知识库（超阈值切换索引按需读取）、分层持久记忆（<code>instructions</code> 常驻 + <code>notes</code> 按需索引 + <code>Dreaming</code> 整理，对后台 Worker 强制只读防注入）、服务目录、已启用 Skills 及受控 Chief-of-Staff MCP 控制面工具（支持 <code>/skill-name</code> 显式调用），受管凭据保存在权限为 <code>0600</code> 的文件中，平台适配器代表任务使用；「偏好与自动跟进」支持 Follow-up/Schedule 定时器、夜间免打扰时段与 Outbox 摘要投递配置，后台主动运行无异常时保持 <code>[NO_OP]</code> 静默，绝不污染「待我处理」。原生执行器仍受宿主环境和执行器自身配置约束。</td></tr>
@@ -699,6 +728,9 @@ button.list-row:hover { background: var(--muted-bg); }
               <tr><td>会话交办、验收与结果提醒</td><td>在 A 填写草稿并选择仓库，B 的只读问答仍留在主对话，回到 A 可继续编辑。仓库任务没有提交内容改动时不通过验收。A 生成较慢时，B 能先获得答复。窄窗口可打开会话与待办。后台结果只在「未读结果」汇总一次，确认已读后刷新不再显示。</td></tr>
               <tr><td>当前能力</td><td>空配置只显示已探测的执行器能力。添加本地 Git 仓库后，仓库交付显示「可交办」。为企业 Git 配置凭据后，连接显示「已有凭据，权限待核实」。派单要求未接入的生产发布时返回原因，任务列表保持原样。</td></tr>
               <tr><td>协作与离线验收</td><td>分别检查正确性和兼容性，两份报告齐备后才开始复核。详情示意「正确性 ✓　兼容性 ✓　复核 · 依据前两份报告」。只出现一张任务卡和一条未读结果。途中停止不会再启动复核。离线跨过两个周期后按有效期最多补一次。</td></tr>
+              <tr><td>低干扰首页与技能</td><td>在空会话只看到会话列表，切换任务列表后待处理和正文不变。切换深色与窄屏，能看到发送、停止和未读入口。输入草稿后去技能库搜索并试用后台技能，返回原草稿，未发送前任务数量不变。</td></tr>
+              <tr><td>会审与接续</td><td>发起会审，检查两份提案互不依赖，修订收到两份审查，裁决后仅一条未读。打开详情核对依据。用「接着分析」引用仅在前次结论中的事实，在另一会话复用编号应拒绝。未登记的交付目标不能启动任务。</td></tr>
+              <tr><td>日程与隐私</td><td>为甲会话安排两种简报并切至乙。手动执行，甲收到两条，乙没有新消息。城市有歧义或上游故障时不能虚构预报。检查等价时间去重、关机后补发、免打扰以及暂停后停止排队投递。</td></tr>
               <tr><td>个人助理基线</td><td>仅配置执行器与合成知识资料，发普通问答后任务列表不变；交办零仓方案对比，在主对话出现单张任务卡；详情显示分析报告及其依据，完成后不进入「待我处理」。按需在设置中配置仓库与研发流程。</td></tr>
               <tr><td>Sprint 3 · M1.6</td><td>自主多仓 Worktree + 直连原生 CLI（含实时运行流透视）+ 真实单测验收；从 Web 交办 Timo 自身真实开发需求，开启自用。</td></tr>
               <tr><td>Sprint 4 · M2–M3</td><td>Capability MCP Gateway（工具裁剪 + Fencing Token）、双仓 MR + 0-Token CI 组合验收、<code>g1→g2</code> 不可变目录交接、<code>effect_unknown</code> 平台对账与二级 Watchdog 自动纠偏。</td></tr>
@@ -983,11 +1015,25 @@ function applyAmendment(amendId, confirm) {
   scrollToBottom();
 }
 
+function switchList(tasksVisible) {
+  $('topics-demo').hidden = tasksVisible;
+  $('active-demo').hidden = $('done-demo').hidden = !tasksVisible;
+  for (const id of ['show-talks', 'show-jobs']) {
+    const active = (id === 'show-jobs') === tasksVisible;
+    $(id).classList.toggle('active', active);
+    $(id).setAttribute('aria-pressed', String(active));
+  }
+}
+$('show-talks').onclick = () => switchList(false);
+$('show-jobs').onclick = () => switchList(true);
+
 function renderSidebar() {
   const att = attentionTasks();
   $('inbox-badge').textContent = att.length;
   $('inbox-badge').hidden = att.length === 0;
   $('total-count').textContent = tasks.size;
+  const running = [...tasks.values()].filter(t => t.status === 'active').length;
+  $('show-jobs').textContent = running ? '任务 ' + running : '任务';
 
   document.querySelectorAll('[data-nav]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.nav === state.nav);

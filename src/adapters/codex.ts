@@ -137,8 +137,8 @@ export class CodexAdapter implements ExecutionAdapter {
       }
       args.push(...this.extraArgs, resumeThreadId, request.prompt);
     } else {
-      args.push("--json", "-C", request.cwd, "--sandbox", this.sandbox, "--skip-git-repo-check");
-      const worktreeGitCommonDir = resolveWorktreeGitCommonDir(request.cwd);
+      args.push("--json", "-C", request.cwd, "--sandbox", request.review ? "read-only" : this.sandbox, "--skip-git-repo-check");
+      const worktreeGitCommonDir = request.review ? null : resolveWorktreeGitCommonDir(request.cwd);
       if (worktreeGitCommonDir) {
         args.push("--add-dir", worktreeGitCommonDir);
       }
@@ -202,7 +202,8 @@ export class CodexAdapter implements ExecutionAdapter {
             if (!parsed) continue;
             if (parsed.threadId) {
               externalId = parsed.threadId;
-              this.sessions.set(request.runId, {
+              // Review scratch directories are discarded after the run. Never resume with delivery permissions.
+              if (!request.review) this.sessions.set(request.runId, {
                 threadId: parsed.threadId,
                 cwd: request.cwd,
                 taskId: request.taskId,

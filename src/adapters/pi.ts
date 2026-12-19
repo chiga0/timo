@@ -80,6 +80,7 @@ export class PiAdapter implements ExecutionAdapter {
   async spawn(request: SpawnRequest, onEvent: (event: RunStreamEvent) => void): Promise<SpawnResult> {
     if (!existsSync(request.cwd)) throw new Error(`cwd does not exist: ${request.cwd}`);
     const args = [...this.extraArgs, "-p", "--mode", "json"];
+    if (request.review) args.push("--tools", "read,grep,find,ls", "--no-extensions", "--no-mcp");
     if (request.model) args.push("--model", request.model);
     args.push(request.prompt);
 

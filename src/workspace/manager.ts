@@ -1,8 +1,12 @@
 import { execFileSync } from "node:child_process";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -12,7 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { HandoffRepo, HandoffSnapshot } from "./handoff.js";
 import { linkNodeModules } from "../verify/pipeline.js";
 import { sha256Hex, toIso } from "../util.js";
@@ -258,17 +262,28 @@ export class WorkspaceManager {
 
   /** Snapshot of untracked (non-ignored) files as raw bytes, binary-safe. */
   private freezeUntracked(worktreePath: string): HandoffRepo["untracked"] {
+    const root = realpathSync(worktreePath) + sep;
     const listed = this.run(["ls-files", "--others", "--exclude-standard", "-z"], worktreePath);
     return listed
       .split("\0")
       .filter((path) => path !== "")
       .map((path) => {
         const absolute = join(worktreePath, path);
-        const stat = statSync(absolute);
-        if (!stat.isFile()) {
+        const stat = lstatSync(absolute);
+        if (!stat.isFile() || !realpathSync(absolute).startsWith(root)) {
           throw new WorkspaceError("git_failed", `untracked entry ${path} is not a regular file`);
         }
-        return { path, contentBase64: readFileSync(absolute).toString("base64"), size: stat.size };
+        // Recovery may race a previous process. Never follow a replacement link or read a different inode.
+        const fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const opened = fstatSync(fd);
+          if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
+            throw new WorkspaceError("git_failed", `untracked entry ${path} changed during handoff`);
+          }
+          return { path, contentBase64: readFileSync(fd).toString("base64"), size: opened.size };
+        } finally {
+          closeSync(fd);
+        }
       });
   }
 

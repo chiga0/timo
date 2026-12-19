@@ -510,6 +510,13 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string; run?: (raw: DatabaseS
       }
     },
   },
+  {
+    id: "daily-briefings",
+    sql: `
+      ALTER TABLE timers ADD COLUMN daily_briefing TEXT;
+      ALTER TABLE timers ADD COLUMN city TEXT;
+    `,
+  },
 ];
 
 export interface MigrationResult {

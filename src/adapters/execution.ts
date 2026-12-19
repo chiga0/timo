@@ -43,6 +43,8 @@ export interface SpawnRequest {
   runId: string;
   /** Absolute worktree directory the executor must run inside. */
   cwd: string;
+  /** Review runs use an ephemeral cwd and may inspect these source directories without modifying them. */
+  review?: { sourceDirs: string[] };
   /** The full prompt to hand to the runtime. */
   prompt: string;
   /** Optional model override understood by the runtime. */

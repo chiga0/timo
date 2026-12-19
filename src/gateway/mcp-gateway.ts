@@ -63,6 +63,17 @@ export interface ChiefSession {
   proactiveState?: ProactiveSessionState;
 }
 
+// Apply the read-only boundary before evaluating Tier 0 and explicit grants.
+// The only local write here is the worker's own progress note.
+const REVIEW_TOOLS = new Set([
+  "timo_workspace_list",
+  "timo_worktree_list",
+  "timo_read_logs",
+  "timo_memory_list",
+  "timo_memory_read",
+  "timo_update_task_progress",
+]);
+
 const READ_ONLY_CHIEF_TOOLS = new Set([
   "timo_list_tasks",
   "timo_get_task_detail",
@@ -247,9 +258,10 @@ export class CapabilityMcpGateway {
         && this.options.service.getTaskView(taskId)?.task.status === "running";
     }
     if (tool.name === "timo_ask_coordinator") return false;
-    if (!tool.requiredAction) return true;
     const view = this.options.service.getTaskView(taskId);
     if (!view) return false;
+    if (view.task.kind === "review" && !REVIEW_TOOLS.has(tool.name)) return false;
+    if (!tool.requiredAction) return true;
 
     // 1. Check explicit grants in the latest GrantRevision.
     const nowMs = Date.now();

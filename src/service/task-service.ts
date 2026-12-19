@@ -16,6 +16,7 @@ import {
   type TaskStatus,
   type WaitingReason,
 } from "../store/tasks.js";
+import type { ReviewAttachmentRef } from "../store/attachments.js";
 import { ArtifactStore } from "../store/artifacts.js";
 import { analyzeLog, verifyCandidate as verifyCandidateSync, SSE_VERIFIER_VERSION, type Finding } from "../sse/contract.js";
 import { sha256Hex, newId, toIso, stableJson } from "../util.js";
@@ -242,6 +243,14 @@ export class TaskService {
       check?.(step.executorId?.trim() || request.executorId || "qwen-code");
     }
     return this.coordinator.create(request, steps);
+  }
+
+  /** Bound once inside the originating chat transaction. Children resolve the same parent evidence. */
+  bindReviewAttachments(taskId: string, refs: ReviewAttachmentRef[]): void {
+    if (this.store.get(taskId)?.kind !== "review" || this.store.getEvidence(taskId, "reviewAttachments")) {
+      throw new InvalidInputError("无法为该任务指定分析附件");
+    }
+    this.store.setEvidence(taskId, "reviewAttachments", refs, toIso(this.now()));
   }
 
   createDelivery(request: CreateTaskRequest, steps: unknown, check?: (executorId: string) => void) {

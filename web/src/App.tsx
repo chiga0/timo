@@ -26,7 +26,7 @@ import {
   type UnreadResults,
 } from "./api.js";
 import { mergeMessages } from "./chatMerge.js";
-import { Composer, EMPTY_COMPOSER_DRAFT, type ComposerDraft, type ComposerSubmission } from "./components/Composer.js";
+import { Composer, EMPTY_COMPOSER_DRAFT, skillInvocation, type ComposerDraft, type ComposerSubmission } from "./components/Composer.js";
 import { Palette } from "./components/Palette.js";
 import { SettingsView, type SettingsSection, type ThemePreference } from "./components/SettingsView.js";
 import { Sidebar } from "./components/Sidebar.js";
@@ -105,6 +105,12 @@ export function App(): React.JSX.Element {
   const [view, setView] = useState<"chat" | "task" | "settings">("chat");
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("assistant");
   const [leftOpen, setLeftOpen] = useState(() => !isNarrowWorkbench());
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1080px)");
+    const resize = () => setLeftOpen(!media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
   const [resultReminders, setResultReminders] = useState(() => {
     try {
       return window.localStorage.getItem("timo_result_reminders") !== "off";
@@ -294,6 +300,7 @@ export function App(): React.JSX.Element {
     const unsubscribe = subscribeChatStream(readSessionToken(), {
       onReconnect: () => void refresh(),
       onMessage: (msg) => {
+        if (msg.role === "assistant" && msg.status === "done") void refreshSessionMeta(msg.sessionId);
         setState((previous) => previous.activeSessionId === msg.sessionId
           ? { ...previous, messages: mergeMessages(previous.messages, [msg]) }
           : previous);
@@ -523,6 +530,12 @@ export function App(): React.JSX.Element {
         void refreshSessionMeta(sentSessionId);
       }
     } catch (error) {
+      setComposerDrafts(previous => {
+        const key = activeSessionId ?? "new";
+        const draft = previous[key] ?? EMPTY_COMPOSER_DRAFT;
+        const text = [submission.text, draft.text].filter(Boolean).join("\n");
+        return { ...previous, [key]: { ...draft, text, attachments: [...(attachments ?? []), ...draft.attachments] } };
+      });
       setState((previous) => ({
         ...previous,
         messages: previous.messages.filter((m) => m.messageId !== tempUserId),
@@ -751,6 +764,17 @@ export function App(): React.JSX.Element {
   };
 
   const composerKey = state.activeSessionId ?? "new";
+  const currentDraft = composerDrafts[composerKey] ?? EMPTY_COMPOSER_DRAFT;
+  const template = "每天 10:30 告诉我今天的工作安排";
+  const untouched = currentDraft.text === template || /^\/(后台|会审|续办 [a-f0-9-]+) $/.test(currentDraft.text);
+  const continued = currentDraft.continuation;
+  const adjustContinuation = (change: { executorId?: string; model: string }) => {
+    setComposerDrafts(previous => {
+      const draft = previous[composerKey];
+      if (!draft?.continuation) return previous;
+      return { ...previous, [composerKey]: { ...draft, continuation: { ...draft.continuation, ...change } } };
+    });
+  };
   const latestResult = state.results.latest;
   const shellClass = leftOpen ? "shell" : "shell no-left";
   const isOffline = state.connection === "reconnecting" || state.connection === "closed";
@@ -772,6 +796,7 @@ export function App(): React.JSX.Element {
 
       {view === "settings" ? (
         <SettingsView
+          chats={{ activeId: state.activeSessionId, sessions: state.chatSessions }}
           key={settingsSection}
           initialSection={settingsSection}
           payload={state.settingsPayload}
@@ -796,6 +821,21 @@ export function App(): React.JSX.Element {
             }
           }}
           onRefreshProviders={() => refreshProviders(true)}
+          onUseSkill={(skill) => {
+            if (!state.activeSessionId) return "请先打开一个会话。";
+            if (/^(后台|交付|续办|会审)$/.test(skill.id) && skill.scope !== "task") return "技能标识与工作指令同名，请更换标识。";
+            const text = currentDraft.text;
+            const prefix = /^\/(后台|会审)\s+/.exec(text)?.[0] ?? "";
+            const rest = text.slice(prefix.length);
+            if (rest.trimStart().startsWith("/")) return "当前草稿已有指令或技能，请先处理原草稿。";
+            if (prefix && skill.scope === "chat") return "当前草稿是后台工作，这项技能仅供主对话使用。";
+            if (skill.scope.startsWith("repo:") && !state.settingsPayload?.settings.folders?.some(f => f.name === skill.scope.slice(5))) {
+              return "对应工作区已移除，请先调整技能范围。";
+            }
+            const next = skillInvocation(skill, prefix) + rest;
+            setComposerDrafts(prev => ({ ...prev, [composerKey]: { ...currentDraft, text: next } }));
+            focusMainChat();
+          }}
           onRefreshSkills={async () => {
             const [sp, chatRes] = await Promise.all([api.getSkills(), api.getChat(200)]);
             setState((previous) => ({
@@ -991,7 +1031,7 @@ export function App(): React.JSX.Element {
                   <section key="result-strip" className="result-strip" aria-label="未读结果">
                     <div className="result-strip-text">
                       <strong>{state.results.count} 项结果待读</strong>
-                      <span>{latestResult.title}{latestResult.summary ? ` · ${latestResult.summary}` : ""}</span>
+                      <span>{latestResult.title}</span>
                     </div>
                     <button type="button" className="btn btn-sm" onClick={async () => {
                       if (await openTask(latestResult.taskId)) await markResultRead(latestResult.notificationId);
@@ -1012,6 +1052,23 @@ export function App(): React.JSX.Element {
                   hasOlderMessages={Boolean(state.olderCursor)}
                   loadingOlder={state.loadingOlder}
                   onLoadOlder={() => void loadOlderMessages()}
+                  loadingSession={!state.error && !state.loadedHistorySessionId}
+                  hasDraft={Boolean(currentDraft.text.trim()) && !untouched}
+                  onDraft={(prefix, priorExecutor) => {
+                    const canResume = priorExecutor && state.executors.some(e => e.id === priorExecutor && e.available);
+                    const continuation = canResume ? { executorId: priorExecutor, model: "" } : undefined;
+                    setComposerDrafts(previous => {
+                      const draft = previous[composerKey] ?? EMPTY_COMPOSER_DRAFT;
+                      const rest = untouched ? "" : draft.text.replace(/^\/(会审|后台|续办\s+[a-f0-9-]+)\s+/i, "");
+                      const text = prefix.startsWith("/") ? prefix + rest : [rest, prefix].filter(Boolean).join("\n");
+                      return { ...previous, [composerKey]: { ...draft, text, continuation } };
+                    });
+                    requestAnimationFrame(() => {
+                      const editor = document.getElementById("composer-input");
+                      editor?.focus();
+                      if (editor) window.getSelection()?.collapse(editor, editor.childNodes.length);
+                    });
+                  }}
                   onQuickPrompt={handleQuickPrompt}
                   onOpenCapabilities={() => {
                     setSettingsSection("capabilities");
@@ -1026,7 +1083,7 @@ export function App(): React.JSX.Element {
                 />
                 <Composer
                   key={`composer:${composerKey}`}
-                  draft={composerDrafts[composerKey] ?? EMPTY_COMPOSER_DRAFT}
+                  draft={currentDraft}
                   onDraftChange={(update) => setComposerDrafts((previous) => ({
                     ...previous, [composerKey]: update(previous[composerKey] ?? EMPTY_COMPOSER_DRAFT),
                   }))}
@@ -1039,10 +1096,10 @@ export function App(): React.JSX.Element {
                   executors={state.executors}
                   executorProviders={state.executorProviders}
                   settings={state.settingsPayload?.settings ?? null}
-                  selectedExecutorId={selectedExecutorId}
-                  selectedModel={selectedModel}
-                  onSelectExecutor={handleSelectExecutor}
-                  onSelectModel={handleSelectModel}
+                  selectedExecutorId={continued?.executorId ?? selectedExecutorId}
+                  selectedModel={continued?.model ?? selectedModel}
+                  onSelectExecutor={continued ? executorId => adjustContinuation({ executorId, model: "" }) : handleSelectExecutor}
+                  onSelectModel={continued ? model => adjustContinuation({ model }) : handleSelectModel}
                   contextSummary={state.contextSummary}
                   skills={state.skillsPayload?.skills ?? []}
                   onUploadAttachment={async (input) => {
