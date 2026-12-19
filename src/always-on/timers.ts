@@ -1,8 +1,18 @@
 import { ChatStore } from "../store/chat.js";
-import { locationQuery, parseDailyBriefing, type DailyBriefing } from "./daily-briefings.js";
 import type { Database } from "../store/database.js";
 import type { EventInboxStore } from "./event-inbox.js";
 import { newId, sha256Hex, toIso } from "../util.js";
+
+export type TimerAction = "reminder" | "assistant";
+
+export function parseTimerAction(input: Record<string, unknown>): TimerAction {
+  if (input.dailyBriefing !== undefined || input.city !== undefined) {
+    throw new Error("旧版专属计划已停用，请用文字提醒或定时交办重新安排。");
+  }
+  if (input.action === undefined || input.action === "assistant") return "assistant";
+  if (input.action === "reminder") return "reminder";
+  throw new Error("请选择文字提醒或定时交办。");
+}
 
 export type TimerKind = "followup" | "schedule";
 export type TimerStatus = "active" | "done" | "cancelled";
@@ -28,8 +38,8 @@ export function parseMissedRunPolicy(value: unknown): MissedRunPolicy {
 }
 
 export interface TimerRecord {
-  dailyBriefing?: DailyBriefing;
-  city?: string;
+  action?: TimerAction;
+  legacyPaused?: boolean;
   missedRunPolicy: MissedRunPolicy;
   lastSkippedAt: string | null;
   timerId: string;
@@ -52,8 +62,7 @@ export interface TimerRecord {
 }
 
 export interface CreateTimerInput {
-  dailyBriefing?: DailyBriefing;
-  city?: string;
+  action?: TimerAction;
   missedRunPolicy?: MissedRunPolicy;
   idempotencyKey?: string;
   kind: TimerKind;
@@ -72,8 +81,7 @@ export interface CreateTimerInput {
 }
 
 interface TimerRow {
-  daily_briefing: DailyBriefing | null;
-  city: string | null;
+  timer_action: TimerAction | "legacy_paused" | null;
   missed_run_strategy: MissedRunPolicy["strategy"];
   grace_minutes: number | null;
   last_skipped_at: string | null;
@@ -100,8 +108,8 @@ function toTimer(row: TimerRow): TimerRecord {
   return {
     missedRunPolicy: parseMissedRunPolicy({ strategy: row.missed_run_strategy, graceMinutes: row.grace_minutes ?? undefined }),
     lastSkippedAt: row.last_skipped_at,
-    dailyBriefing: row.daily_briefing ?? undefined,
-    city: row.city ?? undefined,
+    action: row.timer_action === "legacy_paused" ? undefined : row.timer_action ?? undefined,
+    legacyPaused: row.timer_action === "legacy_paused" || undefined,
     timerId: row.timer_id,
     kind: row.kind,
     name: row.name,
@@ -279,14 +287,10 @@ function latestDue(timer: TimerRecord, nowMs: number, graceMs: number): number {
   return latest;
 }
 
-function briefingTimeKey(expr: string): string {
+function scheduleKey(expr: string): string {
   const cron = parseCronExpr(expr);
   const fields = [cron.minutes, cron.hours, cron.doms, cron.months, cron.dows];
   return JSON.stringify([cron.domWildcard || cron.dowWildcard, ...fields.map(field => [...field].sort((a, b) => a - b))]);
-}
-
-function validateBriefingTime(cron: string): void {
-  if (!/^\d+\s+\d+\s/.test(cron)) throw new Error("快捷简报请指定每天的一个固定时刻。");
 }
 
 /**
@@ -297,11 +301,16 @@ function validateBriefingTime(cron: string): void {
 export class TimerStore {
   constructor(private readonly db: Database) {}
 
-  private matchingBriefing(kind: DailyBriefing, city: string | undefined, sessionId: string | null, cron: string, exceptId?: string) {
-    const key = briefingTimeKey(cron);
-    const place = locationQuery(city ?? "").toLowerCase();
-    return this.list().find(t => t.timerId !== exceptId && t.dailyBriefing === kind && t.sessionId === sessionId &&
-      locationQuery(t.city ?? "").toLowerCase() === place && t.cronExpr && briefingTimeKey(t.cronExpr) === key);
+  canReport(eventId: string, sessionId: string | undefined): boolean {
+    return Boolean(sessionId && this.db.prepare(`SELECT 1 FROM event_inbox JOIN chat_sessions USING(session_id)
+      WHERE event_id = ? AND session_id = ? AND event_type = 'timer_fired' AND status IN ('pending', 'processing')`)
+      .get(eventId, sessionId));
+  }
+
+  private matchingSchedule(action: TimerAction, prompt: string, sessionId: string | null, cron: string, exceptId?: string) {
+    const key = scheduleKey(cron);
+    return this.list().find(t => t.timerId !== exceptId && t.action === action && t.sessionId === sessionId &&
+      t.prompt === prompt && t.cronExpr && scheduleKey(t.cronExpr) === key);
   }
 
   create(input: CreateTimerInput): TimerRecord {
@@ -311,12 +320,8 @@ export class TimerStore {
     const nowDate = input.now ? new Date(input.now) : new Date();
     const nowIso = toIso(nowDate);
     const name = input.name.trim();
-    const { dailyBriefing, city } = parseDailyBriefing(input.dailyBriefing, input.city);
-    if (dailyBriefing && (input.kind !== "schedule" || !input.cronExpr || input.intervalMs || input.nextRunAt || input.delayMs)) {
-      throw new Error("快捷简报需要按日历时间定期安排。");
-    }
-    const prompt = dailyBriefing === "weather" ? `查询${city}当日天气（Open-Meteo）`
-      : dailyBriefing === "work" ? "汇总 Timo 近期任务和待我处理" : input.prompt.trim();
+    const action = input.action;
+    const prompt = input.prompt.trim();
     if (!name || !prompt) throw new Error("timer name and prompt are required");
 
     let cronExpr: string | null = input.cronExpr?.trim() || null;
@@ -334,7 +339,6 @@ export class TimerStore {
       }
       if (cronExpr) {
         validateCronExpr(cronExpr);
-        if (dailyBriefing) validateBriefingTime(cronExpr);
         if (!nextRunAt) {
           nextRunAt = toIso(nextCronOccurrence(cronExpr, nowDate));
         }
@@ -354,20 +358,19 @@ export class TimerStore {
       }
     }
 
-    const policy = parseMissedRunPolicy(input.missedRunPolicy ?? (dailyBriefing ? { strategy: "latest" } : undefined));
+    const policy = parseMissedRunPolicy(input.missedRunPolicy);
     let sessionId = input.sessionId ?? null;
-    if (dailyBriefing) {
-      // Resolve the destination once, never from whichever chat is active at delivery time.
+    if (action) {
       const chats = new ChatStore(this.db);
       sessionId ??= chats.defaultSessionId();
-      if (!chats.getSession(sessionId)) throw new Error("简报会话已删除，请在其他会话重新安排。");
-      const existing = this.matchingBriefing(dailyBriefing, city, sessionId, cronExpr!);
-      if (existing) {
-        if (!existing.enabled) throw new Error("已有同一时刻的简报已暂停，请启用原简报或先取消。");
-        if (input.enabled === false || (input.missedRunPolicy && JSON.stringify(existing.missedRunPolicy) !== JSON.stringify(policy))) {
-          throw new Error("同一时刻已有简报，启用状态或补发策略不同，请先取消原简报再安排。");
+      if (!chats.getSession(sessionId)) throw new Error("接收会话已删除，请在主对话重新安排。");
+      const duplicate = cronExpr && this.matchingSchedule(action, prompt, sessionId, cronExpr);
+      if (duplicate) {
+        if (!duplicate.enabled) throw new Error("同一计划已暂停，请启用原计划或先取消。");
+        if (input.enabled === false || (input.missedRunPolicy && JSON.stringify(duplicate.missedRunPolicy) !== JSON.stringify(policy))) {
+          throw new Error("已存在相同计划，启用状态或补发策略不同，请先取消原计划再安排。");
         }
-        return existing;
+        return duplicate;
       }
     }
     const enabled = input.enabled === false ? 0 : 1;
@@ -375,8 +378,8 @@ export class TimerStore {
       .prepare(
         `INSERT INTO timers (
            timer_id, kind, name, prompt, cron_expr, interval_ms, next_run_at, last_run_at,
-           session_id, task_id, executor_id, model, enabled, status, run_count, created_at, updated_at, missed_run_strategy, grace_minutes, daily_briefing, city
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?)`,
+           session_id, task_id, executor_id, model, enabled, status, run_count, created_at, updated_at, missed_run_strategy, grace_minutes, timer_action
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?)`,
       )
       .run(
         timerId,
@@ -395,8 +398,7 @@ export class TimerStore {
         nowIso,
         policy.strategy,
         policy.strategy === "latest" ? policy.graceMinutes! : null,
-        dailyBriefing ?? null,
-        city ?? null,
+        action ?? null,
       );
     return this.get(timerId)!;
   }
@@ -428,21 +430,17 @@ export class TimerStore {
     const existing = this.get(timerId);
     if (!existing) return undefined;
     const policy = patch.missedRunPolicy === undefined ? existing.missedRunPolicy : parseMissedRunPolicy(patch.missedRunPolicy);
-    if (existing.dailyBriefing && patch.enabled && !new ChatStore(this.db).getSession(existing.sessionId ?? "")) {
-      throw new Error("简报会话已删除，请在其他会话重新安排。");
-    }
-    if (existing.dailyBriefing && (patch.prompt !== undefined || patch.intervalMs !== undefined)) {
-      throw new Error("请重新安排简报以变更内容或类型。");
+    if (existing.legacyPaused) throw new Error("旧版专属计划已停用，请用文字提醒或定时交办重新安排。");
+    if (existing.action && patch.enabled && !new ChatStore(this.db).getSession(existing.sessionId ?? "")) {
+      throw new Error("接收会话已删除，请在主对话重新安排。");
     }
     const nowDate = patch.now ? new Date(patch.now) : new Date();
     const nowIso = toIso(nowDate);
     const nextCron = patch.cronExpr !== undefined ? patch.cronExpr.trim() || null : existing.cronExpr;
     if (nextCron) validateCronExpr(nextCron);
-    if (nextCron && existing.dailyBriefing) {
-      validateBriefingTime(nextCron);
-      if (patch.cronExpr && this.matchingBriefing(existing.dailyBriefing, existing.city, existing.sessionId, nextCron, timerId)) {
-        throw new Error("该时刻已安排相同简报，请选择其他时间。");
-      }
+    if (nextCron && existing.action && (patch.cronExpr || patch.prompt) &&
+      this.matchingSchedule(existing.action, patch.prompt?.trim() || existing.prompt, existing.sessionId, nextCron, timerId)) {
+      throw new Error("该时刻已安排相同计划，请选择其他时间。");
     }
     let nextInterval = existing.intervalMs;
     if (patch.intervalMs !== undefined) {
@@ -461,7 +459,7 @@ export class TimerStore {
       if (!Number.isFinite(parsedMs)) throw new Error(`invalid nextRunAt timestamp: '${patch.nextRunAt}'`);
       nextRunAt = toIso(new Date(parsedMs));
     } else if (existing.kind === "schedule" && (patch.cronExpr !== undefined || patch.intervalMs !== undefined ||
-      (existing.dailyBriefing && !existing.enabled && patch.enabled))) {
+      (existing.action && !existing.enabled && patch.enabled))) {
       if (nextCron) {
         nextRunAt = toIso(nextCronOccurrence(nextCron, nowDate));
       } else if (nextInterval) {
@@ -470,7 +468,7 @@ export class TimerStore {
     }
 
     return this.db.transaction(() => {
-      if (existing.dailyBriefing && patch.enabled === false) this.stopBriefing(timerId, nowIso);
+      if (existing.action && patch.enabled === false) this.stopTimerDelivery(timerId, nowIso);
       this.db
         .prepare(
           `UPDATE timers
@@ -494,18 +492,18 @@ export class TimerStore {
   }
 
   /** A stopped report must not return on resume, a lease retry, or at the end of quiet hours. */
-  private stopBriefing(timerId: string, now: string): void {
+  private stopTimerDelivery(timerId: string, now: string): void {
     const key = "timer:" + timerId;
     this.db.prepare(`UPDATE event_inbox SET status = 'done', lease_owner = NULL, lease_until = NULL, updated_at = ?
       WHERE inbox_key = ? AND event_type = 'timer_fired' AND status IN ('pending', 'processing')`).run(now, key);
     this.db.prepare(`UPDATE message_outbox SET status = 'suppressed', updated_at = ?
       WHERE status IN ('pending', 'deferred_quiet') AND dedupe_key IN (
-        SELECT 'event-message:briefing:' || event_id FROM event_inbox WHERE inbox_key = ?)`).run(now, key);
+        SELECT 'event-message:timer:' || event_id FROM event_inbox WHERE inbox_key = ?)`).run(now, key);
   }
 
   cancel(timerId: string, now = toIso(new Date())): boolean {
     return this.db.transaction(() => {
-      if (this.get(timerId)?.dailyBriefing) this.stopBriefing(timerId, now);
+      if (this.get(timerId)?.action) this.stopTimerDelivery(timerId, now);
       const res = this.db
         .prepare("UPDATE timers SET status = 'cancelled', enabled = 0, updated_at = ? WHERE timer_id = ? AND status = 'active'")
         .run(now, timerId);
@@ -515,7 +513,7 @@ export class TimerStore {
 
   delete(timerId: string): boolean {
     return this.db.transaction(() => {
-      if (this.get(timerId)?.dailyBriefing) this.stopBriefing(timerId, toIso(new Date()));
+      if (this.get(timerId)?.action) this.stopTimerDelivery(timerId, toIso(new Date()));
       const res = this.db.prepare("DELETE FROM timers WHERE timer_id = ?").run(timerId);
       return Number(res.changes) > 0;
     });
@@ -549,7 +547,7 @@ export class TimerStore {
     return this.db.transaction(() => {
       const timer = this.get(timerId);
       if (!timer || timer.status !== "active") return null;
-      if (timer.dailyBriefing && !new ChatStore(this.db).getSession(timer.sessionId ?? "")) return null;
+      if (timer.legacyPaused || (timer.action && !new ChatStore(this.db).getSession(timer.sessionId ?? ""))) return null;
       if (!options.force && (!timer.enabled || timer.nextRunAt > nowIso)) return null;
 
       let nextStatus: TimerStatus = timer.status;
@@ -604,8 +602,7 @@ export class TimerStore {
           kind: timer.kind,
           name: timer.name,
           prompt: timer.prompt,
-          dailyBriefing: timer.dailyBriefing,
-          city: timer.city,
+          action: timer.action,
           executorId: timer.executorId,
           model: timer.model,
           runCount: nextCount,

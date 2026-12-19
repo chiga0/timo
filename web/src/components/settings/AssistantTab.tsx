@@ -182,7 +182,7 @@ export function AssistantTab(props: {
             <summary>会审小队（可选）</summary>
             <div className="stack" style={{ gap: 8 }}>
               <p className="muted small">
-                在主对话输入「/会审 目标」启动六次只读分析。两名代理独立提案并互审，甲修订两案，再由裁决代理给出建议。默认沿用本次会话代理，每一步独立运行。
+                遇到需要权衡多种方案的复杂工作，助理可自动安排两名代理独立提案、互审和修订，再由裁决代理给出建议。每一步独立运行。
               </p>
               <label className="row">
                 <input
@@ -202,7 +202,7 @@ export function AssistantTab(props: {
                     else updated.pop();
                     setTeam(updated);
                   }}>
-                    {index === 2 && <option value="">沿用会话代理</option>}
+                    {index === 2 && <option value="">沿用主对话代理</option>}
                     {team[index] && !ready.includes(team[index]) && (
                       <option disabled value={team[index]}>{agentLabel(team[index])}（未就绪）</option>
                     )}

@@ -18,13 +18,16 @@ export function registerChatRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
   router.add("GET", "/api/chat", (context) => {
     const limit = parsePositiveInt(context.query.get("limit"), 200);
     const requestedSessionId = optionalString(context.query.get("sessionId"));
-    const sessionId = deps.chatStore ? requestedSessionId ?? deps.chatStore.defaultSessionId() : null;
+    const main = deps.chatStore?.mainView();
+    const sessionId = main ? requestedSessionId ?? main.sessionId : null;
+    const current = main?.sessionId === sessionId ? main : undefined;
+    const hiddenThrough = current?.hiddenThrough ?? 0;
     if (requestedSessionId && deps.chatStore && !deps.chatStore.getSession(requestedSessionId)) {
       throw new RouteError(404, "not_found", "会话已不存在。");
     }
     const before =
       deps.chatStore && sessionId
-        ? deps.chatStore.page(sessionId, { limit, before: parseChatCursor(context.query.get("before")) })
+        ? deps.chatStore.page(sessionId, { limit, hiddenThrough, before: parseChatCursor(context.query.get("before")) })
         : null;
     const messages = before ? before.messages : [];
     const session = deps.chatStore && sessionId ? deps.chatStore.getSession(sessionId) : undefined;
@@ -49,6 +52,8 @@ export function registerChatRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
         messages,
         sessionId: session?.sessionId ?? sessionId,
         sessionTitle: session?.title ?? "",
+        viewVersion: current?.viewVersion ?? 0,
+        hiddenThrough,
         nextBefore: before ? formatChatCursor(before.nextBefore) : null,
         hasMore: before?.hasMore ?? false,
         contextSummary,
@@ -56,11 +61,26 @@ export function registerChatRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
     };
   });
 
+  const changeView = (action: "clear" | "restore", raw: unknown) => {
+    if (!deps.chatStore) throw new RouteError(501, "unsupported", "chat store is not configured");
+    const body = asRecord(raw);
+    const sessionId = body.sessionId === undefined ? undefined : requireString(body.sessionId, "sessionId");
+    const viewVersion = body.viewVersion;
+    if (viewVersion !== undefined && (typeof viewVersion !== "number" || !Number.isSafeInteger(viewVersion) || viewVersion < 0)) {
+      throw new RouteError(400, "invalid_input", "viewVersion must be a non-negative integer");
+    }
+    const view = deps.chatStore.setMainView(action, { sessionId, viewVersion });
+    if (!view) throw new RouteError(409, "view_changed", "主对话已更新，请刷新后再操作。");
+    deps.chatBus?.publish({ event: "chat_view", data: view });
+    return view;
+  };
+  router.add("POST", "/api/chat/clear", (context) => ({ body: changeView("clear", context.body) }));
+  router.add("POST", "/api/chat/restore", (context) => ({ body: changeView("restore", context.body) }));
+
   router.add("GET", "/api/chat/sessions", () => {
     if (!deps.chatStore) return { body: { sessions: [], defaultSessionId: null } };
-    return {
-      body: { sessions: deps.chatStore.listSessions(), defaultSessionId: deps.chatStore.defaultSessionId() },
-    };
+    const defaultSessionId = deps.chatStore.defaultSessionId();
+    return { body: { sessions: deps.chatStore.listSessions(), defaultSessionId } };
   });
 
   router.add("POST", "/api/chat/sessions", (context) => {
@@ -201,7 +221,11 @@ export function registerChatRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
       if (deps.chatRunner) await deps.chatRunner.stop({ messageId });
       return { body: { deleted: deps.chatStore.remove(messageId), messageId } };
     }
-    const target = sessionId ?? deps.chatStore.defaultSessionId();
+    if (!sessionId || sessionId === deps.chatStore.defaultSessionId()) {
+      const view = changeView("clear", { sessionId });
+      return { body: { ...view, cleared: true, deleted: false, removedMessages: 0 } };
+    }
+    const target = sessionId;
     const removed = deps.chatStore.deleteSession(target);
     await deps.chatRunner?.stop({ sessionId: target });
     return { body: { cleared: true, deleted: removed.deleted, sessionId: target, removedMessages: removed.removedMessages } };

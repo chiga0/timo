@@ -318,6 +318,14 @@ export class EventInboxStore {
     return Number(res.changes ?? 0);
   }
 
+  /** Freeze the dispatched prompt and history boundary under the final user message's scope. */
+  pinChatTurn(eventId: string, userText: string, contextBeforeMessageId: string): void {
+    this.db.prepare(`
+      UPDATE event_inbox SET payload_json = json_set(payload_json, '$.userText', ?, '$.contextBeforeMessageId', ?)
+      WHERE event_id = ? AND event_type = 'chat_user_message'
+    `).run(userText, contextBeforeMessageId, eventId);
+  }
+
   listPendingByTypes(eventTypes: string[], limit = 100): InboxEventRecord[] {
     if (eventTypes.length === 0) return [];
     const placeholders = eventTypes.map(() => "?").join(", ");
@@ -325,7 +333,7 @@ export class EventInboxStore {
       .prepare(
         `SELECT * FROM event_inbox
          WHERE status IN ('pending', 'processing') AND event_type IN (${placeholders})
-         ORDER BY created_at ASC
+         ORDER BY created_at ASC, rowid ASC
          LIMIT ?`,
       )
       .all(...eventTypes, limit) as InboxEventRow[];

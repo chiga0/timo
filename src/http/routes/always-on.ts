@@ -1,9 +1,8 @@
-import { parseDailyBriefing } from "../../always-on/daily-briefings.js";
 import { createHmac } from "node:crypto";
 import { runAlwaysOnEvals } from "../../always-on/evals.js";
 import type { InboxEventStatus } from "../../always-on/event-inbox.js";
 import type { OutboxStatus } from "../../always-on/message-outbox.js";
-import { parseMissedRunPolicy, type TimerKind, type TimerStatus } from "../../always-on/timers.js";
+import { parseMissedRunPolicy, parseTimerAction, type TimerKind, type TimerStatus } from "../../always-on/timers.js";
 import type { Router } from "../../http/server.js";
 import { RouteError } from "../../http/server.js";
 import type { MemoryCategory } from "../../memory/store.js";
@@ -83,7 +82,7 @@ export function registerAlwaysOnRoutes(router: Router, deps: ApiDeps): void {
     const prompt = requireString(body.prompt, "prompt");
     try {
       const timer = deps.timerStore.create({
-        ...parseDailyBriefing(body.dailyBriefing, body.city),
+        action: parseTimerAction(body),
         kind: kind as TimerKind,
         missedRunPolicy: body.missedRunPolicy === undefined ? undefined : parseMissedRunPolicy(body.missedRunPolicy),
         name,

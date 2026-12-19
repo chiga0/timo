@@ -121,19 +121,17 @@ export interface ChatMessage {
   updatedAt: string;
 }
 
-export interface ChatSessionSummary {
+export interface ChatView {
   sessionId: string;
-  title: string;
-  createdAt: string;
-  updatedAt: string;
-  messageCount: number;
-  lastMessageAt: string | null;
+  viewVersion: number;
+  hiddenThrough: number;
 }
 
 export interface ChatPage {
   messages: ChatMessage[];
   sessionId: string | null;
-  sessionTitle: string;
+  viewVersion: number;
+  hiddenThrough: number;
   /** Opaque cursor for the previous (older) page; null when the start of history was reached. */
   nextBefore: string | null;
   hasMore: boolean;
@@ -422,8 +420,8 @@ export interface MemoryEntryMeta {
 }
 
 export interface TimerRecord {
-  dailyBriefing?: "weather" | "work";
-  city?: string;
+  action?: "reminder" | "assistant";
+  legacyPaused?: boolean;
   missedRunPolicy: { strategy: "skip" | "latest" | "always"; graceMinutes?: number };
   lastSkippedAt: string | null;
   timerId: string;
@@ -655,26 +653,11 @@ export class Api {
     return this.call(`/api/chat?${params.toString()}`);
   }
 
-  listChatSessions(): Promise<{ sessions: ChatSessionSummary[]; defaultSessionId: string | null }> {
-    return this.call("/api/chat/sessions");
-  }
-
-  createChatSession(title?: string): Promise<{ session: ChatSessionSummary }> {
-    return this.call("/api/chat/sessions", {
+  setChatView(action: "clear" | "restore", sessionId: string, viewVersion: number): Promise<ChatView> {
+    return this.call("/api/chat/" + action, {
       method: "POST",
-      body: JSON.stringify(title ? { title } : {}),
+      body: JSON.stringify({ sessionId, viewVersion }),
     });
-  }
-
-  renameChatSession(sessionId: string, title: string): Promise<{ session: ChatSessionSummary }> {
-    return this.call(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ title }),
-    });
-  }
-
-  deleteChatSession(sessionId: string): Promise<{ deleted: true; sessionId: string; removedMessages: number; defaultSessionId: string | null }> {
-    return this.call(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   }
 
   getSkills(): Promise<SkillsPayload> {
@@ -750,11 +733,6 @@ export class Api {
       method: "POST",
       body: JSON.stringify(messageId ? { messageId } : {}),
     });
-  }
-
-  /** Deletes the whole session and its messages (the former "clear chat" semantics). */
-  deleteChat(sessionId: string): Promise<{ cleared: boolean; deleted: boolean; sessionId: string; removedMessages: number }> {
-    return this.call(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   }
 
   unreadResults(): Promise<UnreadResults> {
@@ -1011,8 +989,7 @@ export class Api {
 
   createTimer(input: {
     sessionId?: string;
-    dailyBriefing?: "weather" | "work";
-    city?: string;
+    action?: "reminder" | "assistant";
     missedRunPolicy?: TimerRecord["missedRunPolicy"];
     kind: "followup" | "schedule";
     name: string;
@@ -1173,8 +1150,9 @@ export function subscribeRunStream(
 export function subscribeChatStream(
   token: string | null,
   handlers: {
+    onView?: (view: ChatView) => void;
     onMessage?: (msg: ChatMessage) => void;
-    onReconnect?: () => void;
+    onOpen?: () => void;
     onDelta?: (delta: { messageId: string; delta: string; content: string }) => void;
     onStep?: (step: ChatStepFrame) => void;
     onDone?: (msg: ChatMessage) => void;
@@ -1184,16 +1162,20 @@ export function subscribeChatStream(
   let closed = false;
   let socket: EventSource | null = null;
   let retryTimer: number | null = null;
-  let connectedBefore = false;
 
   const connect = () => {
     if (closed) return;
     const query = token ? `?token=${encodeURIComponent(token)}` : "";
     socket = new EventSource(`/api/chat/stream${query}`);
-    socket.onopen = () => {
-      if (connectedBefore) handlers.onReconnect?.();
-      connectedBefore = true;
-    };
+    // Reconcile the snapshot on the initial connection too. SSE cannot replay the gap before opening.
+    socket.onopen = () => handlers.onOpen?.();
+    socket.addEventListener("chat_view", (ev) => {
+      try {
+        handlers.onView?.(JSON.parse((ev as MessageEvent<string>).data) as ChatView);
+      } catch {
+        // Reconnect refreshes the view from the server.
+      }
+    });
     socket.addEventListener("chat_message", (ev) => {
       try {
         handlers.onMessage?.(JSON.parse((ev as MessageEvent<string>).data) as ChatMessage);

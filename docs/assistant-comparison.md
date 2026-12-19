@@ -1,5 +1,7 @@
 # Timo 如何借鉴 Multica 与 Orca
 
+> 历史记录。本文保留当时版本的设计和验证结果。当前工作台固定一个主对话，清屏可恢复，用户用自然语言交办，`/` 只选择技能。定时功能统一为文字提醒和定时交办。现行行为与验收以 [产品设计](product.html) 和 [验收剧本](acceptance.md) 为准。
+
 **保留总助理、单张任务卡和现有执行器。** 复杂分析使用有终点的会审，跨轮工作显式引用前次结果。用户只需决定目标、约束和必须拍板的分歧。代理之间如何交接、失败后谁负责收尾，由任务服务记录和检查。
 
 本文对照 [Multica 9a9818f](https://github.com/multica-ai/multica/tree/9a9818ff7fdfce7f1b1db268d014099d7aead126)、[Orca c23b4d4d](https://github.com/stablyai/orca/tree/c23b4d4d9cfe2ebfce5be2121599b9aa9e4e999d) 与 [Timo 301fd5f](https://github.com/chiga0/timo/tree/301fd5f186acbbdbd0cc3415c7127565ce2399c7) 的源码。下文固定链接指向这三个版本，相对链接指向本次 Timo 改动。结论限于实现路径，未比较模型质量、吞吐量或线上可用性。

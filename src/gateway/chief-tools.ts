@@ -1,5 +1,4 @@
 import { previousReport } from "../service/chat-routing.js";
-import { parseDailyBriefing } from "../always-on/daily-briefings.js";
 import { resolveReviewSteps } from "../service/review-preset.js";
 import { externalCapabilityIds, type CapabilityInventory } from "../capabilities/inventory.js";
 import type { ExternalCapabilityId } from "../capabilities/types.js";
@@ -16,7 +15,7 @@ import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } fro
 import { resolve } from "node:path";
 import type { MemoryCategory, MemoryStore } from "../memory/store.js";
 import type { MemoryDreamer } from "../memory/dreamer.js";
-import { parseMissedRunPolicy, type TimerStore } from "../always-on/timers.js";
+import { parseMissedRunPolicy, parseTimerAction, type TimerStore } from "../always-on/timers.js";
 import type { MessageOutboxStore, OutboxUrgency } from "../always-on/message-outbox.js";
 import { redactLogText } from "../platform/adapter.js";
 
@@ -304,7 +303,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
   gateway.registerChiefTool({
     name: "timo_delegate_task",
     description:
-      "Delegate a supported background task and post one live Task Card. Use mode='review' for long-running read-only analysis or review, including work without a repository. Use mode='repo_delivery' for verified changes to registered Git repositories.",
+      "Delegate a supported background task and post one live Task Card. Decide automatically. Use mode='review' for delegated multi-step analysis, research or review even without a repository or an explicit request for a worker. Answer simple questions directly. Use mode='repo_delivery' for verified changes to registered Git repositories.",
     inputSchema: {
       type: "object",
       properties: {
@@ -316,7 +315,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         },
         reviewPreset: {
           type: "string", enum: ["deliberation"],
-          description: "Only for review when the user wants competing proposals, cross-review, revision and a final decision. Six read-only runs. Do not supply steps.",
+          description: "Only for review when a complex decision benefits from competing proposals, cross-review, revision and a final decision. Six read-only runs. Do not supply steps.",
         },
         teamExecutors: {
           type: "array", minItems: 2, maxItems: 3,
@@ -415,9 +414,14 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       const settings = deps.settingsStore?.load();
       const folders = settings?.folders ?? [];
       const matched = repoNames.map((name) => {
-        const found = folders.find((f) => f.name.toLowerCase() === name.toLowerCase() || f.id.toLowerCase() === name.toLowerCase());
-        return { name, folder: found };
+        const key = name.toLowerCase();
+        const ids = folders.filter(f => f.id.toLowerCase() === key);
+        const matches = ids.length ? ids : folders.filter(f => f.name.toLowerCase() === key);
+        return { name, folder: matches[0], ambiguous: matches.length > 1 };
       });
+      if (matched.some(m => m.ambiguous)) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "工作区名称不唯一，请使用明确的工作区 ID。" } };
+      }
       const missing = matched.filter((m) => !m.folder).map((m) => m.name);
       if (missing.length > 0) {
         return {
@@ -482,7 +486,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       }));
 
       const executionLocation = args.executionLocation === "remote_allowed" ? "remote_allowed" : "local_only";
-      const created =
+      const create = () =>
         mode === "review"
           ? deps.service.createReview({
               requestId: session.idempotencyScope
@@ -539,8 +543,12 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
               }, args.steps);
             })();
 
-      if (!created.reused && deps.chatStore && deps.chatBus) {
-        const card = deps.chatStore.append({
+      const dispatch = () => {
+        const created = create();
+        if (!created.reused && mode === "review" && session.reviewAttachments?.length) {
+          deps.service.bindReviewAttachments(created.taskId, session.reviewAttachments);
+        }
+        const card = !created.reused && deps.chatBus ? deps.chatStore?.append({
           sessionId: session.sessionId,
           role: "task_card",
           content: originalRequest,
@@ -548,9 +556,11 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           executorId,
           model: model ?? null,
           status: "done",
-        });
-        deps.chatBus.publish({ event: "chat_message", data: card });
-      }
+        }) : undefined;
+        return { created, card };
+      };
+      const { created, card } = deps.chatStore ? deps.chatStore.transaction(dispatch) : dispatch();
+      if (card) deps.chatBus?.publish({ event: "chat_message", data: card });
 
       return {
         data: {
@@ -827,18 +837,17 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         properties: {
           kind: { type: "string", enum: ["followup", "schedule"] },
           name: { type: "string", description: "Short label for this timer" },
-          prompt: { type: "string", description: "Instruction to run when the timer fires" },
+          prompt: { type: "string", description: "Exact text to deliver for a reminder or a self-contained instruction for the assistant" },
           missedRunPolicy: {
             type: "object",
-            description: "On wake: skip after 1 minute, latest within graceMinutes (default 180), always catch up once regardless of delay. Default latest for dailyBriefing, always otherwise.",
+            description: "On wake: skip after 1 minute, latest within graceMinutes (default 180), always catch up once regardless of delay. Default always.",
             properties: {
               strategy: { type: "string", enum: ["skip", "latest", "always"] },
               graceMinutes: { type: "integer", minimum: 1, maximum: 525600 },
             },
             required: ["strategy"],
           },
-          dailyBriefing: { type: "string", enum: ["weather", "work"], description: "Built-in recurring report. Use schedule and cronExpr. Work covers Timo tasks and inbox. Weather uses Open-Meteo for personal non-commercial use." },
-          city: { type: "string", description: "Weather only: explicit user-provided city name sent to Open-Meteo. Ask if missing." },
+          action: { type: "string", enum: ["reminder", "assistant"], description: "reminder delivers the prompt as text, without calling a model. assistant runs the requested work at the scheduled time (default)." },
           delayMinutes: { type: "number", description: "Minutes from now (for followup)" },
           runAt: { type: "string", description: "ISO timestamp (for followup)" },
           cronExpr: { type: "string", description: "5-field cron expression e.g. '0 9 * * 1-5' (for schedule)" },
@@ -864,7 +873,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           const warning = deps.settingsStore?.load().notifications?.proactiveEnabled === false
             ? "后台主动唤醒已关闭。请在自动跟进中启用并保存，否则定时跟进不会执行。" : undefined;
           const timer = timers.create({
-            ...parseDailyBriefing(args.dailyBriefing, args.city),
+            action: parseTimerAction(args),
             missedRunPolicy: args.missedRunPolicy === undefined ? undefined : parseMissedRunPolicy(args.missedRunPolicy),
             idempotencyKey: session.idempotencyScope ? stableJson({ scope: session.idempotencyScope, args }) : undefined,
             kind,
@@ -982,12 +991,19 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
         }
         const urgency: OutboxUrgency =
           args.urgency === "low" || args.urgency === "urgent" ? args.urgency : "normal";
+        const timerEventId = session.proactiveState && session.idempotencyScope?.startsWith("timer:")
+          ? session.idempotencyScope.slice(6) : undefined;
+        if (timerEventId && (!deps.timerStore?.canReport(timerEventId, session.sessionId) ||
+          deps.settingsStore?.load().notifications?.proactiveEnabled === false)) {
+          return { isError: true, data: { code: "TIMER_STOPPED", message: "本次跟进已结束，不能再发送消息。" } };
+        }
         const res = outbox.enqueue({
+          timerEventId,
           targetSessionId: session.sessionId ?? null,
           taskId: typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : null,
-          category: "proactive_update",
-          urgency,
-          dedupeKey: session.idempotencyScope
+          category: timerEventId ? "timer_report" : "proactive_update",
+          urgency: timerEventId ? "normal" : urgency,
+          dedupeKey: timerEventId ? `event-message:timer:${timerEventId}` : session.idempotencyScope
             ? `event-message:${sha256Hex(Buffer.from(stableJson({ scope: session.idempotencyScope, args })))}`
             : typeof args.dedupeKey === "string" ? args.dedupeKey.trim() : null,
           title,

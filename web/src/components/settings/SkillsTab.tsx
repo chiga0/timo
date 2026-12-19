@@ -70,7 +70,7 @@ export function SkillsTab(props: {
     <>
       <div className="settings-head">
         <h2>技能库</h2>
-        <p className="muted">搜索、导入或编写自己的工作方法。点「试用」会填入当前会话，补充目标后再发送。技能不会授予工具、账号或文件权限。</p>
+        <p className="muted">搜索、导入或编写自己的工作方法。点「试用」会填入主对话，补充目标后再发送。技能不会授予工具、账号或文件权限。</p>
         <input className="input" type="search" aria-label="搜索 Skill" placeholder="搜索已管理和可导入的 Skill 名称、标识或用途"
           value={query} onChange={(event) => setQuery(event.target.value)} />
       </div>
@@ -298,7 +298,7 @@ export function SkillsTab(props: {
                   <div className="row" style={{ marginLeft: "auto", gap: 6, flexWrap: "wrap" }}>
                     {skill.enabled && (
                       <button type="button" className="btn btn-sm" disabled={saving || showSkillEditor}
-                        title="带入当前会话，确认后再发送"
+                        title="带入主对话，确认后再发送"
                         onClick={() => props.onError(props.onUseSkill(skill) ?? null)}>试用</button>
                     )}
                     <select

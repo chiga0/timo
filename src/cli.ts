@@ -34,7 +34,7 @@ const USAGE = `用法：
   timo executors                      查看已探测就绪的执行器列表
   timo metrics [TASK_ID]              查看 M4 交付与注意力防火墙效率度量
   timo timers [list|add|cancel|trigger]
-                                      管理 Follow-up 与 Schedule 定时器
+                                      管理一次或周期计划，add 可选 --action reminder|assistant
   timo memory [list|read|dream]       查看或整理分层持久记忆（Dreaming）
   timo outbox [list|flush]            查看或立即投递消息 Outbox
 
@@ -324,11 +324,15 @@ async function runTimers(args: string[]): Promise<number> {
   if (sub === "add") {
     let flags: Map<string, string[]>;
     try {
-      flags = parseFlags(rest, new Set(["kind", "name", "prompt", "cron", "delay-min", "interval-min", "task", "missed-run", "grace-min"]));
+      flags = parseFlags(rest, new Set(["kind", "action", "name", "prompt", "cron", "delay-min", "interval-min", "task", "missed-run", "grace-min"]));
     } catch (error) {
       return fail(EXIT_INVALID_INPUT, error instanceof Error ? error.message : String(error));
     }
     const kind = first(flags, "kind") ?? "followup";
+    const action = first(flags, "action") ?? "assistant";
+    if (action !== "assistant" && action !== "reminder") {
+      return fail(EXIT_INVALID_INPUT, "--action 仅支持 reminder 或 assistant");
+    }
     const name = first(flags, "name");
     const prompt = first(flags, "prompt");
     if (!name || !prompt) return fail(EXIT_INVALID_INPUT, "缺少 --name 或 --prompt");
@@ -340,6 +344,7 @@ async function runTimers(args: string[]): Promise<number> {
     return emit(
       await call("POST", "/api/timers", {
         kind,
+        action,
         name,
         prompt,
         ...(strategy !== undefined ? { missedRunPolicy: { strategy, graceMinutes: grace === undefined ? undefined : Number(grace) } } : {}),

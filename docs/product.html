@@ -280,25 +280,12 @@ a { color: var(--ink); text-underline-offset: 3px; }
   padding: 10px 20px 12px; flex-shrink: 0;
 }
 .composer-inner { max-width: 680px; margin: 0 auto; }
-.quick-row { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; overflow-x: auto; padding-bottom: 2px; }
-.quick-btn {
-  flex-shrink: 0; font-size: 11px; padding: 2px 8px; border-radius: 4px;
-  border: 1px solid var(--border); color: var(--muted);
-}
-.quick-btn:hover { background: var(--muted-bg); color: var(--ink); }
-
 .compose-box {
   position: relative; border-radius: 8px;
   border: 1px solid var(--border); background: var(--card);
   transition: border-color 120ms;
 }
 .compose-box:focus-within { border-color: var(--ink); }
-.ctx-bar { padding: 8px 12px 0; display: flex; align-items: center; }
-.ctx-chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 500;
-  background: var(--muted-bg); border: 1px solid var(--border);
-}
 .compose-row { display: flex; align-items: flex-end; gap: 8px; padding: 10px; }
 .compose-row textarea {
   flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: transparent;
@@ -485,7 +472,7 @@ button.list-row:hover { background: var(--muted-bg); }
     </div>
   </header>
 
-  <!-- ==================== 视图一：极简黑白三栏工作台 ==================== -->
+  <!-- ==================== 视图一：极简黑白工作台 ==================== -->
   <div id="view-demo" class="workspace">
     <!-- 左栏：导航与任务列表 -->
     <aside id="left-sidebar" class="sidebar">
@@ -499,42 +486,18 @@ button.list-row:hover { background: var(--muted-bg); }
             <span class="kbd">G C</span>
           </button>
           <button type="button" data-nav="inbox" class="nav-btn">
-            <span class="nav-btn-l">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
-              待我处理
-            </span>
-            <span id="inbox-badge" class="badge-count mono">2</span>
+            待我处理 <span id="inbox-badge" class="badge-count mono"></span>
           </button>
+          <div id="side-attention"></div>
           <button type="button" data-nav="tasks" class="nav-btn">
-            <span class="nav-btn-l">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>
-              全部任务
-            </span>
-            <span id="total-count" class="mono" style="font-size:11px;color:var(--muted)">4</span>
-          </button>
-          <button type="button" data-nav="env" class="nav-btn">
-            <span class="nav-btn-l">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-              环境与授权
-            </span>
-            <span class="dot dot-warning" title="1 项只读凭据即将过期"></span>
+            任务 <span id="total-count" class="mono"></span>
           </button>
         </nav>
-
-        <div>
-          <div class="group-label">待我处理</div>
-          <div id="side-attention"></div>
-        </div>
-        <div class="seg" aria-label="侧栏内容">
-          <button id="show-talks" type="button" class="active" aria-pressed="true">会话</button>
-          <button id="show-jobs" type="button" aria-pressed="false">任务</button>
-        </div>
-        <div id="topics-demo"><button type="button" class="nav-btn" data-nav="chat">今天的工作安排</button></div>
-        <div id="active-demo" hidden>
+        <div id="active-demo">
           <div class="group-label">进行中</div>
           <div id="side-active"></div>
         </div>
-        <div id="done-demo" hidden>
+        <div id="done-demo">
           <div class="group-label">最近完成</div>
           <div id="side-done"></div>
         </div>
@@ -542,7 +505,7 @@ button.list-row:hover { background: var(--muted-bg); }
 
       <button type="button" id="health-footer" class="health-foot">
         <div class="health-top">
-          <span style="display:inline-flex;align-items:center;gap:6px"><span class="dot dot-success"></span>本地控制面在线</span>
+          <span style="display:inline-flex;align-items:center;gap:6px"><span class="dot dot-success"></span>设置</span>
           <span class="mono" style="font-size:11px;color:var(--muted)">SSE</span>
         </div>
         <div class="health-sub truncate">Codex / Pi 就绪 · 1 项 Token 临期</div>
@@ -554,6 +517,8 @@ button.list-row:hover { background: var(--muted-bg); }
       <div id="sticky-strip" class="strip">
         <span class="strip-label">实时状态</span>
         <div id="strip-pills" class="strip-pills"></div>
+        <button type="button" id="restore-display" class="btn-link" hidden>恢复显示</button>
+        <button type="button" id="clear-display" class="btn-link">清屏</button>
       </div>
 
       <div id="main-scroll" class="main-scroll">
@@ -562,30 +527,17 @@ button.list-row:hover { background: var(--muted-bg); }
 
       <div id="composer-wrap" class="composer-wrap">
         <div class="composer-inner">
-          <div class="quick-row">
-            <span style="font-size:11px;color:var(--muted);flex-shrink:0">快捷试玩：</span>
-            <button type="button" data-quick="SSE 修复现在卡在哪一步？" class="quick-btn">查进度</button>
-            <button type="button" data-quick="@SSE 断连修复 停止修改前端，仅保留已经创建的后端 PR" class="quick-btn">改口触发 Diff 确认卡</button>
-            <button type="button" data-quick="帮我排查测试环境订单超时日志，只读不修改" class="quick-btn">交办新任务</button>
-          </div>
           <div class="compose-box">
             <div id="mention-menu" class="mention-menu" hidden>
-              <div class="mention-title">绑定任务上下文</div>
+              <div class="mention-title">选择技能（示例）</div>
               <div id="mention-list"></div>
             </div>
-            <div id="ctx-bar" class="ctx-bar" hidden>
-              <span class="ctx-chip">
-                <span id="ctx-id" class="mono" style="font-size:11px;color:var(--muted)"></span>
-                <span id="ctx-title"></span>
-                <button type="button" id="ctx-clear" aria-label="清除上下文" style="color:var(--muted);margin-left:2px">×</button>
-              </span>
-            </div>
             <div class="compose-row">
-              <textarea id="composer-input" rows="1" placeholder="交办新任务，查进度，或输入 @ 精准指定某个任务..."></textarea>
+              <textarea id="composer-input" rows="1" placeholder="告诉我你想做什么，或用 / 选择技能"></textarea>
               <button type="button" id="send-btn" class="btn btn-primary">发送</button>
             </div>
             <div class="compose-foot">
-              <span><span class="kbd">Enter</span> 发送 · <span class="kbd">Shift+Enter</span> 换行 · <span class="kbd">@</span> 指定任务 · <span class="kbd">[</span> <span class="kbd">]</span> 折侧栏</span>
+              <span><span class="kbd">Enter</span> 发送 · <span class="kbd">Shift+Enter</span> 换行 · <span class="kbd">/</span> 选择技能 · <span class="kbd">[</span> <span class="kbd">]</span> 折侧栏</span>
               <span>高危变更先出 Diff 确认卡</span>
             </div>
           </div>
@@ -601,7 +553,7 @@ button.list-row:hover { background: var(--muted-bg); }
   <section id="view-prd" class="prd-scroll" hidden>
     <article class="prd">
       <header class="prd-hero">
-        <div class="mono" style="font-size:11px;color:var(--muted)">TIMO PRD &amp; DESIGN SYSTEM · v0.3 MONOCHROME</div>
+        <div class="mono" style="font-size:11px;color:var(--muted)">TIMO PRD &amp; DESIGN SYSTEM · v0.4 MONOCHROME</div>
         <h1>产品设计与极简黑白交互规范</h1>
         <p>Timo 是本地优先的个人助理。一个主对话负责问答、交办和查进度。Timo 在需要你决策时提醒你，完成后汇报结果。当前可用能力取决于你配置的执行器、知识源、Skills、工作区、连接与授权。研发与运维是首批自用场景。</p>
       </header>
@@ -632,7 +584,7 @@ button.list-row:hover { background: var(--muted-bg); }
         <div class="prd-grid3">
           <div class="prd-card">
             <strong>注意力防火墙（默认静音、按需展开）</strong>
-            <p>执行过程沉淀在单任务详情页的实时时间线与折叠证据栏；只有「红线待决 / 需人工签字 / 不可收敛阻塞」进入固定置顶的「待我处理」；交付结果写回发起会话的任务卡。主对话顶部用一条「未读结果」汇总新结论，查看或标为已读后收起，也可在「设置 → 外观」关闭结果提醒；已完成任务不进入「待我处理」。</p>
+            <p>执行过程沉淀在单任务详情页的实时时间线与折叠证据栏；只有「红线待决 / 需人工签字 / 不可收敛阻塞」进入固定置顶的「待我处理」；交付结果写回主对话的任务卡。主对话顶部用一条「未读结果」汇总新结论，查看或标为已读后收起，也可在「设置 → 外观」关闭结果提醒；已完成任务不进入「待我处理」。</p>
           </div>
           <div class="prd-card">
             <strong>总助理分级委派授权</strong>
@@ -670,22 +622,30 @@ button.list-row:hover { background: var(--muted-bg); }
       <section class="prd-sec">
         <h2>3. 信息架构与交互原则</h2>
         <figure class="list-box" style="margin:0 0 16px">
-          <figcaption style="padding:12px 16px">个人助理首页 · 二栏草图（上方研发场景原型另展示工程证据）</figcaption>
+          <figcaption style="padding:12px 16px">个人助理首页 · 二栏草图</figcaption>
           <div style="display:grid;grid-template-columns:minmax(98px,25%) 1fr;border-top:1px solid var(--border)">
             <div style="background:var(--sidebar);padding:12px">
-              <b>主对话　＋</b><p>待我处理　0</p>
-              <p><strong>会话</strong>　任务 1</p><small>周报与下周计划</small>
+              <b>主对话</b><p>待我处理　0</p>
+              <p><strong>任务 1</strong></p><small>评估试用风险</small><p>设置</p>
             </div>
             <div style="padding:16px">
-              <small>1 项结果待读　　查看结果</small>
-              <p>帮我复核这次试用的主要风险。</p>
+              <small>1 项结果待读　　查看结果　　清屏</small>
+              <p>请从两个角度评估试用风险，互相检查后给我建议。</p>
               <div style="border:1px solid var(--border);border-radius:12px;padding:12px">
                 <b>小队会审中</b>　已完成 4/6 步　停止　查看详情 →<br>
-                <small>完成后原卡展示裁决，可展开全文或接着分析。</small>
+                <small>完成后在原卡查看裁决，继续提问可直接引用该结论。</small>
               </div>
-              <p>输入 / 选择工作方式或技能</p>
+              <p>输入消息，或用 / 选择技能</p>
             </div>
           </div>
+        </figure>
+        <figure class="list-box" style="margin:0 0 16px;padding:16px">
+          <figcaption><strong>偏好与自动跟进</strong> · 设置草图</figcaption>
+          <p>到时做什么　● 文字提醒（不调用模型）　○ 定时交办（调用助理）</p>
+          <p>时间　周一至周五　09:00　·　按服务所在时区计算</p>
+          <p>提醒内容　带好证件</p>
+          <p>错过计划　恢复后补一次　　<strong>安排跟进</strong></p>
+          <small>选择定时交办后，填写目标、可用资料和汇报条件。结果回到主对话。</small>
         </figure>
         <div class="list-box">
           <table class="prd-table">
@@ -693,20 +653,20 @@ button.list-row:hover { background: var(--muted-bg); }
               <tr><th>区域 / 交互</th><th>职责与设计原则</th></tr>
             </thead>
             <tbody>
-              <tr><td>极简二栏 + 主视图切换</td><td>整页锁定 <code>100dvh</code> 消除双滚动条，彻底移除拥挤的右侧窄抽屉；左侧导航栏支持 <code>[</code> 折叠，窄窗口通过顶部开关打开会话、任务和待办侧栏，右侧宽敞主工作区在「主对话 / 单任务详情页 / 设置」三个视图间清晰切换；主对话与任务详情页<strong>共用同一极简底部输入框</strong>，仅保留附件、代理/模型选择器与发送按钮，通过 <code>/xxx</code> 唤起已装配的 Skill，彻底去除工作区下拉、Skills/MCP 标签与高级抽屉等视觉噪音。</td></tr>
-              <tr><td>固定主对话 + 单卡实时演进</td><td>默认进入「用户 ↔ Timo 总助理」的最近会话（真 SSE 逐字输出 + 成熟 GFM Markdown / 表格 / 代码高亮 / Mermaid 矢量图 + 0ms 乐观上屏）；同一会话的追问<strong>按顺序处理</strong>，不同会话最多同时回复两条，删除单个会话需二次确认；执行器报错时主对话仅展示人话提示与重试按钮，原始 stderr/堆栈自动收纳于折叠式「查看技术详情」块，绝不污染对话正文；主对话与后台执行器默认<strong>不设人为硬超时上限</strong>（由 Watchdog 静默/死循环/软预算检测与用户随时「停止」接管），并可将明确交办的长耗时只读分析（如文档调研、方案对比与 MR/PR 深度评审）托管给后台 <code>review</code> 执行器（单卡实时演进 + 完整详情页 + 不阻塞主对话）；只读查询与后台派单<strong>完全由总助理语义通过 <code>timo_delegate_task</code> 统一决策（彻底移除自然语言正则拦截）</strong>，仅在用户在输入框显式选定仓库路径或日志诊断模式时确定性直派；未配置自动化检查命令的仓库交付自动挂载 <code>human_signoff</code> 人工确认卡，不再空烧修复轮。主对话输入框支持<strong>直接粘贴截图（Cmd+V）、拖拽放入或点击 <code>+</code> 上传图片与文件</strong>（安全落盘于 <code>~/.timo/attachments/</code>）；派发的后台任务以<strong>单张实时演进的任务卡</strong>呈现，完成后直接在卡片内渲染限高可展开的 Markdown 结论（统一区分「已通过独立验收 / 已完成只读分析 / 等待你批准 / 等待 CI」等清晰中文语义），并配备智能滚底、双态回底按钮与左侧 Codex 风格会话时间轴刻度尺。</td></tr>
+              <tr><td>极简二栏</td><td>左侧依次是主对话、待我处理、任务和底部设置。右侧在主对话、任务详情与设置之间切换。窄窗口可用顶部开关展开侧栏。主对话保留附件、代理与模型选择、发送或停止。</td></tr>
+              <tr><td>一个主对话，一张任务卡</td><td>默认进入主对话，逐字流式显示 Markdown 回复。可上传文件或粘贴截图。后台工作只显示一张持续更新的任务卡，运行中显示最新进展和停止操作，完成时在原卡展示可展开的结论。执行错误先给出可读提示，技术详情默认折叠。</td></tr>
               <tr><td>固定「待我处理」与任务管理</td><td>左侧栏依次为「主对话」「固定置顶的待我处理（仅红线审批/阻塞失败/效果未知，已完成绝不入待办）」「后台任务列表（支持重命名/归档/删除与活跃/已归档切换）」和底部「设置」。</td></tr>
               <tr><td>多角度协作分析</td><td>默认单代理。明确交办多角度或多轮只读评审时，主对话只显示一张总卡，例如「协作分析中 · 已完成 2/3 项分析　停止　查看详情 →」。详情显示分工、前置报告和状态。缺少必要决定时，在同一个待处理项中回答各问题。答复只补充信息。停止时撤销各分工权限并请求中断，未确认退出时在卡片和详情中说明。计划固定，变更需重新交办。报告完成不代表被评对象通过验收。</td></tr>
-              <tr><td>错过定时跟进</td><td>偏好与自动跟进 → 选择恢复后补一次、仅在有效期内补最近一次或跳过过期跟进。旧计划默认补一次，手动执行不受过期策略限制。关机期间无法运行。</td></tr>
-              <tr><td>先看会话，再找任务</td><td>首页默认会话。固定「待我处理」，下面的「会话 / 任务」一次只显示一个列表。任务入口显示进行中的数量，已完成结果从全局未读进入。协作期间总卡取所有分工中的最新活动时间，详情分别显示已启动步骤的活动时间，便于识别单步停滞。空态可选后台分析、小队会审、定时简报或查看能力。选择只是填入草稿或打开设置。</td></tr>
-              <tr><td>指定工作方式</td><td>输入 <code>/</code> 选择技能或工作方式。<code>/后台</code> 只读，<code>/交付 工作区ID</code> 在登记的 Git 工作区隔离开发并验收。自然语言由总助理根据用户是否交办、执行能力和上下文决定。仅讨论可能性或问进展不派单。</td></tr>
-              <tr><td>小队会审</td><td>设置 → 助理与代理 → 会审小队，按需指定提案甲、提案乙和裁决代理。未指定时，可由同一执行器分次完成。<code>/会审</code> 在发送前提示六步成本。两份独立提案、双向审查、一次修订、一次裁决。主对话只展示总卡，详情可检查六份依据。会审不会修改代码。</td></tr>
-              <tr><td>续办与恢复</td><td>在已完成的原卡选择「接着分析」，自动带上编号，可换代理，补充目标后发送。新分析引用该会话的有限结论，保留原记录，不继承权限。进行中用详情纠偏。连续两轮未产生候选提交时，符合条件的本地独立开发可在剩余额度内自动换一次代理，再独立验收。</td></tr>
+              <tr><td>错过定时跟进</td><td>关机或休眠期间无法准时执行。用户可选恢复后补一次、在有效期内补最近一次，或跳过过期触发。手动执行不受过期策略限制。</td></tr>
+              <tr><td>主对话与历史</td><td>升级时固定最近有消息的历史会话，保留其他旧记录。侧栏不提供话题管理或手动建任务的入口。主对话空白时可查看当前能力。向上加载更早消息。</td></tr>
+              <tr><td>用自然语言交办</td><td>直接描述目标、资料和限制。日常问答与查进度就地回答。总助理按意图和现有能力安排深入调研、仓库交付或多方互审。交付前核实目标仓库与权限。输入 <code>/</code> 只选择可用技能。</td></tr>
+              <tr><td>小队会审</td><td>例如「帮我比较两种方案，让不同评审交叉质疑，再给我建议」。助理可安排两份独立提案、双向审查、修订和裁决。主对话只展示总卡，详情可检查六份依据。「助理与代理」可指定小队，未指定时可由同一代理分次完成。会审只读。</td></tr>
+              <tr><td>接续与恢复</td><td>直接说「沿用上次的迁移评估，再查回滚成本」。目标不清时先确认。总助理按需引用旧结论，不继承授权。运行中的任务可在详情纠偏。独立开发连续两轮没有提交时，满足安全条件且额度充足才可自动换一次代理。</td></tr>
               <tr><td>技能库</td><td>在设置中搜索、逐项导入可信技能，核实范围与内容后「试用」。主对话专用、后台专用和指定仓库分别生效。保留当前草稿和附件，遇到指令冲突需先处理。长正文预览不能作为完整原文保存。启用技能不等于已安装其依赖。</td></tr>
-              <tr><td>每日简报</td><td>在「偏好与自动跟进」选择 10:00 天气或 10:30 工作，可编辑时间并指向会话。天气需填城市，个人非商业使用的 Open-Meteo 会收到地点查询。工作只汇总 Timo 内的待处理和近期任务。按服务所在时区安排，默认限 180 分钟补最近一次。可立即执行、暂停或取消，原会话删除后暂停。</td></tr>
-              <tr><td>按话题管理会话</td><td>左侧「主对话」旁的「＋」开启空白会话，下面的会话列表支持切换、重命名和确认删除。对话正文与模型近期对话上下文按会话区分，知识源、Skills、后台任务及「待我处理」仍在同一个 Timo 中共享。旧记录保存在一个会话里，向上滚动可加载更早消息。草稿、附件与本次交付选项绑定当前会话。新会话从普通对话开始，指定仓库后用「交办仓库任务」明确提交。删除会话后后台任务仍可从全局任务列表打开。</td></tr>
+              <tr><td>通用定时</td><td>在主对话说明时间和内容，或打开「设置 → 偏好与自动跟进」。文字提醒到时直接发送指定文字。定时交办到时由助理处理，使用可用数据源、技能与授权。支持一次或周期计划，按服务时区运行，受主动唤醒与免打扰设置约束。升级后旧专属计划保留并暂停，按需重新安排。</td></tr>
+              <tr><td>清屏与恢复显示</td><td>清屏只隐藏当前已显示的历史，保留上下文、草稿、附件和任务。新消息正常出现，后台工作继续。点击「恢复显示」可重新浏览此前消息。</td></tr>
               <tr><td>单任务详情页（以任务为中心）</td><td>点击主对话任务卡「查看详情 →」或左侧任务项时，主区切换为宽屏单任务详情页（顶部 <code>← 返回主对话</code> + 标题重命名 + 停止/重试/归档/删除）；左主栏顶部置顶人话进度卡（当前进展 / 已有进展 / 下一步 / 是否需要我），下方固定渲染可读的「处理过程」对话时间线与自动折叠工具步骤，底部固定类 Chat 大输入框并内置 <strong>Provider + Model 切换器</strong>（运行中未换执行器发送即原地纠偏 Steer，切换执行器/模型发送即无缝 Handoff 交接，已停止/失败状态发送即自动更新目标并按新配置重跑）；右证据栏收纳原始需求、代码改动/MR/CI、折叠式结果检查，并将原始实时流、分支/SHA/路径等调试信息统一收进折叠详情。</td></tr>
-              <tr><td>独立设置视图（工作区、Skills 与凭据）</td><td>按「常用（助理与代理 / 工作区 / 偏好与自动跟进 / 外观）/ 扩展（当前能力 / 技能 Skills / 平台与凭证）/ 高级（安全与运行状态，含省心统计）」分组收纳；工作目录缓存默认折叠在「工作区 → 工作目录缓存（高级）」中，按分支在 <code>workspaces/branches/&lt;repo&gt;/&lt;branch-slug&gt;</code> 平铺复用并加单任务租约锁（保留构建缓存与固定路径），并发冲突或 <code>g1 → g2</code> 交接自动派生隔离目录；主对话自动装配知识库（超阈值切换索引按需读取）、分层持久记忆（<code>instructions</code> 常驻 + <code>notes</code> 按需索引 + <code>Dreaming</code> 整理，对后台 Worker 强制只读防注入）、服务目录、已启用 Skills 及受控 Chief-of-Staff MCP 控制面工具（支持 <code>/skill-name</code> 显式调用），受管凭据保存在权限为 <code>0600</code> 的文件中，平台适配器代表任务使用；「偏好与自动跟进」支持 Follow-up/Schedule 定时器、夜间免打扰时段与 Outbox 摘要投递配置，后台主动运行无异常时保持 <code>[NO_OP]</code> 静默，绝不污染「待我处理」。原生执行器仍受宿主环境和执行器自身配置约束。</td></tr>
+              <tr><td>独立设置视图（工作区、Skills 与凭据）</td><td>按「常用（助理与代理 / 工作区 / 偏好与自动跟进 / 外观）/ 扩展（当前能力 / 技能 Skills / 平台与凭证）/ 高级（安全与运行状态，含省心统计）」分组收纳；工作目录缓存默认折叠在「工作区 → 工作目录缓存（高级）」中，按分支在 <code>workspaces/branches/&lt;repo&gt;/&lt;branch-slug&gt;</code> 平铺复用并加单任务租约锁（保留构建缓存与固定路径），并发冲突或 <code>g1 → g2</code> 交接自动派生隔离目录；主对话自动装配知识库（超阈值切换索引按需读取）、分层持久记忆（<code>instructions</code> 常驻 + <code>notes</code> 按需索引 + <code>Dreaming</code> 整理，对后台 Worker 强制只读防注入）、服务目录、已启用 Skills 及受控 Chief-of-Staff MCP 控制面工具（支持 <code>/skill-name</code> 显式调用），受管凭据保存在权限为 <code>0600</code> 的文件中，平台适配器代表任务使用；「偏好与自动跟进」支持 Follow-up/Schedule 定时器、夜间免打扰时段与 Outbox 摘要投递配置，按条件巡检未满足通知条件时保持 <code>[NO_OP]</code> 静默，绝不污染「待我处理」。原生执行器仍受宿主环境和执行器自身配置约束。</td></tr>
               <tr><td>Skill 导入与再同步语义</td><td>从本机 Agent 目录导入 Skill 时，除 <code>SKILL.md</code> 外一并迁移同目录的 <code>references/</code>、<code>scripts/</code>、<code>assets/</code>、<code>templates/</code> 等辅助子目录与辅助文件（文本逐个脱敏、脚本保留可执行位、二进制原样复制并标 warning、路径穿越一律拦截）；未识别的 frontmatter 字段（<code>version</code>、<code>files</code>、<code>x-source</code> 等）原样保留并可往返；<code>SKILL.md</code> 全文完整读取（仅列表预览限长，超限时在设置页显式展示体积与「全文已完整加载」提示而非静默截断）；托管副本为真实拷贝，支持在「设置 → Skills」点击「检查同步」以 <code>dryRun</code> 预览正文/元数据与附属文件的增删改差异，确认后调用 <code>/api/skills/resync</code> 或 Chief <code>timo_resync_skills</code> 同步落盘并自动清理上游已删除的过期附属文件。</td></tr>
             </tbody>
           </table>
@@ -724,13 +684,13 @@ button.list-row:hover { background: var(--muted-bg); }
               <tr><td>M1.1–M1.3（已通过）</td><td>CLI 跑通合成 SSE 日志诊断与独立重算验收，重启后用原 Task ID 原样读回。</td></tr>
               <tr><td>Sprint 1 · M1.4</td><td>修复底座 5 项技术债，升级 HTTP + SSE 事件驱动控制面；强杀重启自动补查，多任务并行不阻塞。</td></tr>
               <tr><td>Sprint 2 · M1.5</td><td>本地极简黑白 Web 工作台上线；验证总助理 Standing Policy 静默批复常规权限、红线审批卡、Diff 确认卡与一级 0-Token Watchdog。</td></tr>
-              <tr><td>会话与历史</td><td>建立 A、B 两个会话，在 A 查看 201 条合成消息并加载最早一条。切换过程中让另一会话继续回复，正文不串线，历史时间顺序保持。原生 MCP 和 HTTP 桥均把任务卡写入发起会话。删除会话只停止本会话正在排队或生成的回复，后台任务保持可查。</td></tr>
-              <tr><td>会话交办、验收与结果提醒</td><td>在 A 填写草稿并选择仓库，B 的只读问答仍留在主对话，回到 A 可继续编辑。仓库任务没有提交内容改动时不通过验收。A 生成较慢时，B 能先获得答复。窄窗口可打开会话与待办。后台结果只在「未读结果」汇总一次，确认已读后刷新不再显示。</td></tr>
+              <tr><td>主对话与历史</td><td>用含两个旧话题的测试库升级，应进入最近有消息的主对话。写入另一话题后重启，主对话不变。清屏时保留草稿、附件和正在运行的任务，检查新消息可见。恢复显示并加载超过 200 条历史，顺序正确且无重复。</td></tr>
+              <tr><td>交办、验收与结果提醒</td><td>自然语言询问状态不建任务。交办已登记仓库修复，检查隔离工作树、改动提交、独立验收与单张任务卡。确认未读结果后刷新，不应再次出现同一条提醒。</td></tr>
               <tr><td>当前能力</td><td>空配置只显示已探测的执行器能力。添加本地 Git 仓库后，仓库交付显示「可交办」。为企业 Git 配置凭据后，连接显示「已有凭据，权限待核实」。派单要求未接入的生产发布时返回原因，任务列表保持原样。</td></tr>
               <tr><td>协作与离线验收</td><td>分别检查正确性和兼容性，两份报告齐备后才开始复核。详情示意「正确性 ✓　兼容性 ✓　复核 · 依据前两份报告」。只出现一张任务卡和一条未读结果。途中停止不会再启动复核。离线跨过两个周期后按有效期最多补一次。</td></tr>
-              <tr><td>低干扰首页与技能</td><td>在空会话只看到会话列表，切换任务列表后待处理和正文不变。切换深色与窄屏，能看到发送、停止和未读入口。输入草稿后去技能库搜索并试用后台技能，返回原草稿，未发送前任务数量不变。</td></tr>
-              <tr><td>会审与接续</td><td>发起会审，检查两份提案互不依赖，修订收到两份审查，裁决后仅一条未读。打开详情核对依据。用「接着分析」引用仅在前次结论中的事实，在另一会话复用编号应拒绝。未登记的交付目标不能启动任务。</td></tr>
-              <tr><td>日程与隐私</td><td>为甲会话安排两种简报并切至乙。手动执行，甲收到两条，乙没有新消息。城市有歧义或上游故障时不能虚构预报。检查等价时间去重、关机后补发、免打扰以及暂停后停止排队投递。</td></tr>
+              <tr><td>首页与技能</td><td>检查窄屏、深色模式和展开侧栏。无话题切换、手动建任务按钮或派单命令。输入 <code>/</code> 只列技能。在技能库试用一项已启用的技能，保留草稿与附件，未发送前任务数量不变。</td></tr>
+              <tr><td>会审与接续</td><td>用自然语言要求多方互审，检查独立提案、交叉质疑、修订和裁决。详情可核对依据。用自然语言要求继续核实前次结论，目标不唯一时先澄清，不能继承旧授权。</td></tr>
+              <tr><td>定时与隐私</td><td>在主对话或设置里安排文字提醒和定时交办。无模型时提醒仍送达。交办缺少资料时如实反馈。检查重启补发、过期跳过、免打扰、取消和相同事件去重。旧专属计划不得自动改为调用模型。</td></tr>
               <tr><td>个人助理基线</td><td>仅配置执行器与合成知识资料，发普通问答后任务列表不变；交办零仓方案对比，在主对话出现单张任务卡；详情显示分析报告及其依据，完成后不进入「待我处理」。按需在设置中配置仓库与研发流程。</td></tr>
               <tr><td>Sprint 3 · M1.6</td><td>自主多仓 Worktree + 直连原生 CLI（含实时运行流透视）+ 真实单测验收；从 Web 交办 Timo 自身真实开发需求，开启自用。</td></tr>
               <tr><td>Sprint 4 · M2–M3</td><td>Capability MCP Gateway（工具裁剪 + Fencing Token）、双仓 MR + 0-Token CI 组合验收、<code>g1→g2</code> 不可变目录交接、<code>effect_unknown</code> 平台对账与二级 Watchdog 自动纠偏。</td></tr>
@@ -738,7 +698,7 @@ button.list-row:hover { background: var(--muted-bg); }
           </table>
         </div>
         <p style="font-size:12px;color:var(--muted)">
-          设计稿 v0.3 · 2026-11-29 · 关联文档：<a href="architecture.md">架构与运行机制</a> · <a href="domain-model.md">领域模型</a> · <a href="technical-design.md">技术设计</a> · <a href="milestones.md">实施里程碑</a> · <a href="acceptance.md">验收剧本</a>
+          设计稿 v0.4 · 2026-12-15 · 关联文档：<a href="architecture.md">架构与运行机制</a> · <a href="domain-model.md">领域模型</a> · <a href="technical-design.md">技术设计</a> · <a href="milestones.md">实施里程碑</a> · <a href="acceptance.md">验收剧本</a>
         </p>
       </section>
     </article>
@@ -765,10 +725,10 @@ const state = {
   nav: 'chat',              // 'chat' | 'inbox' | 'tasks' | 'env'
   theme: 'light',           // 'light' | 'dark'
   leftOpen: true,
-  rightOpen: true,
+  rightOpen: false,
   inspectorTab: 'overview', // 'overview' | 'live'
   selectedId: 'T-1042',
-  contextTaskId: null,
+  hiddenThrough: 0,
   taskFilter: 'all',
   expandedProofKey: null,
   confirmingStop: false,
@@ -1015,26 +975,14 @@ function applyAmendment(amendId, confirm) {
   scrollToBottom();
 }
 
-function switchList(tasksVisible) {
-  $('topics-demo').hidden = tasksVisible;
-  $('active-demo').hidden = $('done-demo').hidden = !tasksVisible;
-  for (const id of ['show-talks', 'show-jobs']) {
-    const active = (id === 'show-jobs') === tasksVisible;
-    $(id).classList.toggle('active', active);
-    $(id).setAttribute('aria-pressed', String(active));
-  }
-}
-$('show-talks').onclick = () => switchList(false);
-$('show-jobs').onclick = () => switchList(true);
+$('clear-display').onclick = () => { state.hiddenThrough = feed.length; render(); };
+$('restore-display').onclick = () => { state.hiddenThrough = 0; render(); scrollToBottom(); };
 
 function renderSidebar() {
   const att = attentionTasks();
   $('inbox-badge').textContent = att.length;
   $('inbox-badge').hidden = att.length === 0;
   $('total-count').textContent = tasks.size;
-  const running = [...tasks.values()].filter(t => t.status === 'active').length;
-  $('show-jobs').textContent = running ? '任务 ' + running : '任务';
-
   document.querySelectorAll('[data-nav]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.nav === state.nav);
   });
@@ -1171,7 +1119,10 @@ function renderMain() {
   $('composer-wrap').hidden = state.nav !== 'chat';
 
   if (state.nav === 'chat') {
-    container.innerHTML = feed.map((m) => {
+    $('restore-display').hidden = !state.hiddenThrough;
+    const shown = feed.slice(state.hiddenThrough);
+    $('clear-display').disabled = shown.length === 0;
+    container.innerHTML = !shown.length ? '<div class="empty-box">已清屏。对话上下文仍保留，任务照常运行。</div>' : shown.map((m) => {
       if (m.role === 'user') return `<div class="msg-user-wrap"><div class="msg-user">${esc(m.text)}</div></div>`;
       return `
         <div>
@@ -1345,7 +1296,7 @@ function renderInspector() {
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);border-top:1px solid var(--border);padding-top:8px">
             <span style="display:inline-flex;align-items:center;gap:6px"><span class="dot dot-success"></span>Watchdog · 18s 前心跳正常</span>
-            <button type="button" data-itab="live" class="btn-link" style="font-size:11px">透视会话 ↗</button>
+            <button type="button" data-itab="live" class="btn-link" style="font-size:11px">查看执行记录 ↗</button>
           </div>
           <div style="display:flex;flex-direction:column;gap:5px">
             <div class="mono" style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted)">
@@ -1413,12 +1364,6 @@ function renderInspector() {
           }).join('')}
         </div>
 
-        <div class="ins-divider">
-          <button type="button" data-ask="${t.id}" class="btn btn-outline-muted" style="width:100%;height:32px">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-            在主对话中追问此任务
-          </button>
-        </div>
       `}
     </div>`;
 }
@@ -1442,9 +1387,7 @@ function renderChrome() {
   }
   $('toggle-left').classList.toggle('active', state.leftOpen);
 
-  const ctx = state.contextTaskId ? tasks.get(state.contextTaskId) : null;
-  $('ctx-bar').hidden = !ctx;
-  if (ctx) { $('ctx-id').textContent = ctx.id; $('ctx-title').textContent = ctx.title; }
+
 }
 
 function renderCmd(query = '') {
@@ -1472,7 +1415,7 @@ function sendMessage(rawText) {
   feed.push({ id: 'u' + Date.now(), role: 'user', time: '刚刚', text });
 
   if (/停止|不要|改口|撤权|只保留|仅保留/.test(text)) {
-    const target = (state.contextTaskId && tasks.get(state.contextTaskId)) || tasks.get('T-1042');
+    const target = [...tasks.values()].find(task => text.includes(task.title)) || tasks.get('T-1042');
     const amendId = 'am_' + Date.now();
     pendingAmendments.set(amendId, {
       id: amendId, taskId: target.id,
@@ -1483,9 +1426,13 @@ function sendMessage(rawText) {
     });
     feed.push({ id: 't' + Date.now(), role: 'timo', time: '刚刚', text: `检测到针对 ${target.id}（${target.title}）的约定与权限变更。为避免误操作，请核对以下差异后确认生效：`, card: { type: 'amendment', amendId } });
   } else if (/进度|卡在哪|状态|[?？]/.test(text)) {
-    const target = (state.contextTaskId && tasks.get(state.contextTaskId)) || tasks.get('T-1042');
+    const target = [...tasks.values()].find(task => text.includes(task.title)) || tasks.get('T-1042');
     feed.push({ id: 't' + Date.now(), role: 'timo', time: '刚刚', text: `${target.title}（${target.id}）：${target.summary} 下一步：${target.next}`, card: { type: 'accepted', taskId: target.id } });
     state.selectedId = target.id;
+  } else if (/提醒|定时|每天|每周/.test(text)) {
+    feed.push({ role: 'timo', time: '刚刚', text: '这是交互示意。请在实际工作台说出时间和内容，确认收到计划回执。文字提醒到时直接发送，定时交办则由助理处理。' });
+  } else if (!/调研|交付|评审|互审|修复|实现|排查|核查/.test(text)) {
+    feed.push({ role: 'timo', time: '刚刚', text: '普通提问会在主对话直接回答。这个演示不会连接实际执行器。' });
   } else {
     const newId = 'T-' + (1046 + tasks.size);
     const title = text.length > 18 ? text.slice(0, 18) + '…' : text;
@@ -1526,7 +1473,6 @@ $('toggle-left').onclick = () => { state.leftOpen = !state.leftOpen; render(); }
 if ($('toggle-right')) $('toggle-right').onclick = () => { state.rightOpen = !state.rightOpen; render(); };
 $('open-cmd').onclick = openCmd;
 $('health-footer').onclick = () => { state.nav = 'env'; render(); };
-$('ctx-clear').onclick = () => { state.contextTaskId = null; render(); $('composer-input').focus(); };
 $('send-btn').onclick = () => sendMessage($('composer-input').value);
 
 document.addEventListener('click', (e) => {
@@ -1550,8 +1496,6 @@ document.addEventListener('click', (e) => {
   if (handoffBtn) { handleHandoff(handoffBtn.dataset.handoff); return; }
   const proofBtn = e.target.closest('[data-proof]');
   if (proofBtn) { state.expandedProofKey = state.expandedProofKey === proofBtn.dataset.proof ? null : proofBtn.dataset.proof; renderInspector(); return; }
-  const askBtn = e.target.closest('[data-ask]');
-  if (askBtn) { state.contextTaskId = askBtn.dataset.ask; state.nav = 'chat'; render(); $('composer-input').focus(); return; }
   const steerBtn = e.target.closest('[data-steer]');
   if (steerBtn) {
     const input = $('steer-input');
@@ -1580,14 +1524,10 @@ document.addEventListener('click', (e) => {
   if (amendOk) { applyAmendment(amendOk.dataset.amendOk, true); return; }
   const amendCancel = e.target.closest('[data-amend-cancel]');
   if (amendCancel) { applyAmendment(amendCancel.dataset.amendCancel, false); return; }
-  const quickBtn = e.target.closest('[data-quick]');
-  if (quickBtn) { sendMessage(quickBtn.dataset.quick); return; }
-  const mentionBtn = e.target.closest('[data-mention]');
-  if (mentionBtn) {
-    state.contextTaskId = mentionBtn.dataset.mention;
-    $('composer-input').value = $('composer-input').value.replace(/@$/, '');
+  const skill = e.target.closest('[data-skill]');
+  if (skill) {
+    $('composer-input').value = '/' + skill.dataset.skill + ' ';
     $('mention-menu').hidden = true;
-    render();
     $('composer-input').focus();
     return;
   }
@@ -1600,8 +1540,8 @@ $('composer-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(e.target.value); }
 });
 $('composer-input').addEventListener('input', (e) => {
-  if (e.target.value.endsWith('@')) {
-    $('mention-list').innerHTML = [...tasks.values()].map((t) => `<button type="button" data-mention="${t.id}" class="mention-item"><span class="truncate" style="font-weight:500">${esc(t.title)}</span><span class="mono" style="font-size:11px;color:var(--muted)">${t.id}</span></button>`).join('');
+  if (e.target.value === '/') {
+    $('mention-list').innerHTML = '<button type="button" data-skill="daily-focus" class="mention-item">daily-focus · 整理优先级</button><button type="button" data-skill="delivery-check" class="mention-item">delivery-check · 核对交付材料</button>';
     $('mention-menu').hidden = false;
   } else {
     $('mention-menu').hidden = true;

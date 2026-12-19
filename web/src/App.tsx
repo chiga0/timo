@@ -8,7 +8,7 @@ import {
   subscribeRunStream,
   type ChatContextSummary,
   type ChatMessage,
-  type ChatSessionSummary,
+  type ChatView,
   type ChatStepFrame,
   type EfficiencyMetricsSnapshot,
   type ExecutorDescriptor,
@@ -67,10 +67,9 @@ function isNetworkError(error: unknown): boolean {
 
 export interface WorkbenchState {
   messages: ChatMessage[];
-  /** Main Chat sessions shown in the left rail; every session is a separate message stream. */
-  chatSessions: ChatSessionSummary[];
   activeSessionId: string | null;
-  activeSessionTitle: string;
+  hiddenThrough: number;
+  viewVersion: number;
   /** Cursor for the next (older) history page of the active session; null = reached the start. */
   olderCursor: string | null;
   loadedHistorySessionId: string | null;
@@ -118,7 +117,7 @@ export function App(): React.JSX.Element {
       return true;
     }
   });
-  const [composerDrafts, setComposerDrafts] = useState<Record<string, ComposerDraft>>({});
+  const [currentDraft, setCurrentDraft] = useState<ComposerDraft>(EMPTY_COMPOSER_DRAFT);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [sendScrollTrigger, setSendScrollTrigger] = useState(0);
@@ -129,9 +128,9 @@ export function App(): React.JSX.Element {
   const lastSettingsDefaultRef = useRef<string | null>(null);
   const [state, setState] = useState<WorkbenchState>({
     messages: [],
-    chatSessions: [],
+    hiddenThrough: 0,
     activeSessionId: null,
-    activeSessionTitle: "",
+    viewVersion: 0,
     olderCursor: null,
     loadedHistorySessionId: null,
     loadingOlder: false,
@@ -160,23 +159,39 @@ export function App(): React.JSX.Element {
   });
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = state.selectedId;
-  // The session is pinned once resolved so a background refresh never swaps the
-  // user's view when another session (e.g. the Chief-of-Staff delegating) becomes newest.
   const activeSessionRef = useRef<string | null>(null);
   const sessionViewVersion = useRef(0);
   const resultsVersion = useRef(0);
   const pendingHistory = useRef<{ sessionId: string; version: number } | null>(null);
   const prevConnRef = useRef<WorkbenchState["connection"]>("connecting");
 
+  // Load chat independently. Slow provider probes must not delay applying the visibility boundary.
+  const refreshChat = async () => {
+    const page = await api.getChat(200);
+    if (!page.sessionId || page.viewVersion < sessionViewVersion.current) return;
+    activeSessionRef.current = page.sessionId;
+    sessionViewVersion.current = page.viewVersion;
+    setState(previous => {
+      const sameView = previous.viewVersion === page.viewVersion && previous.activeSessionId === page.sessionId;
+      return {
+        ...previous,
+        messages: sameView ? mergeMessages(previous.messages, page.messages) : page.messages,
+        activeSessionId: page.sessionId,
+        hiddenThrough: page.hiddenThrough,
+        viewVersion: page.viewVersion,
+        ...(!sameView ? { chatSteps: {}, loadingOlder: false } : {}),
+        olderCursor: sameView && previous.loadedHistorySessionId ? previous.olderCursor : page.nextBefore,
+        loadedHistorySessionId: page.sessionId,
+        contextSummary: page.contextSummary ?? previous.contextSummary,
+      };
+    });
+  };
+
   const refresh = async (selectId?: string | null) => {
-    const requestedSession = activeSessionRef.current;
-    const requestedVersion = sessionViewVersion.current;
     const requestedResultsVersion = resultsVersion.current;
     try {
-      const [chatRes, tasks, inbox, policy, health, metrics, settingsPayload, skillsPayload, sessionsRes, results] = await Promise.all([
-        api
-          .getChat(200, { sessionId: requestedSession })
-          .catch(() => null),
+      const [, tasks, inbox, policy, health, metrics, settingsPayload, skillsPayload, results] = await Promise.all([
+        refreshChat(),
         api.listTasks("all"),
         api.inbox(),
         api.policy(),
@@ -184,7 +199,6 @@ export function App(): React.JSX.Element {
         api.metrics(),
         api.getSettings().catch(() => null),
         api.getSkills().catch(() => null),
-        api.listChatSessions().catch(() => ({ sessions: [] as ChatSessionSummary[], defaultSessionId: null })),
         api.unreadResults().catch(() => null),
       ]);
       const requestedId = selectId === null ? null : (selectId ?? selectedRef.current);
@@ -193,20 +207,8 @@ export function App(): React.JSX.Element {
         ? await Promise.all([api.getTask(nextId), api.taskEvents(nextId, 0), api.listProposals(nextId), api.taskRuns(nextId)])
         : [null, [], { proposals: [] }, { runs: [] as string[] }];
       const nextRunId = runsRes.runs[0] ?? null;
-      const currentPage = requestedVersion === sessionViewVersion.current &&
-        requestedSession === activeSessionRef.current && chatRes?.sessionId ? chatRes : null;
-      if (currentPage) activeSessionRef.current = currentPage.sessionId;
       setState((previous) => ({
         ...previous,
-        ...(currentPage ? {
-          messages: mergeMessages(previous.messages.filter((message) => message.sessionId === currentPage.sessionId), currentPage.messages),
-          activeSessionId: currentPage.sessionId,
-          activeSessionTitle: currentPage.sessionTitle ?? "",
-          olderCursor: previous.loadedHistorySessionId === currentPage.sessionId ? previous.olderCursor : currentPage.nextBefore,
-          loadedHistorySessionId: currentPage.sessionId,
-        } : {}),
-        chatSessions: sessionsRes.sessions,
-        contextSummary: chatRes?.contextSummary ?? previous.contextSummary,
         skillsPayload: skillsPayload ?? previous.skillsPayload,
         tasks: tasks.tasks,
         results: requestedResultsVersion === resultsVersion.current && results ? results : previous.results,
@@ -235,6 +237,21 @@ export function App(): React.JSX.Element {
         setState((previous) => ({ ...previous, error: describe(error) }));
       }
     }
+  };
+
+  // Advance synchronously so stale HTTP pages and delayed SSE frames cannot undo a clear.
+  const applyChatView = (mark: ChatView) => {
+    if (mark.viewVersion <= sessionViewVersion.current) return;
+    if (activeSessionRef.current && mark.sessionId !== activeSessionRef.current) return;
+    activeSessionRef.current = mark.sessionId;
+    sessionViewVersion.current = mark.viewVersion;
+    pendingHistory.current = null;
+    setState(previous => ({
+      ...previous, activeSessionId: mark.sessionId, viewVersion: mark.viewVersion, hiddenThrough: mark.hiddenThrough,
+      messages: previous.messages.filter(m => (m.sequence ?? 0) > mark.hiddenThrough),
+      chatSteps: {}, olderCursor: null, loadedHistorySessionId: null, loadingOlder: false,
+    }));
+    void refreshChat().catch(error => setState(previous => ({ ...previous, error: describe(error) })));
   };
 
   const refreshCapabilities = async () => {
@@ -297,14 +314,23 @@ export function App(): React.JSX.Element {
 
   // Global Main Chat SSE stream (real-time token deltas + compact live task progress).
   useEffect(() => {
+    const syncChat = () => void refreshChat().catch(error => setState(previous => ({ ...previous, error: describe(error) })));
+    const receive = (msg: ChatMessage) => {
+      if (!activeSessionRef.current) {
+        // A terminal frame can arrive before the first history response.
+        syncChat();
+        return;
+      }
+      setState(previous => previous.activeSessionId === msg.sessionId &&
+        (!previous.hiddenThrough || (msg.sequence ?? 0) > previous.hiddenThrough)
+        ? { ...previous, messages: mergeMessages(previous.messages, [msg]) }
+        : previous);
+    };
     const unsubscribe = subscribeChatStream(readSessionToken(), {
-      onReconnect: () => void refresh(),
-      onMessage: (msg) => {
-        if (msg.role === "assistant" && msg.status === "done") void refreshSessionMeta(msg.sessionId);
-        setState((previous) => previous.activeSessionId === msg.sessionId
-          ? { ...previous, messages: mergeMessages(previous.messages, [msg]) }
-          : previous);
-      },
+      onOpen: syncChat,
+      onView: applyChatView,
+      onMessage: receive,
+      onDone: receive,
       onDelta: ({ messageId, content }) => {
         setState((previous) => ({
           ...previous,
@@ -325,11 +351,6 @@ export function App(): React.JSX.Element {
             },
           };
         });
-      },
-      onDone: (msg) => {
-        setState((previous) => previous.activeSessionId === msg.sessionId
-          ? { ...previous, messages: mergeMessages(previous.messages, [msg]) }
-          : previous);
       },
       onTaskProgress: (frame) => {
         setState((previous) => ({
@@ -468,7 +489,7 @@ export function App(): React.JSX.Element {
   const handleSendChat = async (submission: ComposerSubmission) => {
     const tempUserId = `optimistic-user-${Date.now()}`;
     const nowIso = new Date().toISOString();
-    const attachments = submission.kind === "repo_delivery" ? submission.attachments : undefined;
+    const attachments = submission.attachments;
     const activeSessionId = activeSessionRef.current ?? undefined;
     const sentVersion = sessionViewVersion.current;
     const optimisticUser: ChatMessage = {
@@ -477,8 +498,8 @@ export function App(): React.JSX.Element {
       role: "user",
       content: submission.text,
       taskId: null,
-      executorId: submission.kind === "repo_delivery" ? submission.executorId : null,
-      model: submission.kind === "repo_delivery" ? (submission.model ?? null) : null,
+      executorId: submission.executorId,
+      model: submission.model ?? null,
       status: "done",
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       createdAt: nowIso,
@@ -492,22 +513,14 @@ export function App(): React.JSX.Element {
     }));
 
     try {
-      const res = await api.sendChat(
-        submission.kind === "sse_log"
-          ? { text: submission.text, mode: "sse_log", sessionId: activeSessionId, executorId: submission.executorId }
-          : {
-              text: submission.text,
-              mode: "auto",
-              sessionId: activeSessionId,
-              executorId: submission.executorId,
-              model: submission.model,
-              sourcePath: submission.sourcePath,
-              baseRef: submission.baseRef,
-              checkCommand: submission.checkCommand,
-              maxRepairRounds: state.settingsPayload?.settings.assistant.defaultMaxRepairRounds,
-              ...(attachments && attachments.length > 0 ? { attachmentIds: attachments.map((a) => a.id) } : {}),
-            },
-      );
+      const res = await api.sendChat({
+        text: submission.text,
+        mode: "auto",
+        sessionId: activeSessionId,
+        executorId: submission.executorId,
+        model: submission.model,
+        ...(attachments?.length ? { attachmentIds: attachments.map(a => a.id) } : {}),
+      });
       if (sessionViewVersion.current === sentVersion && !activeSessionRef.current) {
         activeSessionRef.current = res.userMessage.sessionId;
       }
@@ -523,18 +536,11 @@ export function App(): React.JSX.Element {
           messages: mergeMessages(withoutTemp, [res.userMessage, reply]),
         };
       });
-      const sentSessionId = res.userMessage.sessionId;
-      if (res.kind === "task") {
-        void refresh();
-      } else if (sentSessionId) {
-        void refreshSessionMeta(sentSessionId);
-      }
+      if (res.kind === "task" || sessionViewVersion.current !== sentVersion) void refresh();
     } catch (error) {
-      setComposerDrafts(previous => {
-        const key = activeSessionId ?? "new";
-        const draft = previous[key] ?? EMPTY_COMPOSER_DRAFT;
+      setCurrentDraft(draft => {
         const text = [submission.text, draft.text].filter(Boolean).join("\n");
-        return { ...previous, [key]: { ...draft, text, attachments: [...(attachments ?? []), ...draft.attachments] } };
+        return { ...draft, text, attachments: [...(attachments ?? []), ...draft.attachments] };
       });
       setState((previous) => ({
         ...previous,
@@ -602,7 +608,6 @@ export function App(): React.JSX.Element {
       state.executors.find((e) => e.available)?.id ||
       "qwen-code";
     void handleSendChat({
-      kind: "repo_delivery",
       text,
       executorId: activeExec,
       ...(selectedModel ? { model: selectedModel } : {}),
@@ -633,52 +638,13 @@ export function App(): React.JSX.Element {
     });
   };
 
-  const refreshSessionMeta = async (sessionId: string) => {
+  const handleChangeView = async (action: "clear" | "restore") => {
+    if (!state.activeSessionId) return;
     try {
-      const { sessions } = await api.listChatSessions();
-      setState((previous) => ({
-        ...previous,
-        chatSessions: sessions,
-        ...(previous.activeSessionId === sessionId
-          ? { activeSessionTitle: sessions.find((s) => s.sessionId === sessionId)?.title ?? previous.activeSessionTitle }
-          : {}),
-      }));
-    } catch {
-      // Session metadata is best-effort; the next full refresh reconciles it.
-    }
-  };
-
-  const loadSession = async (sessionId: string) => {
-    if (isNarrowWorkbench()) setLeftOpen(false);
-    const version = ++sessionViewVersion.current;
-    activeSessionRef.current = sessionId;
-    setView("chat");
-    setState((previous) => ({
-      ...previous,
-      activeSessionId: sessionId,
-      activeSessionTitle: previous.chatSessions.find((session) => session.sessionId === sessionId)?.title ?? "",
-      messages: [],
-      chatSteps: {},
-      olderCursor: null,
-      loadedHistorySessionId: null,
-      loadingOlder: false,
-      error: null,
-    }));
-    try {
-      const page = await api.getChat(200, { sessionId });
-      if (sessionViewVersion.current !== version) return;
-      setState((previous) => ({
-        ...previous,
-        messages: mergeMessages(previous.messages, page.messages),
-        loadedHistorySessionId: sessionId,
-        activeSessionId: sessionId,
-        activeSessionTitle: page.sessionTitle ?? previous.chatSessions.find((s) => s.sessionId === sessionId)?.title ?? "",
-        olderCursor: page.nextBefore,
-        loadingOlder: false,
-        contextSummary: page.contextSummary ?? previous.contextSummary,
-      }));
+      applyChatView(await api.setChatView(action, state.activeSessionId, state.viewVersion));
     } catch (error) {
-      if (sessionViewVersion.current === version) setState((previous) => ({ ...previous, error: describe(error) }));
+      await refresh();
+      setState(previous => ({ ...previous, error: describe(error) }));
     }
   };
 
@@ -693,6 +659,10 @@ export function App(): React.JSX.Element {
     try {
       const page = await api.getChat(200, { sessionId, before });
       if (sessionViewVersion.current !== version) return;
+      if (page.viewVersion !== version) {
+        applyChatView({ ...page, sessionId });
+        return;
+      }
       setState((previous) => ({
         ...previous,
         messages: mergeMessages(previous.messages, page.messages),
@@ -708,51 +678,6 @@ export function App(): React.JSX.Element {
     }
   };
 
-  const handleNewSession = async () => {
-    await run(async () => {
-      const { session } = await api.createChatSession();
-      await loadSession(session.sessionId);
-    });
-  };
-
-  const handleRenameSession = async (sessionId: string, title: string) => {
-    try {
-      const { session } = await api.renameChatSession(sessionId, title);
-      setState((previous) => ({
-        ...previous,
-        chatSessions: previous.chatSessions.map((s) => (s.sessionId === sessionId ? { ...s, title: session.title } : s)),
-        ...(previous.activeSessionId === sessionId ? { activeSessionTitle: session.title } : {}),
-      }));
-    } catch (error) {
-      setState((previous) => ({ ...previous, error: describe(error) }));
-    }
-  };
-
-  // "清空当前会话" is now "删除会话": the whole session and its messages are removed.
-  const handleDeleteSession = async (sessionId: string) => {
-    try {
-      const res = await api.deleteChatSession(sessionId);
-      setComposerDrafts((previous) => {
-        const next = { ...previous };
-        delete next[sessionId];
-        return next;
-      });
-      const { sessions } = await api.listChatSessions();
-      const fallbackId = sessions[0]?.sessionId ?? res.defaultSessionId ?? null;
-      setState((previous) => ({
-        ...previous,
-        chatSessions: sessions,
-        ...(previous.activeSessionId === sessionId ? { messages: [], olderCursor: null } : {}),
-      }));
-      if (activeSessionRef.current === sessionId) {
-        if (fallbackId) await loadSession(fallbackId);
-        else await handleNewSession();
-      }
-    } catch (error) {
-      setState((previous) => ({ ...previous, error: describe(error) }));
-    }
-  };
-
   const handleRetryConnect = async () => {
     setRetrying(true);
     try {
@@ -763,18 +688,6 @@ export function App(): React.JSX.Element {
     }
   };
 
-  const composerKey = state.activeSessionId ?? "new";
-  const currentDraft = composerDrafts[composerKey] ?? EMPTY_COMPOSER_DRAFT;
-  const template = "每天 10:30 告诉我今天的工作安排";
-  const untouched = currentDraft.text === template || /^\/(后台|会审|续办 [a-f0-9-]+) $/.test(currentDraft.text);
-  const continued = currentDraft.continuation;
-  const adjustContinuation = (change: { executorId?: string; model: string }) => {
-    setComposerDrafts(previous => {
-      const draft = previous[composerKey];
-      if (!draft?.continuation) return previous;
-      return { ...previous, [composerKey]: { ...draft, continuation: { ...draft.continuation, ...change } } };
-    });
-  };
   const latestResult = state.results.latest;
   const shellClass = leftOpen ? "shell" : "shell no-left";
   const isOffline = state.connection === "reconnecting" || state.connection === "closed";
@@ -788,7 +701,10 @@ export function App(): React.JSX.Element {
           view={view}
           onToggleLeft={() => setLeftOpen((open) => !open)}
           onGoHome={focusMainChat}
-          chatTitle={view === "chat" ? state.activeSessionTitle : null}
+          canClear={state.messages.length > 0 && !!state.loadedHistorySessionId && !isOffline}
+          canRestore={state.hiddenThrough > 0 && !isOffline}
+          onClear={() => void handleChangeView("clear")}
+          onRestore={() => void handleChangeView("restore")}
           onBackFromSettings={() => setView(state.selectedId && state.detail ? "chat" : "chat")}
           onPalette={() => setPaletteOpen(true)}
         />
@@ -796,7 +712,6 @@ export function App(): React.JSX.Element {
 
       {view === "settings" ? (
         <SettingsView
-          chats={{ activeId: state.activeSessionId, sessions: state.chatSessions }}
           key={settingsSection}
           initialSection={settingsSection}
           payload={state.settingsPayload}
@@ -822,18 +737,12 @@ export function App(): React.JSX.Element {
           }}
           onRefreshProviders={() => refreshProviders(true)}
           onUseSkill={(skill) => {
-            if (!state.activeSessionId) return "请先打开一个会话。";
-            if (/^(后台|交付|续办|会审)$/.test(skill.id) && skill.scope !== "task") return "技能标识与工作指令同名，请更换标识。";
-            const text = currentDraft.text;
-            const prefix = /^\/(后台|会审)\s+/.exec(text)?.[0] ?? "";
-            const rest = text.slice(prefix.length);
-            if (rest.trimStart().startsWith("/")) return "当前草稿已有指令或技能，请先处理原草稿。";
-            if (prefix && skill.scope === "chat") return "当前草稿是后台工作，这项技能仅供主对话使用。";
+            if (!state.activeSessionId) return "请等待主对话加载完成。";
+            if (currentDraft.text.trimStart().startsWith("/")) return "草稿已有技能，请先处理原草稿。";
             if (skill.scope.startsWith("repo:") && !state.settingsPayload?.settings.folders?.some(f => f.name === skill.scope.slice(5))) {
               return "对应工作区已移除，请先调整技能范围。";
             }
-            const next = skillInvocation(skill, prefix) + rest;
-            setComposerDrafts(prev => ({ ...prev, [composerKey]: { ...currentDraft, text: next } }));
+            setCurrentDraft(draft => ({ ...draft, text: skillInvocation(skill) + draft.text }));
             focusMainChat();
           }}
           onRefreshSkills={async () => {
@@ -929,14 +838,7 @@ export function App(): React.JSX.Element {
                 inbox={state.inbox}
                 selectedTaskId={view === "task" ? state.selectedId : null}
                 chatActive={view === "chat"}
-                hasChatMessages={state.messages.length > 0}
-                chatSessions={state.chatSessions}
-                activeSessionId={state.activeSessionId}
                 onFocusMainChat={focusMainChat}
-                onSelectSession={(sessionId) => void loadSession(sessionId)}
-                onNewSession={() => void handleNewSession()}
-                onRenameSession={(sessionId, title) => void handleRenameSession(sessionId, title)}
-                onDeleteSession={(sessionId) => void handleDeleteSession(sessionId)}
                 onSelectTask={(taskId) => void openTask(taskId)}
                 onRenameTask={(taskId, title) => void handleRenameTask(taskId, title)}
                 onArchiveTask={(taskId, archived) => void handleArchiveTask(taskId, archived)}
@@ -1042,7 +944,7 @@ export function App(): React.JSX.Element {
                   </section>
                 )}
                 <Thread
-                  key={`thread:${state.activeSessionId ?? "new"}`}
+                  key={state.viewVersion}
                   messages={state.messages}
                   tasks={state.tasks}
                   inbox={state.inbox}
@@ -1053,22 +955,7 @@ export function App(): React.JSX.Element {
                   loadingOlder={state.loadingOlder}
                   onLoadOlder={() => void loadOlderMessages()}
                   loadingSession={!state.error && !state.loadedHistorySessionId}
-                  hasDraft={Boolean(currentDraft.text.trim()) && !untouched}
-                  onDraft={(prefix, priorExecutor) => {
-                    const canResume = priorExecutor && state.executors.some(e => e.id === priorExecutor && e.available);
-                    const continuation = canResume ? { executorId: priorExecutor, model: "" } : undefined;
-                    setComposerDrafts(previous => {
-                      const draft = previous[composerKey] ?? EMPTY_COMPOSER_DRAFT;
-                      const rest = untouched ? "" : draft.text.replace(/^\/(会审|后台|续办\s+[a-f0-9-]+)\s+/i, "");
-                      const text = prefix.startsWith("/") ? prefix + rest : [rest, prefix].filter(Boolean).join("\n");
-                      return { ...previous, [composerKey]: { ...draft, text, continuation } };
-                    });
-                    requestAnimationFrame(() => {
-                      const editor = document.getElementById("composer-input");
-                      editor?.focus();
-                      if (editor) window.getSelection()?.collapse(editor, editor.childNodes.length);
-                    });
-                  }}
+                  cleared={state.hiddenThrough > 0}
                   onQuickPrompt={handleQuickPrompt}
                   onOpenCapabilities={() => {
                     setSettingsSection("capabilities");
@@ -1082,11 +969,8 @@ export function App(): React.JSX.Element {
                   onDismissInbox={(taskId, decisionKey) => run(async () => { await api.dismissInbox(taskId, decisionKey); })}
                 />
                 <Composer
-                  key={`composer:${composerKey}`}
                   draft={currentDraft}
-                  onDraftChange={(update) => setComposerDrafts((previous) => ({
-                    ...previous, [composerKey]: update(previous[composerKey] ?? EMPTY_COMPOSER_DRAFT),
-                  }))}
+                  onDraftChange={setCurrentDraft}
                   disabled={isOffline || !state.activeSessionId}
                   isStreaming={Boolean(streamingMsg)}
                   onStopStreaming={() => {
@@ -1096,10 +980,10 @@ export function App(): React.JSX.Element {
                   executors={state.executors}
                   executorProviders={state.executorProviders}
                   settings={state.settingsPayload?.settings ?? null}
-                  selectedExecutorId={continued?.executorId ?? selectedExecutorId}
-                  selectedModel={continued?.model ?? selectedModel}
-                  onSelectExecutor={continued ? executorId => adjustContinuation({ executorId, model: "" }) : handleSelectExecutor}
-                  onSelectModel={continued ? model => adjustContinuation({ model }) : handleSelectModel}
+                  selectedExecutorId={selectedExecutorId}
+                  selectedModel={selectedModel}
+                  onSelectExecutor={handleSelectExecutor}
+                  onSelectModel={handleSelectModel}
                   contextSummary={state.contextSummary}
                   skills={state.skillsPayload?.skills ?? []}
                   onUploadAttachment={async (input) => {

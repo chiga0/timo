@@ -3,7 +3,6 @@ import {
   Api,
   readSessionToken,
   type BranchWorktree,
-  type ChatSessionSummary,
   type CredentialStatus,
   type EfficiencyMetricsSnapshot,
   type ExecutorDescriptor,
@@ -47,7 +46,6 @@ const EMPTY_SETTINGS: TimoUserSettings = {
 
 export function SettingsView(props: {
   initialSection?: SettingsSection;
-  chats: { activeId: string | null; sessions: ChatSessionSummary[] };
   payload: SettingsPayload | null;
   skillsPayload: SkillsPayload | null;
   capabilities?: CapabilitySnapshot;
@@ -287,7 +285,6 @@ export function SettingsView(props: {
 
           {section === "always_on" && (
             <AlwaysOnTab
-              chats={props.chats}
               api={api}
               draft={draft}
               setDraft={setDraft}

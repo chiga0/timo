@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CapabilityMcpGateway } from "../src/gateway/mcp-gateway.js";
+import { registerChiefTools } from "../src/gateway/chief-tools.js";
 import { defaultConfig } from "../src/config.js";
 import { AttachmentStore, MAX_ATTACHMENT_BYTES } from "../src/store/attachments.js";
 import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
@@ -325,7 +327,10 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
         assert.equal(reviewRes.kind, "chat");
         await new Promise((r) => setTimeout(r, 40));
         assert.match(lastPrompt, /timo_delegate_task/);
-        assert.match(lastPrompt, /mode:\s*"review"/);
+        assert.match(lastPrompt, /mode\s*[:=]\s*"?review\b/);
+        assert.match(lastPrompt, /reviewPreset\s*=\s*deliberation/);
+        assert.match(lastPrompt, /continueFrom/);
+        assert.equal(service.listTasks().length, 0);
       } finally {
         service.close();
       }
@@ -561,16 +566,35 @@ describe("review attachment isolation", () => {
         const { service, db } = opened;
         const chatStore = new ChatStore(db);
         const attachments = new AttachmentStore(home);
-        const chat = new MainChatRunner({ home, service, chatStore, attachments, chatBus: new ChatStreamBus() });
+        const chatBus = new ChatStreamBus();
+        const gateway = new CapabilityMcpGateway({ service });
+        registerChiefTools(gateway, { service, chatStore, chatBus });
+        await gateway.start();
         const selected = attachments.saveBase64({ name: "示例.png", mimeType: "image/png", dataBase64: TINY_PNG_BASE64 });
         const ignored = attachments.saveBase64({ name: "ignored.png", mimeType: "image/png", dataBase64: TINY_PNG_BASE64 });
         const log = attachments.saveBase64({ name: "sample.log", mimeType: "text/plain", dataBase64: Buffer.from("F42 token=sample-secret").toString("base64") });
         const executors = new ExecutorRegistry();
+        const chat = new MainChatRunner({ home, service, chatStore, attachments, chatBus, executors, mcpGateway: gateway });
         const captures: Array<{ cwd: string; prompt: string; files: string[]; image: Buffer; permissions: number }> = [];
+        let chiefPrompt = "";
+        const delegated: string[] = [];
         executors.register({
           id: "opencode",
           async probe() { return { id: "opencode", kind: "cli", available: true, capabilities: {} }; },
           async spawn(req) {
+            if (!req.review) {
+              chiefPrompt = req.prompt;
+              const args = { mode: "review", requestText: "分析所选资料", ...(mode === "会审" ? { reviewPreset: "deliberation" } : {}) };
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const response = await fetch(req.mcpGatewayUrl + "/call", {
+                  method: "POST", headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ tool: "timo_delegate_task", args }),
+                });
+                const result = await response.json() as { data: { taskId: string } };
+                delegated.push(result.data.taskId);
+              }
+              return { runId: req.runId, status: "succeeded", externalId: null, exitCode: 0, output: "分析已安排" };
+            }
             const dir = join(req.cwd, readdirSync(req.cwd)[0]!);
             const imagePath = join(dir, "file-1.png");
             captures.push({ cwd: req.cwd, prompt: req.prompt, files: readdirSync(dir).sort(),
@@ -588,15 +612,28 @@ describe("review attachment isolation", () => {
           runDeadlineMs: 0, watchdog: null, log() {},
         });
         try {
-          assert.throws(() => chat.send({ text: "/后台 测试", attachmentIds: ["missing"] }), /附件不可用/);
+          assert.throws(() => chat.send({ text: "检查附件", attachmentIds: ["missing"] }), /附件不可用/);
           assert.equal(chatStore.list().length, 0);
-          const task = chat.send({ text: mode === "会审" ? "/会审 比较附件" : "/后台 分析附件",
+          const done = new Promise<void>(resolve => {
+            const off = chatBus.subscribe(frame => {
+              if (frame.event === "chat_done") { off(); resolve(); }
+            });
+          });
+          const sent = chat.send({ text: mode === "会审" ? "请小队审议附件" : "请帮我分析附件",
             executorId: "opencode", attachmentIds: [selected.id, log.id] });
-          assert.equal(task.kind, "task");
-          assert.equal(service.getTask(task.taskId).requestText?.includes(attachments.dir), false);
+          assert.equal(sent.kind, "chat");
+          await done;
+          assert.equal(chatStore.get(sent.assistantMessage.messageId)?.status, "done");
+          assert.match(chiefPrompt, /F42/);
+          assert.doesNotMatch(chiefPrompt, /sample-secret|ignored.png/);
+          const taskId = delegated[0];
+          assert.ok(taskId);
+          assert.deepEqual(delegated, [taskId, taskId]);
+          assert.deepEqual(chatStore.list().filter(m => m.role === "task_card").map(m => m.taskId), [taskId]);
+          assert.equal(service.getTask(taskId).requestText, "分析所选资料");
           if (mode === "changed") writeFileSync(log.filePath, Buffer.alloc(log.sizeBytes, 65));
           for (let i = 0; i < 6; i++) await runner.runOnce();
-          assert.equal(service.getTask(task.taskId).status, mode === "changed" ? "failed" : "completed");
+          assert.equal(service.getTask(taskId).status, mode === "changed" ? "failed" : "completed");
           assert.equal(captures.length, mode === "changed" ? 0 : mode === "会审" ? 6 : 1);
           assert.equal(new Set(captures.map(c => c.cwd)).size, captures.length);
           for (const capture of captures) {
@@ -611,7 +648,12 @@ describe("review attachment isolation", () => {
             assert.equal(capture.prompt.includes(attachments.dir), false);
           }
           assert.ok(existsSync(selected.filePath) && existsSync(ignored.filePath));
-        } finally { await runner.stop(); service.close(); }
+        } finally {
+          await chat.shutdown();
+          await runner.stop();
+          await gateway.close();
+          service.close();
+        }
       });
     });
   }

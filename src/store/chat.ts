@@ -20,6 +20,12 @@ export interface ChatMessage {
   updatedAt: string;
 }
 
+export interface MainChatView {
+  sessionId: string;
+  hiddenThrough: number;
+  viewVersion: number;
+}
+
 export interface ChatSession {
   sessionId: string;
   title: string;
@@ -128,11 +134,7 @@ export class ChatStore {
     return rows.length === 1 ? rows[0]!.task_id : undefined;
   }
 
-  /**
-   * Tail of one session's timeline, oldest first. Falls back to the most recently
-   * updated session so a bare `list()` (CLI, Chief-of-Staff context, legacy
-   * callers) still sees the conversation the user is actually in.
-   */
+  /** Full history for the assistant and background jobs. A cleared display does not affect this query. */
   list(limit = 200, sessionId = this.defaultSessionId()): ChatMessage[] {
     const rows = this.db
       .prepare(
@@ -166,29 +168,30 @@ export class ChatStore {
    */
   page(
     sessionId: string,
-    opts: { limit?: number; before?: { createdAt: string; rowid: number } | null } = {},
+    opts: { limit?: number; hiddenThrough?: number; before?: { createdAt: string; rowid: number } | null } = {},
   ): { messages: ChatMessage[]; nextBefore: { createdAt: string; rowid: number } | null; hasMore: boolean } {
     const limit = opts.limit && opts.limit > 0 ? opts.limit : 200;
+    const hiddenThrough = opts.hiddenThrough ?? 0;
     const rows = (
       opts.before
         ? this.db
             .prepare(
               `SELECT * FROM (
                  SELECT *, rowid AS rid FROM chat_messages
-                 WHERE session_id = ? AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                 WHERE session_id = ? AND rowid > ? AND (created_at < ? OR (created_at = ? AND rowid < ?))
                  ORDER BY created_at DESC, rowid DESC LIMIT ?
                ) ORDER BY created_at ASC, rid ASC`,
             )
-            .all(sessionId, opts.before.createdAt, opts.before.createdAt, opts.before.rowid, limit + 1)
+            .all(sessionId, hiddenThrough, opts.before.createdAt, opts.before.createdAt, opts.before.rowid, limit + 1)
         : this.db
             .prepare(
               `SELECT * FROM (
                  SELECT *, rowid AS rid FROM chat_messages
-                 WHERE session_id = ?
+                 WHERE session_id = ? AND rowid > ?
                  ORDER BY created_at DESC, rowid DESC LIMIT ?
                ) ORDER BY created_at ASC, rid ASC`,
             )
-            .all(sessionId, limit + 1)
+            .all(sessionId, hiddenThrough, limit + 1)
     ) as Array<ChatRow & { rid: number }>;
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(rows.length - limit) : rows;
@@ -225,8 +228,11 @@ export class ChatStore {
       input.attachments && input.attachments.length > 0 ? JSON.stringify(input.attachments) : null;
     this.db
       .prepare(
-        `INSERT INTO chat_messages (message_id, session_id, role, content, task_id, executor_id, model, status, attachments_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        // Deleting the newest task card can free its rowid. Never reuse a sequence hidden by a clear.
+        `INSERT INTO chat_messages (rowid, message_id, session_id, role, content, task_id, executor_id, model, status, attachments_json, created_at, updated_at)
+         VALUES (MAX(COALESCE((SELECT MAX(rowid) FROM chat_messages), 0),
+                     COALESCE((SELECT hidden_through FROM main_chat_view), 0)) + 1,
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -295,11 +301,44 @@ export class ChatStore {
   // ---- Sessions ----
 
   defaultSessionId(): string {
-    const latest = this.db
-      .prepare("SELECT session_id FROM chat_sessions ORDER BY updated_at DESC, rowid DESC LIMIT 1")
-      .get() as { session_id: string } | undefined;
-    if (latest) return latest.session_id;
-    return this.createSession().sessionId;
+    return this.mainView().sessionId;
+  }
+
+  /** Pin once. Activity, title edits and deliveries in legacy topics cannot move the main chat. */
+  mainView(): MainChatView {
+    const read = () => this.db.prepare(
+      "SELECT session_id AS sessionId, hidden_through AS hiddenThrough, view_version AS viewVersion FROM main_chat_view",
+    ).get() as MainChatView | undefined;
+    return read() ?? this.db.transaction(() => {
+      const existing = read();
+      if (existing) return existing;
+      const chosen = this.db.prepare(`
+        SELECT session_id FROM chat_sessions
+        ORDER BY EXISTS(SELECT 1 FROM chat_messages WHERE session_id = chat_sessions.session_id) DESC,
+                 updated_at DESC, rowid DESC LIMIT 1
+      `).get() as { session_id: string } | undefined;
+      const sessionId = chosen?.session_id ?? this.createSession().sessionId;
+      this.db.prepare("INSERT INTO main_chat_view (singleton, session_id) VALUES (1, ?)").run(sessionId);
+      return read()!;
+    });
+  }
+
+  /** A display boundary only. Keep message identity, context, task links and pending replies intact. */
+  setMainView(action: "clear" | "restore", expected: Partial<MainChatView> = {}): MainChatView | undefined {
+    return this.db.transaction(() => {
+      const current = this.mainView();
+      if ((expected.sessionId !== undefined && expected.sessionId !== current.sessionId) ||
+          (expected.viewVersion !== undefined && expected.viewVersion !== current.viewVersion)) return undefined;
+      const hiddenThrough = action === "clear"
+        ? (this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS last FROM chat_messages WHERE session_id = ?")
+            .get(current.sessionId) as { last: number }).last
+        : 0;
+      if (current.hiddenThrough !== hiddenThrough) {
+        this.db.prepare("UPDATE main_chat_view SET hidden_through = ?, view_version = view_version + 1 WHERE singleton = 1")
+          .run(hiddenThrough);
+      }
+      return this.mainView();
+    });
   }
 
   listSessions(): ChatSessionSummary[] {
@@ -344,14 +383,14 @@ export class ChatStore {
   /** Deletes a session and every message it owns. Returns the number of messages removed. */
   deleteSession(sessionId: string): { deleted: boolean; removedMessages: number } {
     return this.db.transaction(() => {
-      // Stop session-bound briefings, including deliveries deferred by quiet hours.
+      // Stop session-bound reminders and assistant timers, including deliveries deferred by quiet hours.
       // Ordinary proactive messages keep their existing fallback to the default session.
       const now = toIso(new Date());
-      this.db.prepare("UPDATE timers SET enabled = 0, updated_at = ? WHERE session_id = ? AND daily_briefing IS NOT NULL AND status = 'active'")
+      this.db.prepare("UPDATE timers SET enabled = 0, updated_at = ? WHERE session_id = ? AND timer_action IN ('reminder','assistant') AND status = 'active'")
         .run(now, sessionId);
       this.db.prepare(`UPDATE message_outbox SET status = 'suppressed', updated_at = ?
         WHERE target_session_id = ? AND status IN ('pending', 'deferred_quiet')
-        AND category = 'timer_report' AND dedupe_key LIKE 'event-message:briefing:%'`).run(now, sessionId);
+        AND category = 'timer_report' AND (dedupe_key LIKE 'event-message:briefing:%' OR dedupe_key LIKE 'event-message:timer:%')`).run(now, sessionId);
       const removedMessages = this.removeBySessionId(sessionId);
       const res = this.db.prepare("DELETE FROM chat_sessions WHERE session_id = ?").run(sessionId) as { changes?: number };
       return { deleted: Number(res.changes ?? 0) > 0, removedMessages };
@@ -378,11 +417,12 @@ export class ChatStore {
   }
 
   clear(): void {
-    this.db.prepare("DELETE FROM chat_messages").run();
+    this.setMainView("clear");
   }
 }
 
 export type ChatStreamFrame =
+  | { event: "chat_view"; data: MainChatView }
   | { event: "chat_message"; data: ChatMessage }
   | { event: "chat_delta"; data: { messageId: string; delta: string; content: string } }
   | { event: "chat_step"; data: { messageId: string; type: string; summary: string; at: number } }

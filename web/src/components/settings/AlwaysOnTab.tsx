@@ -20,7 +20,6 @@ const DEFAULT_NOTIFICATIONS = {
 };
 
 export function AlwaysOnTab(props: {
-  chats: { activeId: string | null; sessions: { sessionId: string; title: string }[] };
   api: Api;
   draft: TimoUserSettings;
   setDraft: React.Dispatch<React.SetStateAction<TimoUserSettings>>;
@@ -41,9 +40,7 @@ export function AlwaysOnTab(props: {
   const [newTimerKind, setNewTimerKind] = useState<"followup" | "schedule">("schedule");
   const [missedStrategy, setMissedStrategy] = useState<TimerRecord["missedRunPolicy"]["strategy"]>("always");
   const [graceMinutes, setGraceMinutes] = useState("180");
-  const [briefing, setBriefing] = useState<"weather" | "work" | null>(null);
-  const [city, setCity] = useState("");
-  const destination = (id: string | null) => props.chats.sessions.find(s => s.sessionId === id);
+  const [action, setAction] = useState<"reminder" | "assistant">("reminder");
   const [newTimerName, setNewTimerName] = useState("");
   const [newTimerPrompt, setNewTimerPrompt] = useState("");
   const [newTimerSpec, setNewTimerSpec] = useState("0 9 * * 1-5");
@@ -199,41 +196,20 @@ export function AlwaysOnTab(props: {
         <header className="card-head">自动跟进</header>
         <div className="card-body stack">
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-            选择什么时候跟进，以及希望 Timo 检查什么。时间按运行服务的电脑时区计算。
+            时间按运行服务的电脑时区计算，结果发送到主对话。也可以直接告诉 Timo 何时提醒你或需要定时完成什么。
           </p>
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            {(["weather", "work"] as const).map(kind => (
-              <button key={kind} type="button" className={briefing === kind ? "btn btn-primary" : "btn"}
-                aria-pressed={briefing === kind}
-                onClick={() => {
-                  setBriefing(kind);
-                  setNewTimerKind("schedule");
-                  setSchedulePreset("daily");
-                  setScheduleTime(kind === "weather" ? "10:00" : "10:30");
-                  setMissedStrategy("latest");
-                  setGraceMinutes("180");
-                  setNewTimerName(kind === "weather" ? "天气预报" : "工作简报");
-                }}>
-                {kind === "weather" ? "每天 10:00 天气" : "每天 10:30 工作简报"}
-              </button>
-            ))}
-            {briefing && <button type="button" className="btn" onClick={() => {
-              setBriefing(null);
-              setNewTimerName("");
-            }}>自定义跟进</button>}
-          </div>
-          {briefing && <p className="muted small" style={{ margin: 0 }}>
-            发送至当前会话「{destination(props.chats.activeId)?.title || "新会话"}」。删除会话后自动暂停。
-          </p>}
           {draft.notifications?.proactiveEnabled === false && (
             <p role="status">后台主动唤醒已关闭。请在下方启用并保存，否则定时跟进不会执行。</p>
           )}
-          {briefing && <p className="muted small" style={{ margin: 0 }}>
-            {briefing === "weather" ? "仅供个人非商业使用。跟进时向 Open-Meteo 发送城市名称和该城市的公开坐标，无法取得预报时会说明。"
-              : "根据 Timo 最近 10 个未归档任务和待我处理生成简报，不包含邮件或日历。"}
-          </p>}
           <div className="form-grid2">
-            {!briefing && <div className="stack" style={{ gap: 4 }}>
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="field-label">到时做什么</span>
+              <select className="input" value={action} onChange={e => setAction(e.target.value === "assistant" ? "assistant" : "reminder")}>
+                <option value="reminder">文字提醒（不调用模型）</option>
+                <option value="assistant">定时交办（调用助理）</option>
+              </select>
+            </label>
+            <label className="stack" style={{ gap: 4 }}>
               <span className="field-label">类型</span>
               <select
                 className="input"
@@ -247,12 +223,12 @@ export function AlwaysOnTab(props: {
                 <option value="schedule">定期跟进</option>
                 <option value="followup">稍后跟进一次</option>
               </select>
-            </div>}
+            </label>
             <div className="stack" style={{ gap: 4 }}>
               <span className="field-label">跟进事项</span>
               <input
                 className="input"
-                placeholder="如：每日 CI 晨报"
+                placeholder="可选，留空取内容前 30 字"
                 value={newTimerName}
                 onChange={(e) => setNewTimerName(e.target.value)}
               />
@@ -267,7 +243,7 @@ export function AlwaysOnTab(props: {
                     <option value="daily">每天</option>
                     <option value="weekdays">周一至周五</option>
                     <option value="weekly">每周</option>
-                    {!briefing && <option value="advanced">自定义（高级）</option>}
+                    <option value="advanced">自定义（高级）</option>
                   </select>
                   {schedulePreset !== "advanced" && (
                     <label>
@@ -301,19 +277,16 @@ export function AlwaysOnTab(props: {
                 </>
               )}
             </div>
-            {briefing === "weather" && <label className="stack" style={{ gap: 4 }}>
-              <span className="field-label">天气城市</span>
-              <input className="input" placeholder="例如上海" value={city} onChange={(e) => setCity(e.target.value)} />
-            </label>}
-            {!briefing && <div className="stack" style={{ gap: 4 }}>
-              <span className="field-label">希望 Timo 做什么</span>
-              <input
-                className="input"
-                placeholder="例如：检查这个仓库的 CI，有失败再告诉我"
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="field-label">{action === "reminder" ? "提醒内容" : "交办内容"}</span>
+              <textarea
+                className="textarea"
+                rows={3}
+                placeholder={action === "reminder" ? "填写到时直接发送的文字" : "写明希望助理完成的工作、可用资料和汇报条件"}
                 value={newTimerPrompt}
                 onChange={(e) => setNewTimerPrompt(e.target.value)}
               />
-            </div>}
+            </label>
             <label className="stack" style={{ gap: 4 }}>
               <span className="field-label">电脑休眠或服务离线时错过跟进</span>
               <select className="input" value={missedStrategy} onChange={(e) => setMissedStrategy(e.target.value as typeof missedStrategy)}>
@@ -343,18 +316,12 @@ export function AlwaysOnTab(props: {
               disabled={alwaysOnBusy}
               onClick={() =>
                 void runAlwaysOnAction(async () => {
-                  if (briefing && !props.chats.activeId) {
-                    props.onError("请先打开接收简报的会话。");
+                  const prompt = newTimerPrompt.trim();
+                  if (!prompt) {
+                    props.onError(action === "reminder" ? "请填写提醒内容。" : "请填写交办内容。");
                     return;
                   }
-                  if (briefing === "weather" && !city.trim()) {
-                    props.onError("请填写要查询天气的城市。");
-                    return;
-                  }
-                  if (!newTimerName.trim() || (!briefing && !newTimerPrompt.trim())) {
-                    props.onError("请填写定时器名称与执行指令。");
-                    return;
-                  }
+                  const name = newTimerName.trim() || Array.from(prompt).slice(0, 30).join("");
                   const grace = Number(graceMinutes);
                   if (missedStrategy === "latest" && (!Number.isInteger(grace) || grace < 1 || grace > 525600)) {
                     props.onError("最大延迟应为 1 至 525600 之间的整数分钟。");
@@ -373,11 +340,7 @@ export function AlwaysOnTab(props: {
                     await api.createTimer({
                       missedRunPolicy,
                       kind: "schedule",
-                      dailyBriefing: briefing ?? undefined,
-                      sessionId: briefing ? props.chats.activeId ?? undefined : undefined,
-                      city: briefing === "weather" ? city.trim() : undefined,
-                      name: newTimerName.trim(),
-                      prompt: briefing ? newTimerName.trim() : newTimerPrompt.trim(),
+                      action, name, prompt,
                       cronExpr:
                         schedulePreset === "advanced"
                           ? newTimerSpec.trim()
@@ -392,15 +355,12 @@ export function AlwaysOnTab(props: {
                     await api.createTimer({
                       missedRunPolicy,
                       kind: "followup",
-                      name: newTimerName.trim(),
-                      prompt: newTimerPrompt.trim(),
+                      action, name, prompt,
                       delayMs: Math.round(mins * 60_000),
                     });
                   }
                   setNewTimerName("");
                   setNewTimerPrompt("");
-                  setBriefing(null);
-                  setCity("");
                   props.onNotice("自动跟进已安排。");
                   await refreshAlwaysOn();
                 })
@@ -428,9 +388,10 @@ export function AlwaysOnTab(props: {
                     <div className="muted" style={{ fontSize: 12 }}>
                       {t.prompt}
                     </div>
-                    {t.dailyBriefing && <div className="muted small">
-                      {destination(t.sessionId) ? `发送至「${destination(t.sessionId)?.title || "新会话"}」` : "未找到接收会话，请重新安排。"}
-                    </div>}
+                    <div className="muted small">
+                      {t.legacyPaused ? "旧版专属计划已停用。请按原时间和内容重新创建文字提醒或定时交办。" :
+                        t.action === "reminder" ? "文字提醒" : "定时交办"}
+                    </div>
                     {t.status === "active" && t.enabled && (
                       <div className="muted small">下次跟进：{new Date(t.nextRunAt).toLocaleString()}</div>
                     )}
@@ -453,7 +414,7 @@ export function AlwaysOnTab(props: {
                         <button
                           type="button"
                           className="btn"
-                          disabled={alwaysOnBusy || Boolean(t.dailyBriefing && !destination(t.sessionId))}
+                          disabled={alwaysOnBusy || t.legacyPaused}
                           onClick={() =>
                             void runAlwaysOnAction(async () => {
                               await api.updateTimer(t.timerId, { enabled: !t.enabled });
@@ -466,7 +427,7 @@ export function AlwaysOnTab(props: {
                         <button
                           type="button"
                           className="btn"
-                          disabled={alwaysOnBusy || Boolean(t.dailyBriefing && !destination(t.sessionId))}
+                          disabled={alwaysOnBusy || t.legacyPaused}
                           onClick={() =>
                             void runAlwaysOnAction(async () => {
                               await api.triggerTimer(t.timerId);

@@ -517,6 +517,36 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string; run?: (raw: DatabaseS
       ALTER TABLE timers ADD COLUMN city TEXT;
     `,
   },
+  {
+    id: "main-chat-view",
+    sql: `
+      CREATE TABLE main_chat_view (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        session_id TEXT NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+        hidden_through INTEGER NOT NULL DEFAULT 0,
+        view_version INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO main_chat_view(singleton, session_id)
+        SELECT 1, session_id FROM chat_messages WHERE session_id IN (SELECT session_id FROM chat_sessions)
+        ORDER BY created_at DESC, rowid DESC LIMIT 1;
+    `,
+  },
+  {
+    id: "generic-timer-actions",
+    sql: `
+      ALTER TABLE timers ADD COLUMN timer_action TEXT CHECK(timer_action IN ('reminder', 'assistant', 'legacy_paused'));
+      -- Never reinterpret a retired built-in operation as an instruction to an executor.
+      UPDATE timers SET enabled = 0, timer_action = 'legacy_paused' WHERE daily_briefing IS NOT NULL;
+      UPDATE event_inbox SET status = 'done', lease_until = NULL, lease_owner = NULL
+        WHERE event_type = 'timer_fired' AND status IN ('pending', 'processing', 'dead')
+          AND json_valid(payload_json) AND json_extract(payload_json, '$.dailyBriefing') IS NOT NULL;
+      UPDATE message_outbox SET status = 'suppressed'
+        WHERE status IN ('pending', 'deferred_quiet') AND category = 'timer_report'
+          AND dedupe_key LIKE 'event-message:briefing:%';
+      ALTER TABLE timers DROP COLUMN daily_briefing;
+      ALTER TABLE timers DROP COLUMN city;
+    `,
+  },
 ];
 
 export interface MigrationResult {
