@@ -183,8 +183,9 @@ async function acceptanceFixture(elapsed = 4320, pendingAssistant = false) {
     messages.push({ ...turn, role: "user", content: text });
     messages.push({ ...turn, role: "assistant", updatedAt, executorId: "qwen-code", content: direct ? expected : "开始核对" });
     if (!direct) {
-      messages.push({ ...turn, role: "task_card", taskId: String(i), content: "对账" });
-      tasks.push({ taskId: String(i), updatedAt, kind: "review", status: "completed", result: { assistantText: "应收合计 " + expected } });
+      const createdAt = iso(i * 720 + 1);
+      messages.push({ ...turn, createdAt, role: "task_card", taskId: String(i), content: "对账" });
+      tasks.push({ taskId: String(i), createdAt, updatedAt, kind: "review", status: "completed", result: { assistantText: "应收合计 " + expected } });
     }
   }
   messages.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -214,6 +215,76 @@ test("functional acceptance checks all scheduled receipts, automatic routes and 
   assert.equal(evaluate(sample).reviews.length, 2);
 });
 
+test("all six rounds must start and finish within their own inclusive 30-minute window", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const users = sample.messages.filter(m => m.role === "user");
+  const answers = sample.messages.filter(m => m.role === "assistant" && m.executorId === "qwen-code");
+  for (let i = 0; i < 6; i++) {
+    const due = first + i * 720 * minute;
+    const deadline = due + 30 * minute;
+    const fields: Array<[string, { createdAt: string; updatedAt?: string }, "createdAt" | "updatedAt"]> = [
+      ["user", users[i]!, "createdAt"], ["answer", answers[i]!, "createdAt"], ["answer", answers[i]!, "updatedAt"],
+    ];
+    if (i % 2 === 0) {
+      const card = sample.messages.find(m => m.role === "task_card" && m.taskId === String(i))!;
+      const task = sample.tasks.find(t => t.taskId === card.taskId)!;
+      fields.push(["card", card, "createdAt"], ["task", task, "createdAt"], ["task", task, "updatedAt"]);
+    }
+    for (const [role, record, field] of fields) {
+      const original = record[field]!;
+      for (const at of [due - 1, deadline + 1]) {
+        record[field] = new Date(at).toISOString();
+        assert.ok(evaluate(sample).issues.length > 0, `round ${i + 1}: ${role}.${field} = ${record[field]}`);
+      }
+      record[field] = original;
+    }
+    for (const [, record, field] of fields) {
+      record[field] = new Date(field === "createdAt" ? due : deadline).toISOString();
+    }
+    assert.deepEqual(evaluate(sample).issues, []);
+  }
+});
+
+test("each review card must reference its own completed task and each round has exactly one Qwen answer", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const cards = sample.messages.filter(m => m.role === "task_card");
+  const [firstCard, , lastCard] = cards;
+  const firstTask = sample.tasks[0]!;
+  const lastTask = sample.tasks[2]!;
+  for (const answer of sample.messages.filter(m => m.executorId === "qwen-code")) {
+    const messages = sample.messages.flatMap(m => m === answer ? [m, { ...m }] : [m]);
+    assert.ok(evaluate({ ...sample, messages }).issues.length > 0, "duplicate answer " + answer.createdAt);
+  }
+  lastTask.status = "running";
+  assert.ok(evaluate(sample).issues.length > 0);
+  lastTask.status = "completed";
+  firstCard!.taskId = lastTask.taskId;
+  lastCard!.taskId = firstTask.taskId;
+  assert.ok(evaluate(sample).issues.length > 0, "swapped cards");
+  firstCard!.taskId = firstTask.taskId;
+  firstTask.result.assistantText = "应收合计 1789 元。另一次应收合计 1793 元。";
+  assert.ok(evaluate(sample).issues.length > 0, "same task on two cards");
+  lastTask.status = "running";
+  assert.ok(evaluate(sample).issues.length > 0, "unlinked running task");
+});
+
+test("review totals must be affirmative and positive, including currency and Markdown table formats", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const result = sample.tasks[0]!.result;
+  for (const text of ["应收合计 -1789.00 元", "应收合计 1790 元，排除错误合计 1789 元"]) {
+    result.assistantText = text;
+    assert.equal(evaluate(sample).reviews.length, 2, text);
+    assert.ok(evaluate(sample).issues.length > 0, text);
+  }
+  for (const text of [
+    "应收合计 1,789.00 元",
+    "| 批次 | 应收 | 实收 |\n| --- | ---: | ---: |\n| 甲 | 1065 | 1060 |\n| 乙 | 724 | 730 |\n| **合计** | **1,789.00** | 1790 |",
+  ]) {
+    result.assistantText = text;
+    assert.deepEqual(evaluate(sample).issues, [], text);
+  }
+});
+
 test("timer acceptance rejects altered reminders and incorrect answers even if chat mirrors the outbox", async () => {
   const { sample, evaluate } = await acceptanceFixture();
   for (const [index, body] of [[0, "改写：验收提醒 R72"], [144, "余量 -86"], [144, "余量 86.5"], [144, "余量 186"]] as const) {
@@ -230,10 +301,11 @@ test("each occurrence must have its own event, matching receipt and one visible 
   const { messages, receipts, events } = sample;
   const firstReminder = messages.find(m => m.createdAt === receipts[0]!.sentAt)!;
   const duplicate = messages.map(m => m.createdAt === receipts[1]!.sentAt ? firstReminder : m);
-  const quote = { ...firstReminder, executorId: "qwen-code", content: "你说的是验收提醒 R72，对吗？" };
-  assert.deepEqual(evaluate({ ...sample, messages: [...messages, quote] }).issues, []);
+  const answer = messages.find(m => m.executorId === "qwen-code")!;
+  answer.content += " 引用「验收提醒 R72」。";
+  assert.deepEqual(evaluate(sample).issues, []);
   const bad: Record<string, Partial<typeof sample>> = {
-    "ordinary reply cannot replace a reminder": { messages: messages.map(m => m === firstReminder ? quote : m) },
+    "ordinary reply cannot replace a reminder": { messages: messages.filter(m => m !== firstReminder) },
     "extra visible copy has a new timestamp": { messages: [...messages, { ...firstReminder, createdAt: started }] },
     "duplicate visible reminder hides a missing one": { messages: duplicate },
     "chat in another session": { messages: messages.map(m => m === firstReminder ? { ...m, sessionId: "other" } : m) },
@@ -263,6 +335,37 @@ test("assistant delivery pending 25 minutes after firing is valid until its 30-m
   assert.ok(evaluate(due).issues.length > 0);
 });
 
+test("legacy in-window observations remain visible without masking late delivery, failed checks or missing slots", async () => {
+  const { checkWorkloads } = await import(pathToFileURL(resolve("scripts/soak-inspect.mjs")).href);
+  const rows = Array.from({ length: 145 }, (_, index) => ({
+    at: new Date(first + index * 30 * minute).toISOString(),
+    status: index === 144 ? "passed" : "running",
+    issues: [] as string[], timerResults: [] as object[],
+  }));
+  const early = rows[1]!;
+  early.issues.push("耐久验收 · 核算 触发、发送或主聊天回执不符");
+  early.timerResults.push({ action: "assistant", expected: 1, runs: 1, sent: 0, visible: 0 });
+  assert.deepEqual(checkWorkloads(rows, first, 143, true), { issues: [], earlyChecks: [1] });
+  assert.deepEqual(checkWorkloads(rows.slice(0, 2), first, 0, false), { issues: [], earlyChecks: [] });
+  assert.ok(checkWorkloads(rows.slice(1), first, 143, true).issues.length);
+  const bad = () => assert.ok(checkWorkloads(rows, first, 143, true).issues.length);
+  rows[2]!.at = early.at;
+  bad();
+  rows[2]!.at = new Date(first + 60 * minute).toISOString();
+  early.issues.push("主聊天出现错误");
+  bad();
+  early.issues.pop();
+  early.at = new Date(first + 35 * minute).toISOString();
+  bad();
+  const { sample, evaluate } = await acceptanceFixture();
+  const receipt = sample.receipts[144]!;
+  const message = sample.messages.find(m => m.createdAt === receipt.sentAt)!;
+  receipt.sentAt = message.createdAt = new Date(first + 31 * minute).toISOString();
+  assert.deepEqual(evaluate(sample).issues, []);
+  receipt.sentAt = message.createdAt = new Date(first + 35 * minute + 1).toISOString();
+  assert.match(evaluate(sample).issues.join(","), /投递时间/);
+});
+
 test("independent inspection replays committed samples and sees failures after recovery without modifying the database", async t => {
   const root = directory(t);
   const home = join(root, "home");
@@ -284,6 +387,7 @@ test("independent inspection replays committed samples and sees failures after r
   writeFileSync(join(root, "versions.json"), JSON.stringify({ url }));
   save("checkpoint.json", state);
   save("supervisor.json", { starts: 1, lastSlot: 0 });
+  save("workload.ndjson", { at: new Date(sample.at).toISOString(), status: "running", issues: [] });
   writeFileSync(join(results, "samples.ndjson"), log + '{"uncommitted"');
   const cmd = [resolve("scripts/soak-inspect.mjs"), root];
   const changes = () => db.prepare("PRAGMA data_version").get();

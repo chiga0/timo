@@ -1,6 +1,7 @@
 // 独立复核由旧版或当前版本生成的验收数据。只读，不发请求、不启动服务、不修改验收结论。
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { advance } from "./soak-72h.mjs";
 import { evaluate } from "./soak-workload.mjs";
@@ -13,6 +14,39 @@ import { MessageOutboxStore } from "../dist/src/always-on/message-outbox.js";
 const minute = 60_000;
 const windowMs = 72 * 60 * minute;
 const url = "http://127.0.0.1:18872";
+
+// In the original run the half-hour poll saw only 25 minutes of a 30-minute
+// delivery window. Keep these observations visible. evaluate() independently
+// verifies the actual deadline, delivery time, content and matching chat row.
+function earlyCalculation(row, startMs) {
+  const calc = row.timerResults.find(t => t.action === "assistant");
+  if (!calc || calc.pending !== undefined || !Number.isInteger(calc.expected) || calc.expected < 1 ||
+      calc.runs !== calc.expected || calc.sent !== calc.expected - 1 || calc.visible !== calc.sent) return false;
+  const due = startMs + (5 + (calc.expected - 1) * 480) * minute;
+  const at = Date.parse(row.at);
+  return at >= due && at < due + 30 * minute;
+}
+
+export function checkWorkloads(rows, startMs, lastSlot, terminal) {
+  const issues = [], earlyChecks = [];
+  const length = lastSlot + 1 + Number(terminal);
+  // The append happens before the supervisor records a successful exit.
+  if (rows.length < length || rows.length > length + Number(!terminal)) issues.push("功能采样数量不符");
+  for (let index = 0; index < Math.min(length, rows.length); index++) {
+    const row = rows[index];
+    const final = index > lastSlot;
+    const elapsed = Date.parse(row.at) - startMs;
+    const valid = final ? row.status === "passed" && elapsed === windowMs :
+      row.status === "running" && Math.floor(elapsed / (30 * minute)) === index;
+    if (!valid) issues.push("功能采样时段或状态不符 " + index);
+    for (const issue of row.issues) {
+      if (!final && issue === "耐久验收 · 核算 触发、发送或主聊天回执不符" && earlyCalculation(row, startMs)) {
+        earlyChecks.push(index);
+      } else issues.push("功能检查记录异常 " + index);
+    }
+  }
+  return { issues, earlyChecks };
+}
 
 function inspect(root) {
   const read = path => readFileSync(join(root, path), "utf8");
@@ -60,26 +94,31 @@ function inspect(root) {
     const lastSlot = supervisor.lastSlot ?? -1;
     if (lastSlot < Math.min(143, Math.floor((now - state.startMs - 3 * minute) / (30 * minute))))
       issues.push("功能采样缺失或超时");
+    const workload = lastSlot >= 0 || terminal
+      ? read("results/workload.ndjson").trim().split("\n").map(line => JSON.parse(line)) : [];
+    const history = checkWorkloads(workload, state.startMs, lastSlot, terminal);
+    issues.push(...history.issues);
     if (terminal) {
-      const workload = read("results/workload.ndjson").trim().split("\n").map(line => JSON.parse(line));
-      if (state.status !== "passed" || supervisor.finalExitCode !== 0 || lastSlot !== 143 ||
-          workload.length !== 145 || workload.at(-1).status !== "passed" ||
-          workload.some(w => w.issues.length)) issues.push("终验或期间功能检查未通过");
+      if (state.status !== "passed" || supervisor.finalExitCode !== 0 || lastSlot !== 143)
+        issues.push("终验或期间功能检查未通过");
     } else if (now > checkpoint.deadlineMs + 3 * minute) issues.push("收尾超时");
     result.issues.push(...issues);
     return { ...result, inspectedAt: new Date(now).toISOString(), samples: state.samples,
-      lastSlot, failures, maxGapMs: state.maxGapMs, status: result.issues.length ? "check" : terminal ? "passed" : "running" };
+      lastSlot, failures, earlyChecks: history.earlyChecks, maxGapMs: state.maxGapMs,
+      status: result.issues.length ? "check" : terminal ? "passed" : "running" };
   } finally {
     db.close();
   }
 }
 
-try {
-  if (process.argv.length !== 3) throw Error();
-  const summary = inspect(process.argv[2]);
-  console.log(JSON.stringify(summary));
-  if (summary.issues.length) process.exitCode = 1;
-} catch {
-  console.error("无法核对独立验收实例。请检查构建、验收目录、检查点和日志完整性。");
-  process.exitCode = 2;
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    if (process.argv.length !== 3) throw Error();
+    const summary = inspect(process.argv[2]);
+    console.log(JSON.stringify(summary));
+    if (summary.issues.length) process.exitCode = 1;
+  } catch {
+    console.error("无法核对独立验收实例。请检查构建、验收目录、检查点和日志完整性。");
+    process.exitCode = 2;
+  }
 }

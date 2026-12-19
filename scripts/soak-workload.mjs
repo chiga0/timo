@@ -77,15 +77,30 @@ function checkDeliveries(spec, sample, issues) {
   return { action, expected, runs, sent, visible, pending };
 }
 
+// This probe checks the stated total only. A full reconciliation still needs review.
+function hasTotal(text, expected) {
+  const normalized = String(text ?? "").replace(/[*_\x60]/gu, "").replace(/(\d)[,，](?=\d{3}\b)/gu, "$1");
+  const total = new RegExp("(?:应收(?:款|金额)?(?:总额|总计|合计)?|总计|合计|总应收)(?:金额)?[\\s|:：=为是共计约￥¥]*" +
+    expected + "(?:\\.0+)?(?![0-9%％]|[.][0-9])", "gu");
+  for (const match of normalized.matchAll(total)) {
+    const prefix = normalized.slice(0, match.index).split(/[，。；、\n]/u).at(-1);
+    if (!/排除|错误|误算|不应|并非|不是|误写|否定/u.test(prefix)) return true;
+  }
+  return false;
+}
+
 export function evaluate(sample) {
   const { startMs, now, timers, messages, receipts, tasks, final } = sample;
   const issues = [];
   const count = predicate => messages.filter(predicate).length;
   const delivered = receipts.filter(r => r.category === "timer_report" && r.status === "sent");
   const direct = [], reviews = [];
+  const linked = new Set();
   for (let i = 0; i < 6; i++) {
     const test = exercise(i);
-    const due = now >= startMs + i * 12 * hour + hour / 2;
+    const opens = startMs + i * 12 * hour;
+    const deadline = opens + hour / 2;
+    const due = now >= deadline;
     const indices = messages.flatMap((m, index) => m.role === "user" && m.content === test.text ? [index] : []);
     if (indices.length > 1) issues.push("重复发送第 " + (i + 1) + " 轮");
     if (indices.length === 0) {
@@ -96,15 +111,22 @@ export function evaluate(sample) {
     const next = tail.findIndex(m => m.role === "user");
     const turn = next === -1 ? tail : tail.slice(0, next);
     const cards = turn.filter(m => m.role === "task_card");
-    const answer = turn.find(m => m.role === "assistant" && m.executorId === executorId);
+    const answers = turn.filter(m => m.role === "assistant" && m.executorId);
+    const answer = answers[0];
     const task = tasks.find(t => t.taskId === cards[0]?.taskId);
-    const deadline = startMs + i * 12 * hour + hour / 2;
-    const finishedAt = Date.parse(test.direct ? answer?.updatedAt : task?.updatedAt);
-    const ok = finishedAt <= deadline && answer?.status === "done" && (test.direct
-      ? !cards.length && answer.content.trim() === test.expected
-      : cards.length === 1 && task?.kind === "review" && task.status === "completed" &&
-        new RegExp("(?<![0-9.])" + test.expected + "(?:[.]0+)?(?![0-9]|[.][0-9])")
-          .test(String(task.result?.assistantText ?? "").replaceAll(",", "")));
+    const user = messages[indices[0]];
+    const sentAt = Date.parse(user.createdAt);
+    const inTurn = row => Date.parse(row.createdAt) >= sentAt && Date.parse(row.createdAt) <= deadline;
+    const completed = row => inTurn(row) && Date.parse(row.updatedAt) >= Date.parse(row.createdAt) &&
+      Date.parse(row.updatedAt) <= deadline;
+    const validRow = row => row?.sessionId === sample.sessionId && row?.status === "done" && inTurn(row);
+    const ok = sentAt >= opens && validRow(user) && answers.length === 1 &&
+      answer.executorId === executorId && validRow(answer) && completed(answer) && (test.direct
+        ? !cards.length && answer.content.trim() === test.expected
+        : cards.length === 1 && validRow(cards[0]) && task?.taskId && !linked.has(task.taskId) &&
+          task.kind === "review" && task.status === "completed" && completed(task) &&
+          hasTotal(task.result?.assistantText, test.expected));
+    if (ok && !test.direct) linked.add(task.taskId);
     if (ok) (test.direct ? direct : reviews).push(i + 1);
     else if (due) issues.push("第 " + (i + 1) + " 轮路由或结果未通过");
   }
@@ -118,7 +140,7 @@ export function evaluate(sample) {
   }
   if (tasks.some(t => t.status === "failed" || t.reviewSteps?.some(s => s.status === "failed"))) issues.push("任务或协作步骤失败");
   if (count(m => m.status === "error")) issues.push("主聊天出现错误");
-  if (final && (direct.length !== 3 || reviews.length !== 3 || tasks.length !== 3 ||
+  if (final && (direct.length !== 3 || reviews.length !== 3 || tasks.length !== 3 || tasks.some(t => !linked.has(t.taskId)) ||
       count(m => m.role === "task_card") !== 3 || timers.length !== 2 || delivered.length !== 153 ||
       receipts.some(m => m.category === "timer_report" && m.status !== "sent"))) issues.push("终态数量或投递状态不符");
   return { at: new Date(now).toISOString(), direct, reviews, timerResults, issues };
