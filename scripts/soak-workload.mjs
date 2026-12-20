@@ -20,6 +20,18 @@ export function exercise(i) {
     "逐笔核算，交叉核对两批应收合计，查出差额给出排查顺序和验收结论。只用本轮数据，无需联网或写文件。" };
 }
 
+// Nearest-rank percentiles: sort ascending and take the ceil(q * count)-th sample (1-based).
+// Empty samples report null instead of pretending 0.
+export function latencyStats(values) {
+  if (!values.length) return { count: 0, p50: null, p95: null, max: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = q => sorted[Math.ceil(q * sorted.length) - 1];
+  return { count: sorted.length, p50: rank(0.5), p95: rank(0.95), max: sorted[sorted.length - 1] };
+}
+
+// The acceptance report renders ms/s for humans; artifact fields stay integer milliseconds.
+const humanMs = value => value === null ? "—" : value < 1000 ? value + " ms" : (value / 1000).toFixed(1) + " s";
+
 // Verify individual runs. A duplicate chat message must never make up for a missing one.
 // The outbox transaction stamps the chat row and its receipt with exactly the same time.
 function checkDeliveries(spec, sample, issues) {
@@ -31,6 +43,7 @@ function checkDeliveries(spec, sample, issues) {
   const runs = timer?.runCount ?? 0;
   let sent = 0, visible = 0, pending = 0;
   const bodyMismatches = [];
+  const latencies = [];
   const invalid = new Set();
   if (matches.length !== 1 || !sessionId || !timer?.timerId || timer.sessionId !== sessionId ||
       runs > expected || timer.enabled === false || timer.lastSkippedAt) invalid.add("计划");
@@ -39,14 +52,16 @@ function checkDeliveries(spec, sample, issues) {
   for (let index = 1; index <= expected; index++) {
     const due = startMs + offset + (index - 1) * intervalMs;
     const deadline = due + (action === "reminder" ? 90_000 : hour / 2);
-    const event = triggered.find(e => e.payload.runCount === index);
+    const occurrences = triggered.filter(e => e.payload.runCount === index);
+    const event = occurrences[0];
     if (!event && index > runs && now < deadline) {
       pending++;
       continue;
     }
-    if (!event || event.eventType !== "timer_fired" || event.source !== "timer" || event.sourceEventId !== timer?.timerId + ":run:" + index ||
+    const firedAt = Date.parse(event?.payload.firedAt);
+    if (occurrences.length !== 1 || event.eventType !== "timer_fired" || event.source !== "timer" || event.sourceEventId !== timer?.timerId + ":run:" + index ||
         event.payload.action !== action || event.sessionId !== sessionId ||
-        !Number.isFinite(Date.parse(event.payload.firedAt)) || Date.parse(event.payload.firedAt) < due) {
+        !Number.isFinite(firedAt) || firedAt < due) {
       invalid.add("触发记录");
       continue;
     }
@@ -64,7 +79,11 @@ function checkDeliveries(spec, sample, issues) {
     }
     sent++;
     const time = Date.parse(receipt.sentAt);
-    if (!Number.isFinite(time) || time < Date.parse(event.payload.firedAt) || time > deadline) invalid.add("投递时间");
+    const ordered = Number.isFinite(time) && time >= firedAt;
+    if (!ordered || time > deadline) invalid.add("投递时间");
+    // Late or body-mismatched deliveries still carry a real delay.
+    if (ordered && time <= now && matches.length === 1 && timer.sessionId === sessionId && timer.timerId && sessionId)
+      latencies.push(time - due);
     const correct = action === "reminder" ? receipt.body === prompt
       : /^余量\s*[：:]?\s*86\s*件?[。.]?$/u.test(String(receipt.body).replaceAll("**", "").trim());
     if (!correct) {
@@ -78,7 +97,7 @@ function checkDeliveries(spec, sample, issues) {
     else invalid.add("主聊天投递");
   }
   if (invalid.size) issues.push(name + " 未通过 " + [...invalid].join("、"));
-  return { action, expected, runs, sent, visible, pending, bodyMismatches };
+  return { action, expected, runs, sent, visible, pending, bodyMismatches, latencyMs: latencyStats(latencies) };
 }
 
 // This probe checks the stated total only. A full reconciliation still needs review.
@@ -98,8 +117,10 @@ export function evaluate(sample) {
   const issues = [];
   const count = predicate => messages.filter(predicate).length;
   const delivered = receipts.filter(r => r.category === "timer_report" && r.status === "sent");
-  const direct = [], reviews = [];
+  const direct = [], reviews = [], turnTimings = [];
   const linked = new Set();
+  // Durations use finite timestamps only, end never before start; missing dimensions stay null.
+  const span = (fromMs, toMs) => Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs && toMs <= now ? toMs - fromMs : null;
   for (let i = 0; i < 6; i++) {
     const test = exercise(i);
     const opens = startMs + i * 12 * hour;
@@ -133,6 +154,22 @@ export function evaluate(sample) {
     if (ok && !test.direct) linked.add(task.taskId);
     if (ok) (test.direct ? direct : reviews).push(i + 1);
     else if (due) issues.push("第 " + (i + 1) + " 轮路由或结果未通过");
+    // Keep late and incorrect results, but never choose arbitrarily between competing links.
+    const belongs = row => row.sessionId === sample.sessionId && row.status === "done";
+    if (indices.length !== 1 || !belongs(user) || answers.length !== 1 ||
+        !belongs(answer) || answer.executorId !== executorId) continue;
+    if (test.direct && !cards.length) {
+      const createdAt = Date.parse(answer.createdAt), completedAt = Date.parse(answer.updatedAt);
+      turnTimings.push({ turn: i + 1, direct: true, dispatchMs: null, taskMs: null,
+        endToEndMs: createdAt >= sentAt && completedAt >= createdAt ? span(sentAt, completedAt) : null });
+    } else if (!test.direct && cards.length === 1 && belongs(cards[0]) && task?.taskId &&
+        task.kind === "review" && task.status === "completed" &&
+        tasks.filter(t => t.taskId === task.taskId).length === 1 &&
+        count(m => m.role === "task_card" && m.taskId === task.taskId) === 1) {
+      const createdAt = Date.parse(task.createdAt), completedAt = Date.parse(task.updatedAt);
+      turnTimings.push({ turn: i + 1, direct: false, dispatchMs: span(sentAt, createdAt),
+        taskMs: span(createdAt, completedAt), endToEndMs: span(sentAt, completedAt) });
+    }
   }
   const timerResults = schedules.map(spec => checkDeliveries(spec, sample, issues));
   const sent = timerResults.reduce((sum, result) => sum + result.sent, 0);
@@ -147,7 +184,27 @@ export function evaluate(sample) {
   if (final && (direct.length !== 3 || reviews.length !== 3 || tasks.length !== 3 || tasks.some(t => !linked.has(t.taskId)) ||
       count(m => m.role === "task_card") !== 3 || timers.length !== 2 || delivered.length !== 153 ||
       receipts.some(m => m.category === "timer_report" && m.status !== "sent"))) issues.push("终态数量或投递状态不符");
-  return { at: new Date(now).toISOString(), direct, reviews, timerResults, issues };
+  return { at: new Date(now).toISOString(), direct, reviews, timerResults, turnTimings, issues };
+}
+
+// The acceptance report renders separately so synthetic summaries can verify the layout.
+export function renderReport(summary, final) {
+  const label = action => action === "reminder" ? "原文提醒" : "定时核算";
+  return [
+    "# Timo 72 小时功能验收 · " + (final ? (summary.issues.length ? "未通过" : "通过") : "进行中"), "",
+    "最近检查 " + summary.at + "，请结合 [持续运行采样](report.md) 和监督进程退出记录一起核对。", "",
+    "直接回答且未建任务 " + summary.direct.length + " / 3 轮。自动派单、完成且应收合计正确 " + summary.reviews.length + " / 3 轮。", "",
+    "| 类型 | 应触发 | 实际触发 | 发送成功 | 主聊天可见 | 时限内待投递 |", "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ...summary.timerResults.map(t => "| " + [label(t.action), t.expected, t.runs, t.sent, t.visible, t.pending].join(" | ") + " |"),
+    "", "## 时效", "",
+    "延迟从计划时间算到发送回执。派单耗时从用户发出请求算到任务创建，任务耗时从创建算到完成。端到端耗时从用户发出请求算到收到回答或任务完成。空白值以「—」表示。", "",
+    "| 计划 | 延迟样本 | p50 | p95 | 最大 |", "| --- | ---: | ---: | ---: | ---: |",
+    ...summary.timerResults.map(t => "| " + [label(t.action), t.latencyMs.count, humanMs(t.latencyMs.p50), humanMs(t.latencyMs.p95), humanMs(t.latencyMs.max)].join(" | ") + " |"),
+    "", "| 轮次 | 类型 | 派单耗时 | 任务耗时 | 端到端 |", "| ---: | --- | ---: | ---: | ---: |",
+    ...summary.turnTimings.map(t => "| " + [t.turn, t.direct ? "直接回答" : "自动派单", humanMs(t.dispatchMs), humanMs(t.taskMs), humanMs(t.endToEndMs)].join(" | ") + " |"),
+    "", ...summary.issues.map(issue => "- " + issue), "",
+    "数字匹配只验证关键结果，报告的完整性和解释质量需要另行审阅。", "",
+  ].join("\n");
 }
 
 async function run() {
@@ -195,15 +252,7 @@ async function run() {
       now - state.lastMs > 90_000) summary.issues.push("耐久采样异常");
   summary.status = final ? (summary.issues.length ? "failed" : "passed") : "running";
   appendFileSync(join(dir, "workload.ndjson"), JSON.stringify(summary) + "\n", { mode: 0o600, flush: true });
-  const report = [
-    "# Timo 72 小时功能验收 · " + (final ? (summary.issues.length ? "未通过" : "通过") : "进行中"), "",
-    "最近检查 " + summary.at + "，请结合 [持续运行采样](report.md) 和监督进程退出记录一起核对。", "",
-    "直接回答且未建任务 " + summary.direct.length + " / 3 轮。自动派单、完成且应收合计正确 " + summary.reviews.length + " / 3 轮。", "",
-    "| 类型 | 应触发 | 实际触发 | 发送成功 | 主聊天可见 | 时限内待投递 |", "| --- | ---: | ---: | ---: | ---: | ---: |",
-    ...summary.timerResults.map(t => "| " + [t.action, t.expected, t.runs, t.sent, t.visible, t.pending].join(" | ") + " |"),
-    "", ...summary.issues.map(issue => "- " + issue), "",
-    "数字匹配只验证关键结果，报告的完整性和解释质量需要另行审阅。", "",
-  ].join("\n");
+  const report = renderReport(summary, final);
   writeFileSync(join(dir, "acceptance.tmp"), report, { mode: 0o600 });
   renameSync(join(dir, "acceptance.tmp"), join(dir, "acceptance.md"));
   if (final && summary.issues.length) process.exitCode = 1;

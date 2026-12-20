@@ -368,6 +368,181 @@ test("assistant delivery pending 25 minutes after firing is valid until its 30-m
   assert.ok(evaluate(due).issues.length > 0);
 });
 
+const latencyOf = (result: { timerResults: Array<{ action: string; latencyMs: unknown }> }, action: string) =>
+  result.timerResults.find(t => t.action === action)!.latencyMs;
+const turnsOf = (result: { turnTimings: Array<{ turn: number }> }) => result.turnTimings.map(t => t.turn);
+
+test("latency percentiles use nearest rank, and unsent or empty plans stay null", async () => {
+  const { latencyStats } = await import(pathToFileURL(resolve("scripts/soak-workload.mjs")).href);
+  assert.deepEqual(latencyStats([]), { count: 0, p50: null, p95: null, max: null });
+  assert.deepEqual(latencyStats([42]), { count: 1, p50: 42, p95: 42, max: 42 });
+  assert.deepEqual(latencyStats([300, 100, 200]), { count: 3, p50: 200, p95: 300, max: 300 });
+  // 144 reversed samples: p50 takes the 72nd, p95 the ceil(0.95 * 144) = 137th sorted value.
+  assert.deepEqual(latencyStats(Array.from({ length: 144 }, (_, i) => 144 - i)),
+    { count: 144, p50: 72, p95: 137, max: 144 });
+
+  const { sample, evaluate } = await acceptanceFixture(30, true);
+  const pending = evaluate(sample);
+  // The still-pending calculation has no sent receipt; nulls must not pretend 0.
+  assert.deepEqual(latencyOf(pending, "assistant"), { count: 0, p50: null, p95: null, max: null });
+  assert.deepEqual(latencyOf(pending, "reminder"), { count: 1, p50: 6000, p95: 6000, max: 6000 });
+  const { sample: early } = await acceptanceFixture(3);
+  const none = evaluate(early);
+  assert.deepEqual(none.issues, []);
+  assert.deepEqual(none.timerResults.map((t: { latencyMs: unknown }) => t.latencyMs),
+    [{ count: 0, p50: null, p95: null, max: null }, { count: 0, p50: null, p95: null, max: null }]);
+});
+
+test("timer latency skips unpaired or invalid samples and keeps failing ones at real latency", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  // Fixture receipts[0..143] are reminder runs 1..144 and receipts[144..152] the nine
+  // calculations, each sent 6 seconds after its due time.
+  const due = (run: number) => first + (4 + (run - 1) * 30) * minute;
+  const resend = (index: number, sentAt?: string) => {
+    const clone = structuredClone(sample);
+    const receipt = clone.receipts[index]!;
+    const message = clone.messages.find(m => m.createdAt === receipt.sentAt);
+    receipt.sentAt = sentAt as string;
+    if (message) message.createdAt = sentAt as string;
+    return clone;
+  };
+  const baseline = evaluate(sample);
+  assert.deepEqual(baseline.issues, []);
+  assert.deepEqual(latencyOf(baseline, "reminder"), { count: 144, p50: 6000, p95: 6000, max: 6000 });
+  assert.deepEqual(latencyOf(baseline, "assistant"), { count: 9, p50: 6000, p95: 6000, max: 6000 });
+
+  // A late delivery keeps its original verdict and still counts its real 120s latency.
+  const late = evaluate(resend(1, new Date(due(2) + 120_000).toISOString()));
+  assert.match(late.issues.join(","), /耐久验收 · 原文 未通过 投递时间/);
+  assert.deepEqual(latencyOf(late, "reminder"), { count: 144, p50: 6000, p95: 6000, max: 120000 });
+
+  // Negative latency, NaN and missing timestamps are excluded and still fail as before.
+  for (const sentAt of [new Date(due(2) - 6000).toISOString(), "not-a-date", undefined]) {
+    const invalid = evaluate(resend(1, sentAt));
+    assert.match(invalid.issues.join(","), /耐久验收 · 原文 未通过 投递时间/, String(sentAt));
+    assert.deepEqual(latencyOf(invalid, "reminder"), { count: 143, p50: 6000, p95: 6000, max: 6000 }, String(sentAt));
+  }
+
+  // Duplicate receipts cannot be paired with a single occurrence and are excluded.
+  const duplicate = structuredClone(sample);
+  duplicate.receipts.push({ ...duplicate.receipts[0]! });
+  const doubled = evaluate(duplicate);
+  assert.match(doubled.issues.join(","), /耐久验收 · 原文 未通过 发送回执/);
+  assert.deepEqual(latencyOf(doubled, "reminder"), { count: 143, p50: 6000, p95: 6000, max: 6000 });
+
+  // A stray sent receipt matches no occurrence: uncounted, and the original check still fails.
+  const stray = structuredClone(sample);
+  stray.receipts.push({ ...stray.receipts[0]!, outboxId: "out-timer-evt-unpaired" });
+  const unpaired = evaluate(stray);
+  assert.match(unpaired.issues.join(","), /存在未配对的定时回执或主聊天消息/);
+  assert.deepEqual(latencyOf(unpaired, "reminder"), { count: 144, p50: 6000, p95: 6000, max: 6000 });
+
+  // A body mismatch keeps its real latency; verdict and mismatch list are unchanged.
+  const changed = structuredClone(sample);
+  const receipt = changed.receipts[144]!;
+  receipt.body = "余量 86\n补充说明";
+  changed.messages.find(m => m.createdAt === receipt.sentAt)!.content = "**" + receipt.title + "**\n\n" + receipt.body;
+  const mismatched = evaluate(changed);
+  assert.deepEqual(mismatched.issues, ["耐久验收 · 核算 未通过 正文"]);
+  assert.deepEqual(mismatched.timerResults.find((t: { action: string }) => t.action === "assistant")!.bodyMismatches, [1]);
+  assert.deepEqual(latencyOf(mismatched, "assistant"), { count: 9, p50: 6000, p95: 6000, max: 6000 });
+});
+
+test("turnTimings keeps dispatch segments, direct-only end-to-end and never fabricates durations", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const result = evaluate(sample);
+  assert.deepEqual(result.issues, []);
+  const dispatch = { direct: false, dispatchMs: 60_000, taskMs: 120_000, endToEndMs: 180_000 };
+  const direct = { direct: true, dispatchMs: null, taskMs: null, endToEndMs: 180_000 };
+  assert.deepEqual(result.turnTimings, [
+    { turn: 1, ...dispatch }, { turn: 2, ...direct }, { turn: 3, ...dispatch },
+    { turn: 4, ...direct }, { turn: 5, ...dispatch }, { turn: 6, ...direct },
+  ]);
+
+  // Timeliness is independent of correctness: a wrong total fails the round but keeps its durations.
+  sample.tasks[0]!.result.assistantText = "应收合计 999";
+  const wrong = evaluate(sample);
+  assert.ok(wrong.issues.length > 0);
+  assert.deepEqual(wrong.turnTimings, result.turnTimings);
+  sample.tasks[0]!.result.assistantText = "应收合计 1789";
+  assert.deepEqual(evaluate(sample).issues, []);
+
+  // Unfinished rounds never get fabricated durations: the whole turn is skipped.
+  sample.tasks[2]!.status = "running";
+  const running = evaluate(sample);
+  assert.ok(running.issues.length > 0);
+  assert.deepEqual(turnsOf(running), [1, 2, 3, 4, 6]);
+  sample.tasks[2]!.status = "completed";
+
+  const noAnswer = structuredClone(sample);
+  noAnswer.messages = noAnswer.messages.filter(m => !(m.executorId === "qwen-code" && m.content === "76"));
+  assert.ok(evaluate(noAnswer).issues.length > 0);
+  assert.deepEqual(turnsOf(evaluate(noAnswer)), [1, 3, 4, 5, 6]);
+
+  const noTask = structuredClone(sample);
+  noTask.tasks = noTask.tasks.filter((t: { taskId: string }) => t.taskId !== "0");
+  assert.ok(evaluate(noTask).issues.length > 0);
+  assert.deepEqual(turnsOf(evaluate(noTask)), [2, 3, 4, 5, 6]);
+
+  // A completed round with a missing timestamp keeps its entry and marks null, never 0.
+  const answer = sample.messages.filter(m => m.executorId === "qwen-code")[1]!;
+  const updatedAt = answer.updatedAt;
+  answer.updatedAt = undefined;
+  const missing = evaluate(sample);
+  assert.ok(missing.issues.length > 0);
+  assert.deepEqual(missing.turnTimings.find((t: { turn: number }) => t.turn === 2),
+    { turn: 2, direct: true, dispatchMs: null, taskMs: null, endToEndMs: null });
+  answer.updatedAt = updatedAt;
+  assert.deepEqual(evaluate(sample).issues, []);
+
+  // Rounds that never started do not appear.
+  const { sample: early } = await acceptanceFixture(3);
+  assert.deepEqual(evaluate(early).turnTimings, [{ turn: 1, ...dispatch }]);
+});
+
+test("latency rejects ambiguous links and impossible timestamps without hiding wrong answers", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const check = (edit: (copy: typeof sample) => void, missing: number[]) => {
+    const copy = structuredClone(sample);
+    edit(copy);
+    assert.deepEqual(turnsOf(evaluate(copy)), [1, 2, 3, 4, 5, 6].filter(i => !missing.includes(i)));
+  };
+  const answers = sample.messages.flatMap((m, i) => m.executorId ? [i] : []);
+  const firstAnswer = answers[0]!, secondAnswer = answers[1]!;
+  const card = sample.messages.findIndex(m => m.role === "task_card");
+  check(c => { c.messages.splice(firstAnswer, 1); }, [1]);
+  check(c => { c.messages.splice(secondAnswer, 0, c.messages[secondAnswer]!); }, [2]);
+  check(c => { c.messages[secondAnswer]!.sessionId = "other"; }, [2]);
+  check(c => { c.messages.splice(card, 0, c.messages[card]!); }, [1]);
+  check(c => { c.tasks.push(c.tasks[0]!); }, [1]);
+  check(c => { c.messages.filter(m => m.role === "task_card")[1]!.taskId = "0"; }, [1, 3]);
+  const inverted = structuredClone(sample);
+  inverted.messages[secondAnswer]!.createdAt = new Date(first + 724 * minute).toISOString();
+  assert.equal(evaluate(inverted).turnTimings[1].endToEndMs, null);
+  const beforeTrigger = structuredClone(sample);
+  beforeTrigger.events[0]!.payload.firedAt = new Date(first + 4 * minute + 7000).toISOString();
+  const repeated = structuredClone(sample);
+  repeated.events.push(repeated.events[0]!);
+  for (const input of [beforeTrigger, repeated]) {
+    const result = evaluate(input);
+    assert.ok(result.issues.length);
+    assert.deepEqual(latencyOf(result, "reminder"), { count: 143, p50: 6000, p95: 6000, max: 6000 });
+  }
+});
+
+test("the acceptance report renders timeliness in human-readable ms/s with nulls as dashes", async () => {
+  const { renderReport } = await import(pathToFileURL(resolve("scripts/soak-workload.mjs")).href);
+  const { sample, evaluate } = await acceptanceFixture();
+  const report = renderReport(evaluate(sample), true);
+  assert.match(report, /## 时效/);
+  assert.match(report, /\| 计划 \| 延迟样本 \| p50 \| p95 \| 最大 \|\n\| --- \| ---: \| ---: \| ---: \| ---: \|\n\| 原文提醒 \| 144 \| 6\.0 s \| 6\.0 s \| 6\.0 s \|\n\| 定时核算 \| 9 \| 6\.0 s \| 6\.0 s \| 6\.0 s \|/);
+  assert.match(report, /\| 1 \| 自动派单 \| 60\.0 s \| 120\.0 s \| 180\.0 s \|/);
+  assert.match(report, /\| 2 \| 直接回答 \| — \| — \| 180\.0 s \|/);
+  const { sample: pending } = await acceptanceFixture(30, true);
+  const early = renderReport(evaluate(pending), false);
+  assert.match(early, /\| 定时核算 \| 0 \| — \| — \| — \|/);
+});
+
 test("legacy in-window observations remain visible without masking late delivery, failed checks or missing slots", async () => {
   const { checkWorkloads } = await import(pathToFileURL(resolve("scripts/soak-inspect.mjs")).href);
   const rows = Array.from({ length: 145 }, (_, index) => ({
@@ -420,13 +595,22 @@ test("independent inspection replays committed samples and sees failures after r
   writeFileSync(join(root, "versions.json"), JSON.stringify({ url }));
   save("checkpoint.json", state);
   save("supervisor.json", { starts: 1, lastSlot: 0 });
-  save("workload.ndjson", { at: new Date(sample.at).toISOString(), status: "running", issues: [] });
+  save("workload.ndjson", {
+    at: new Date(sample.at).toISOString(), status: "running", issues: [],
+    timerResults: [{ action: "reminder", latencyMs: { count: 99, note: "synthetic-test-only" } }],
+    turnTimings: [{ turn: 1, endToEndMs: 9000, note: "synthetic-test-only" }],
+  });
   writeFileSync(join(results, "samples.ndjson"), log + '{"uncommitted"');
   const cmd = [resolve("scripts/soak-inspect.mjs"), root];
   const changes = () => db.prepare("PRAGMA data_version").get();
   const before = changes();
   const inspected = await invoke(process.execPath, cmd);
-  assert.equal(JSON.parse(inspected.stdout).status, "running");
+  const replayed = JSON.parse(inspected.stdout);
+  assert.equal(replayed.status, "running");
+  // Recompute from the committed evidence, never echo arbitrary workload fields.
+  assert.deepEqual(replayed.timerResults.map((t: { latencyMs: unknown }) => t.latencyMs),
+    [{ count: 0, p50: null, p95: null, max: null }, { count: 0, p50: null, p95: null, max: null }]);
+  assert.deepEqual(replayed.turnTimings, []);
   assert.doesNotMatch(inspected.stdout, /synthetic-test-only/);
   assert.deepEqual(changes(), before);
   assert.equal(readFileSync(join(results, "samples.ndjson"), "utf8"), log + '{"uncommitted"');
