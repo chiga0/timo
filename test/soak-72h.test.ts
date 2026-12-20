@@ -302,6 +302,28 @@ test("review totals must be affirmative and positive, including currency and Mar
   }
 });
 
+test("the receivable total can be an explicit verified sum, never an operand or the collected amount", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const result = sample.tasks[1]!.result;
+  for (const text of [
+    "- 应收合计 = 1067.00 + 724.00 = **1791.00**\n- 实收合计 = 1060 + 730 = **1790.00**",
+    "总应收：1,067＋724＝1,791 元。",
+  ]) {
+    result.assistantText = text;
+    assert.deepEqual(evaluate(sample).issues, [], text);
+  }
+  for (const text of [
+    "应收合计 = 1066 + 724 = 1791", "应收合计 = 1791.00 + 1 = 1792", "应收合计 = 1791 - 1 = 1790",
+    "应收合计 = 0 + 1791 = 1791", "应收合计 = 1067.5 + 723.5 = 1791",
+    "应收合计 = 1067 + 724 = 1791.00 - 1", "应收合计 = 1067 + 724 = 1791.01",
+    "应收合计 = 1067 + 724 = 1791%", "排除错误应收合计 = 1067 + 724 = 1791",
+    "实收合计 = 1067 + 724 = 1791", "实收合计 1791", "应收合计 = 1067 +\n724 = 1791",
+  ]) {
+    result.assistantText = text;
+    assert.deepEqual(evaluate(sample).reviews, [1, 5], text);
+  }
+});
+
 test("timer acceptance rejects altered reminders and incorrect answers even if chat mirrors the outbox", async () => {
   const { sample, evaluate } = await acceptanceFixture();
   for (const [index, body] of [[0, "改写：验收提醒 R72"], [144, "余量 -86"], [144, "余量 86.5"], [144, "余量 186"]] as const) {

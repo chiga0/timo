@@ -103,9 +103,15 @@ function checkDeliveries(spec, sample, issues) {
 // This probe checks the stated total only. A full reconciliation still needs review.
 function hasTotal(text, expected) {
   const normalized = String(text ?? "").replace(/[*_\x60]/gu, "").replace(/(\d)[,，](?=\d{3}\b)/gu, "$1");
-  const total = new RegExp("(?:应收(?:款|金额)?(?:总额|总计|合计)?|总计|合计|总应收)(?:金额)?[\\s|:：=为是共计约￥¥]*" +
-    expected + "(?:\\.0+)?(?![0-9%％]|[.][0-9])", "gu");
+  // Only the two positive whole-yuan terms in this workload are supported.
+  // A total must end the field. The first operand alone is never evidence.
+  const label = /(应收(?:款|金额)?(?:总额|总计|合计)?|总应收|(?<![\p{L}\p{N}])(?:总计|合计))(?:金额)?[ \t|:：=＝为是共计约￥¥]*/u;
+  const sum = /(?:([1-9]\d*)(?:\.0+)?[ \t]*[+＋][ \t]*([1-9]\d*)(?:\.0+)?[ \t]*[=＝][ \t]*)?/u;
+  const value = /(\d+)(?:\.0+)?[ \t]*元?[ \t]*(?=$|[，,。；;、|（）()])/u;
+  const total = new RegExp(label.source + sum.source + value.source, "gmu");
   for (const match of normalized.matchAll(total)) {
+    const [, field, a, b, amount] = match;
+    if (amount !== expected || (a && (!field.includes("应收") || Number(a) + Number(b) !== Number(amount)))) continue;
     const prefix = normalized.slice(0, match.index).split(/[，。；、\n]/u).at(-1);
     if (!/排除|错误|误算|不应|并非|不是|误写|否定/u.test(prefix)) return true;
   }
