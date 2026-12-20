@@ -73,6 +73,10 @@ test("review dependencies release once across restart, carry findings, and yield
   await runner.runOnce();
   await runner.runOnce();
   assert.equal(h.calls.length, 3);
+  for (const call of h.calls) {
+    assert.match(call.prompt, /片段缺少上下文时标为待核实/);
+    assert.match(call.prompt, /timo_ask_coordinator.*不能通过澄清索取授权/);
+  }
   for (const c of children.slice(0, 2)) assert.ok(h.calls[2]?.prompt.includes("发现待修复问题 " + c.taskId));
   const result = h.store.get(parent.taskId)!;
   assert.equal(result.status, "completed");

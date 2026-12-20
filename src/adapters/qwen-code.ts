@@ -192,6 +192,9 @@ export class QwenCodeAdapter implements ExecutionAdapter {
         "run_shell_command", "write_file", "edit", "exit_plan_mode", "notebook_edit", "agent", "create_sub_session",
         "cron_create", "cron_delete", "cron_list", "enter_worktree", "exit_worktree", "record_artifact", "send_message",
         "task_stop", "todo_write", "update_goal", "loop_wakeup", "skill", "tool_search",
+        // Direct stream-json has no interactive approval handler. The Timo gateway
+        // provides tools, not MCP resources. A resource read can wait indefinitely.
+        "read_mcp_resource", "ask_user_question",
         "computer_use__click", "computer_use__double_click", "computer_use__right_click", "computer_use__drag",
         "computer_use__press_key", "computer_use__hotkey", "computer_use__type_text", "computer_use__set_value",
         "computer_use__launch_app", "computer_use__kill_app", "computer_use__start_session", "computer_use__replay_trajectory",

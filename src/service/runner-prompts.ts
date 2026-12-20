@@ -74,7 +74,10 @@ export function buildNativeAdapterPrompt(deps: {
         settingsBlock,
         skillBlock,
         memoryBlock,
-        store.getEvidence(taskId, "coordinatedReview") ? "Use timo_ask_coordinator for the shared brief and prior answers when available. Only if a human choice is essential, call with needsDecision:true and stop the turn when waiting. Never request authorization through a clarification." : "",
+        store.getEvidence(taskId, "coordinatedReview") ? [
+          "先核对本轮目标、材料和上游意见的原始依据。片段缺少上下文时标为待核实，多人引用同一片段不能证明未展示的逻辑不存在。",
+          "仅在需要补充共享简报或先前答复时使用可用的 timo_ask_coordinator。它不提供文件读取。必须由用户选择时才传 needsDecision:true 并在等待时停止，不能通过澄清索取授权。",
+        ].join("\n") : "",
         store.getEvidence(taskId, "reviewAnswers") ? `Clarifications (not authorization): ${JSON.stringify(store.getEvidence(taskId, "reviewAnswers"))}` : "",
         `Read-only Analysis Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
         `Goal: ${view.brief.goal}`,

@@ -118,6 +118,12 @@ test("native review runs opt into read-only CLI policies without changing delive
         assert.match(review, /--approval-mode\nplan/);
         assert.ok(review.includes("--include-directories\n" + source));
         assert.match(review, /--exclude-tools\nrun_shell_command/);
+        // Direct stream-json has no interactive permission dispatcher for these tools.
+        for (const tool of ["read_mcp_resource", "ask_user_question"]) {
+          assert.ok(review.split("\n").includes(tool));
+          assert.ok(!delivery.split("\n").includes(tool));
+        }
+        assert.doesNotMatch(review, /^read_file$/m);
         assert.match(delivery, /--approval-mode\nyolo/);
         break;
       case "pi":
