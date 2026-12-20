@@ -180,6 +180,8 @@ describe("Timo Unified Skills, Main Chat Context Engine & Chief-of-Staff MCP", (
         assert.match(req.prompt, /用户的本地个人助理/);
         assert.match(req.prompt, /配置了连接或 Skill 不代表已经授权/);
         assert.match(req.prompt, /timo_delegate_task/, "Chief-of-Staff MCP guidance MUST be injected");
+        assert.match(req.prompt, /原样保留用户指定的输出格式和工具限制/);
+        assert.match(req.prompt, /下次时间及时区.*不列内部参数/);
         assert.ok(req.mcpGatewayUrl && req.mcpGatewayUrl.includes("/mcp/chief/"), "Chief MCP URL MUST be mounted");
 
         // Once the turn finishes, the short-lived Chief MCP nonce MUST be revoked!

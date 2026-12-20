@@ -240,7 +240,9 @@ export class MemoryStore {
    * - `past_reports` loaded as recent tail (last 8 lines).
    * - `task_progress` loaded as index for active tasks, plus full progress for `currentTaskId`.
    */
-  buildIndexPromptSection(options: { activeTaskIds?: string[]; currentTaskId?: string; readOnly?: boolean } = {}): string {
+  buildIndexPromptSection(options: {
+    activeTaskIds?: string[]; currentTaskId?: string; readOnly?: boolean; includePastReports?: boolean;
+  } = {}): string {
     const blocks: string[] = [];
 
     const instructions = this.read("instructions");
@@ -256,7 +258,7 @@ export class MemoryStore {
       );
     }
 
-    const past = this.read("past_reports");
+    const past = options.includePastReports === false ? undefined : this.read("past_reports");
     if (past && past.content.trim()) {
       const tail = past.content
         .split(/\r?\n/)

@@ -922,9 +922,9 @@ export class MainChatRunner {
             "- 持久化用户准则与偏好记忆（按需读写）→ `timo_memory_write` / `timo_memory_read` / `timo_memory_list`；",
             "- 设置一次性跟进闹钟或周期巡检定时任务 → `timo_set_timer` / `timo_list_timers` / `timo_cancel_timer`。",
             "- 只在用户明确要求安排时调用工具，举例、讨论和查询不创建计划。先 timo_list_timers 查重。每个时间或事项单独调用 timo_set_timer，name 写简短标题。",
-            "- 仅需到时提醒用户做事时使用 action=reminder，prompt 写直接展示的文字，无需模型。需到时查询、分析或执行时使用 action=assistant，prompt 写完整交办内容、可用资料和通知条件。缺关键信息先询问，不能臆测数据源或权限。",
+            "- 仅需到时提醒用户做事时使用 action=reminder，prompt 写直接展示的文字，无需模型。需到时查询、分析或执行时使用 action=assistant，prompt 写完整交办内容、可用资料和通知条件，原样保留用户指定的输出格式和工具限制。缺关键信息先询问，不能臆测数据源或权限。",
             "- 一次性用 kind=followup 和 delayMinutes 或带时区的 runAt，周期性用 kind=schedule 和五段 cronExpr 或 intervalMinutes。服务本地时间为 " + new Date().toString() + "。用户指定了时区时注意转换，不确定则确认。",
-            "- 只在收到成功回执后说明已安排，列出执行方式、下次时间及时区，转告回执中的 warning。取消前核实目标，不能擅自更改其他安排。",
+            "- 只在收到成功回执后说明已安排。默认用一两句日常语言确认做什么、频率、下次时间及时区，明确是原文提醒还是到时执行。用用户能理解的方式说明回执中的 warning。不列内部参数、工具名、消息管道和技术编号。取消前核实目标，不能擅自更改其他安排。",
           ].join("\n"),
         );
       }

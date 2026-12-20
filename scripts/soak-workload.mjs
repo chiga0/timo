@@ -30,6 +30,7 @@ function checkDeliveries(spec, sample, issues) {
   const timer = matches[0];
   const runs = timer?.runCount ?? 0;
   let sent = 0, visible = 0, pending = 0;
+  const bodyMismatches = [];
   const invalid = new Set();
   if (matches.length !== 1 || !sessionId || !timer?.timerId || timer.sessionId !== sessionId ||
       runs > expected || timer.enabled === false || timer.lastSkippedAt) invalid.add("计划");
@@ -66,7 +67,10 @@ function checkDeliveries(spec, sample, issues) {
     if (!Number.isFinite(time) || time < Date.parse(event.payload.firedAt) || time > deadline) invalid.add("投递时间");
     const correct = action === "reminder" ? receipt.body === prompt
       : /^余量\s*[：:]?\s*86\s*件?[。.]?$/u.test(String(receipt.body).replaceAll("**", "").trim());
-    if (!correct) invalid.add("正文");
+    if (!correct) {
+      bodyMismatches.push(index);
+      invalid.add("正文");
+    }
     const content = "**" + receipt.title + "**\n\n" + receipt.body;
     const chatRows = messages.filter(m => m.role === "assistant" && !m.executorId && m.sessionId === sessionId &&
       m.status === "done" && m.createdAt === receipt.sentAt && m.content === content);
@@ -74,7 +78,7 @@ function checkDeliveries(spec, sample, issues) {
     else invalid.add("主聊天投递");
   }
   if (invalid.size) issues.push(name + " 未通过 " + [...invalid].join("、"));
-  return { action, expected, runs, sent, visible, pending };
+  return { action, expected, runs, sent, visible, pending, bodyMismatches };
 }
 
 // This probe checks the stated total only. A full reconciliation still needs review.

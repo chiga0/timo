@@ -313,6 +313,22 @@ test("timer acceptance rejects altered reminders and incorrect answers even if c
   }
 });
 
+test("a correct balance with extra commentary fails and reports only the offending run numbers", async () => {
+  const { sample, evaluate } = await acceptanceFixture();
+  const mismatches = (result: { timerResults: Array<{ action: string; bodyMismatches: number[] }> }) =>
+    Object.fromEntries(result.timerResults.map(t => [t.action, t.bodyMismatches]));
+  assert.deepEqual(mismatches(evaluate(sample)), { reminder: [], assistant: [] });
+  for (const run of [2, 5]) {
+    const receipt = sample.receipts.find(r => r.outboxId === "out-timer-evt-timer-a-" + run)!;
+    receipt.body = "余量 86\n这是第 99 次核算。";
+    sample.messages.find(m => m.createdAt === receipt.sentAt)!.content = "**" + receipt.title + "**\n\n" + receipt.body;
+    const result = evaluate(sample);
+    assert.deepEqual(result.issues, ["耐久验收 · 核算 未通过 正文"]);
+    assert.deepEqual(mismatches(result), { reminder: [], assistant: run === 2 ? [2] : [2, 5] });
+    assert.doesNotMatch(JSON.stringify(result), /第 99 次核算/);
+  }
+});
+
 test("each occurrence must have its own event, matching receipt and one visible message in the requested session", async () => {
   const { sample, evaluate } = await acceptanceFixture();
   const { messages, receipts, events } = sample;

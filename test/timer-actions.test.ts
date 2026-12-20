@@ -11,6 +11,7 @@ import { TimerStore } from "../src/always-on/timers.js";
 import { defaultConfig } from "../src/config.js";
 import { registerChiefTools } from "../src/gateway/chief-tools.js";
 import { CapabilityMcpGateway } from "../src/gateway/mcp-gateway.js";
+import { MemoryStore } from "../src/memory/store.js";
 import { TaskService } from "../src/service/task-service.js";
 import { migrate } from "../src/store/migrations.js";
 import { SettingsStore } from "../src/settings.js";
@@ -62,17 +63,18 @@ function fixture() {
   const timers = new TimerStore(db);
   const eventInbox = new EventInboxStore(db);
   const settingsStore = new SettingsStore(home);
-  const messageOutbox = new MessageOutboxStore(db, { settingsStore });
+  const memoryStore = new MemoryStore(home, db);
+  const messageOutbox = new MessageOutboxStore(db, { settingsStore, memoryStore });
   const chatBus = new ChatStreamBus();
-  const outboxDispatcher = new MessageOutboxDispatcher({ chatStore, chatBus, outboxStore: messageOutbox });
+  const outboxDispatcher = new MessageOutboxDispatcher({ chatStore, chatBus, outboxStore: messageOutbox, memoryStore });
   const executors = new ExecutorRegistry();
   const gateway = new CapabilityMcpGateway({ service });
-  registerChiefTools(gateway, { service, timerStore: timers, messageOutbox, settingsStore, chatStore, chatBus });
+  registerChiefTools(gateway, { service, timerStore: timers, messageOutbox, settingsStore, memoryStore, chatStore, chatBus });
   const runner = new ProactiveEventRunner({
-    home, service, eventInbox, executors, settingsStore, messageOutbox, outboxDispatcher, chatStore, mcpGateway: gateway,
+    home, service, eventInbox, executors, settingsStore, memoryStore, messageOutbox, outboxDispatcher, chatStore, mcpGateway: gateway,
   });
   const fire = (id: string) => eventInbox.get(timers.fireTimer(id, eventInbox, new Date(), { force: true })!.eventId)!;
-  return { db, service, chatStore, timers, eventInbox, messageOutbox, settingsStore, outboxDispatcher, executors, gateway, runner, fire,
+  return { db, service, chatStore, timers, eventInbox, messageOutbox, settingsStore, memoryStore, outboxDispatcher, executors, gateway, runner, fire,
     async close() {
       await gateway.close();
       service.close();
@@ -127,6 +129,77 @@ test("the chief schedules plain reminders without an executor and uses the assis
     assert.equal(count, 1);
     assert.deepEqual(app.chatStore.list().map(m => m.content), ["**提醒**\n\n带好证件", "**检查**\n\n已核对"]);
     assert.equal(app.messageOutbox.get("out-timer-" + work.eventId)?.category, "timer_report");
+  } finally { await app.close(); }
+});
+
+test("repeated assignments keep user constraints without mixing delivery history or unrelated task text", async () => {
+  const app = fixture();
+  try {
+    await app.gateway.start();
+    app.memoryStore.write({ category: "instructions", title: "偏好", content: "使用本地时间" });
+    app.memoryStore.appendPastReport({ summary: "上一份报告的内部摘要" });
+    app.service.createTask({ kind: "review", requestId: "other", requestText: "无关工作进展" });
+    const prompt = "仅输出编号的小写形式。\n编号为 VX-419。不要使用工具。";
+    const timer = app.timers.create({ kind: "schedule", name: "样本周期", action: "assistant",
+      executorId: "fixture", intervalMs: 60_000, prompt });
+    const prompts: string[] = [];
+    app.executors.register({
+      id: "fixture",
+      async probe() { return { id: "fixture", kind: "cli", available: true, capabilities: {} }; },
+      async spawn(req, emit) {
+        prompts.push(req.prompt);
+        emit({ seq: 1, runId: req.runId, taskId: req.taskId, at: Date.now(), type: "text_delta", summary: "过程说明" });
+        return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "vx-419" };
+      },
+      async resume() { throw new Error("unexpected resume"); },
+      async steer() { return { accepted: false }; },
+      async interrupt() { return { interrupted: true }; },
+    });
+    for (let i = 1; i <= 2; i++) {
+      const event = app.fire(timer.timerId);
+      assert.equal(app.timers.get(timer.timerId)?.runCount, i);
+      await app.runner.handleBatch([event]);
+      await app.runner.handleBatch([event]);
+      assert.equal(app.messageOutbox.get("out-timer-" + event.eventId)?.body, "vx-419");
+      // History deduplicates identical summaries. Each occurrence still owns its own receipt.
+      assert.equal(app.memoryStore.read("past_reports")!.content.match(/vx-419/g)?.length, 1);
+      assert.equal(app.messageOutbox.list().filter(r => r.status === "sent").length, i);
+    }
+    assert.equal(prompts.length, 2);
+    for (const text of prompts) {
+      assert.ok(text.endsWith(prompt));
+      assert.match(text, /使用本地时间/);
+      assert.doesNotMatch(text, /样本周期|上一份报告的内部摘要|无关工作进展|runCount|timerId|avoid repeating|vx-419/);
+    }
+    assert.match(app.memoryStore.buildIndexPromptSection(), /上一份报告的内部摘要/);
+    assert.deepEqual(app.chatStore.list().map(m => m.content), Array(2).fill("**定时跟进：样本周期**\n\nvx-419"));
+  } finally { await app.close(); }
+});
+
+test("a final NO_OP suppresses commentary and a stream-only result still reaches the chat", async () => {
+  const app = fixture();
+  try {
+    await app.gateway.start();
+    let calls = 0;
+    app.executors.register({
+      id: "fixture",
+      async probe() { return { id: "fixture", kind: "cli", available: true, capabilities: {} }; },
+      async spawn(req, emit) {
+        const silent = calls++ === 0;
+        emit({ seq: 1, runId: req.runId, taskId: req.taskId, at: Date.now(), type: "text_delta",
+          summary: silent ? "正在检查" : "已有变化" });
+        return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: silent ? "[NO_OP]" : "" };
+      },
+      async resume() { throw new Error("unexpected resume"); },
+      async steer() { return { accepted: false }; },
+      async interrupt() { return { interrupted: true }; },
+    });
+    const timer = app.timers.create({ kind: "schedule", name: "条件", action: "assistant",
+      executorId: "fixture", intervalMs: 60_000, prompt: "仅在变化时通知" });
+    assert.equal((await app.runner.handleBatch([app.fire(timer.timerId)])).outcome, "stay_quiet");
+    assert.equal(app.messageOutbox.list().length, 0);
+    await app.runner.handleBatch([app.fire(timer.timerId)]);
+    assert.deepEqual(app.messageOutbox.list().map(r => r.body), ["已有变化"]);
   } finally { await app.close(); }
 });
 
