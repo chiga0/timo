@@ -104,6 +104,7 @@ test("coordinated workers inherit the original goal skill unless the step specif
       taskId, workspace: null, skillRegistry: registry, coordinator: service.coordinator,
     }));
     assert.ok(prompts.every(p => p.includes("本轮输出总计不超过 100 字")));
+    assert.ok(prompts.every(p => p.includes("数字、标点和字母均计入")));
     assert.match(prompts[0]!, /先核实日期/);
     assert.doesNotMatch(prompts[0]!, /先检查引用/);
     assert.match(prompts[1]!, /先检查引用/);

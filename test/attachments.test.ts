@@ -409,6 +409,8 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
         const detail = service.getTask(created.taskId);
         assert.equal(detail.status, "completed");
         assert.ok(capturedPrompt.includes("ask_user_question"), "review prompt must explicitly forbid ask_user_question");
+        assert.match(capturedPrompt, /材料内部一致.*不能证明数据完整/);
+        assert.match(capturedPrompt, /反查每个解释/);
         assert.ok(capturedTmpDir.length > 0, "review worker must receive isolated TMPDIR");
         assert.ok(capturedPrompt.includes(capturedTmpDir), "review prompt must point worker to $TMPDIR");
         assert.equal(existsSync(createdScratchFile), false, "scratch files inside $TMPDIR must be auto-cleaned");

@@ -72,6 +72,7 @@ async function setup(t: TestContext, chief = "pi") {
     await done;
     assert.equal(chatStore.get(sent.assistantMessage.messageId)?.status, "done");
     assert.ok(prompt.includes(text), "the chief receives the user's message");
+    assert.match(prompt, /requestText 直接沿用本轮用户要求.*原样保留字数.*不添加例外/);
     assert.equal(calls.length, actions.length);
     return [...calls];
   }
