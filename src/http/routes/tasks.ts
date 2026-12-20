@@ -28,8 +28,8 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
     const rawArchived = context.query.get("archived");
     const archived = rawArchived === "all" || rawArchived === "only" || rawArchived === "exclude" ? rawArchived : "exclude";
     const tasks = deps.service.listTasks(limit, status, { archived }).map((t) => {
-      const live = deps.runStreams?.latestProgress(t.taskId);
-      return live ? { ...t, liveSummary: live.summary, liveType: live.type, liveAt: live.at } : t;
+      const live = t.status === "running" ? deps.runStreams?.latestProgress(t.taskId) : undefined;
+      return live ? { ...t, activity: live.activity, liveSummary: live.summary, liveType: live.type, liveAt: live.at } : t;
     });
     return { body: { tasks } };
   });

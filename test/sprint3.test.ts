@@ -176,6 +176,40 @@ function setupHarness(adapter: ExecutionAdapter, extraAdapters: ExecutionAdapter
   };
 }
 
+test("chat progress only exposes safe transitions while local run detail retains its events", t => {
+  const home = mkdtempSync(join(tmpdir(), "timo-progress-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const streams = new RunStreamStore(home);
+  const frames: Array<{ activity: string }> = [];
+  const off = streams.subscribeProgress(frame => frames.push(frame));
+  let seq = 0;
+  const add = (type: RunStreamEvent["type"], summary: string, runId = "r1", at = seq + 1) =>
+    streams.append({ seq: ++seq, at, taskId: "t", runId, type, summary, data: { path: "private-file" } });
+  add("status", "private-start");
+  add("tool_call", "read_file(private-watchdog.ts)");
+  add("tool_result", "private-output");
+  add("tool_call", "grep_search(private-handoff)");
+  for (let i = 0; i < 50; i++) add("thinking", "private-fragment");
+  assert.equal(streams.latestProgress("t")?.activity, "reading");
+  add("tool_call", "edit(private-file)");
+  add("patch", "private-file");
+  add("text_delta", "private-prose");
+  add("tool_call", "bash(private-command)");
+  add("tool_call", "read_file_extension(private-file)");
+  add("error", "private-error");
+  add("status", "已生成结论正文，等待执行器收尾…");
+  add("status", "private-retry", "r2");
+  add("patch", "private-old", "r1", 1);
+  assert.deepEqual(frames.map(frame => frame.activity),
+    ["working", "reading", "editing", "command", "working", "error", "settling", "working"]);
+  assert.equal(streams.latestProgress("t")?.runId, "r2");
+  assert.doesNotMatch(JSON.stringify([frames, streams.latestProgress("t")]), /private/);
+  assert.equal(streams.read("t", "r1").length, seq - 1);
+  off();
+  streams.removeTask("t");
+  assert.equal(streams.latestProgress("t"), undefined);
+});
+
 test("Step 3.2: live run stream writes NDJSON + SSE and updates watchdog without polluting task_events or inbox", async () => {
   const adapter = new ScriptedAdapter("mock-cli", async (req, emit, _call, waitSignal) => {
     emit({ type: "status", summary: "booting mock-cli" });
@@ -238,6 +272,10 @@ test("Step 3.2: live run stream writes NDJSON + SSE and updates watchdog without
     }
     const active = h.runner.activeRunFor(created.taskId);
     assert.ok(active, "expected active live run");
+    const response = await fetch(base + "/api/tasks", { headers });
+    const list = await response.json() as { tasks: { activity: string; liveSummary: string }[] };
+    assert.equal(list.tasks[0]?.activity, "editing");
+    assert.doesNotMatch(list.tasks[0]!.liveSummary, /app\.mjs/);
 
     // While running (after tool_call, patch, and steer), inbox MUST remain empty!
     assert.equal(h.service.listInbox().length, 0);

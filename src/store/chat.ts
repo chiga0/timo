@@ -1,3 +1,4 @@
+import type { LatestTaskProgress } from "../workspace/run-stream.js";
 import type { Database } from "./database.js";
 import type { ChatAttachment } from "./attachments.js";
 import { newId, toIso } from "../util.js";
@@ -427,7 +428,7 @@ export type ChatStreamFrame =
   | { event: "chat_delta"; data: { messageId: string; delta: string; content: string } }
   | { event: "chat_step"; data: { messageId: string; type: string; summary: string; at: number } }
   | { event: "chat_done"; data: ChatMessage }
-  | { event: "task_progress"; data: { taskId: string; runId: string; type: string; summary: string; at: number } };
+  | { event: "task_progress"; data: LatestTaskProgress };
 
 /** In-process fan-out bus powering real-time SSE streaming to the Main Chat UI. */
 export class ChatStreamBus {

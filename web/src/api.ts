@@ -138,7 +138,10 @@ export interface ChatPage {
   contextSummary?: ChatContextSummary;
 }
 
+export type TaskActivity = "reading" | "editing" | "command" | "working" | "settling" | "error";
+
 export interface TaskProgressFrame {
+  activity?: TaskActivity;
   taskId: string;
   runId: string;
   type: string;
@@ -188,6 +191,7 @@ export interface UnreadResults {
 }
 
 export interface TaskSummary {
+  activity?: TaskActivity;
   coordinated?: boolean;
   progress?: { current: string; completed: string; next: string; needsUser: boolean; lastActivityAt: string };
   taskId: string;

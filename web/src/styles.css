@@ -2616,6 +2616,10 @@ button {
 }
 
 .live-task-body {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
   padding: 7px 10px;
   border-radius: 7px;
   background: var(--sidebar);
@@ -2623,12 +2627,21 @@ button {
 }
 
 .live-task-line {
-  display: block;
+  min-width: 0;
   font-size: 12px;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.live-task-elapsed {
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .live-task-line.is-error {

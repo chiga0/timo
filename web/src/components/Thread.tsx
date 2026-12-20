@@ -136,12 +136,11 @@ export function Thread(props: {
           const task = taskById.get(next.taskId);
           const taskInbox = inboxByTaskId.get(next.taskId) ?? [];
           const decision = taskInbox.find((it) => it.decisionKey === "decision_required");
-          const blocked = taskInbox.find((it) => it.decisionKey === "task_blocked_final");
           badge = task ? formatTaskStatus(task.status, task.waitingReason) : "任务";
           preview =
             task?.status === "completed" && task.resultSummary?.trim()
               ? stripMarkdownPreview(task.resultSummary, 160)
-              : buildLiveLine(task, props.liveProgress[next.taskId], decision, blocked);
+              : buildLiveLine(task, props.liveProgress[next.taskId], decision);
           break;
         }
         if (next.role === "assistant") {
@@ -435,7 +434,7 @@ function InlineTaskCard(props: {
       </article>
     );
   }
-  const liveLine = buildLiveLine(task, props.live, decision, blocked);
+  const liveLine = buildLiveLine(task, props.live, decision);
   return (
     <article className="live-task-card">
       <div
@@ -487,6 +486,7 @@ function InlineTaskCard(props: {
           <span className={status === "failed" ? "live-task-line is-error" : "live-task-line"}>
             {liveLine}
           </span>
+          {isRunning && task?.createdAt && <TaskElapsed createdAt={task.createdAt} />}
         </div>
       )}
 
@@ -530,11 +530,26 @@ function InlineTaskCard(props: {
   );
 }
 
+function TaskElapsed({ createdAt }: { createdAt: string }): React.JSX.Element | null {
+  const start = Date.parse(createdAt);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!Number.isFinite(start)) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [start]);
+  const elapsed = Math.floor((now - start) / 1000);
+  if (!Number.isFinite(elapsed) || elapsed < 0) return null;
+  const hours = Math.floor(elapsed / 3600);
+  const minutes = Math.floor(elapsed / 60) % 60;
+  const clock = [minutes, elapsed % 60].map(value => String(value).padStart(2, "0")).join(":");
+  return <span className="live-task-elapsed">已用 {hours ? hours + ":" : ""}{clock}</span>;
+}
+
 function buildLiveLine(
   task: TaskSummary | undefined,
   live: TaskProgressFrame | undefined,
   decision: InboxItem | undefined,
-  _blocked: InboxItem | undefined,
 ): string {
   if (!task) return "状态待同步";
   if (decision && task.waitingReason === "needs_human_decision") {
@@ -550,17 +565,25 @@ function buildLiveLine(
     return task.progress?.current ?? "已停止";
   }
   if (task.status === "verifying") {
-    return "代码已提交，正在隔离环境中运行独立验收…";
+    return task.progress?.current ?? "正在独立验收…";
   }
-  if (task.status === "waiting") return task.progress?.current ?? formatTaskStatus(task.status, task.waitingReason);
-  const latest = live?.summary || task.liveSummary;
-  if (latest) {
-    const type = live?.type || task.liveType || "status";
-    if (latest === "已生成结论正文，等待执行器收尾…") return "代理已生成结果，正在收尾；正式结束后继续检查。";
-    if (type === "error" || /会诊|watchdog|handoff/i.test(latest)) return "发现执行异常，Timo 正在尝试恢复。";
-    if (type === "patch") return "正在修改代码，完成后会独立检查结果。";
-    return task.progress?.current ?? (task.kind === "repo_delivery" ? "正在排查问题并检查改动。" : "正在查阅资料并整理分析。");
+  if (task.status !== "running" || task.coordinated || task.progress?.needsUser) {
+    return task.progress?.current ?? formatTaskStatus(task.status, task.waitingReason);
   }
+  // A cached frame can outlive the run that produced it, for example after retry.
+  const fromStream = live && live.at > (task.liveAt ?? 0);
+  const at = fromStream ? live.at : task.liveAt;
+  if (at && at >= (Date.parse(task.updatedAt) || 0)) {
+    switch (fromStream ? live.activity : task.activity) {
+      case "reading": return "正在查阅文件或搜索资料";
+      case "editing": return "正在编辑文件";
+      case "command": return "正在运行命令";
+      case "working": return "正在处理任务";
+      case "settling": return "代理已生成结果，正在收尾";
+      case "error": return "执行器报告异常，正在跟进";
+    }
+  }
+  if (task.progress?.current) return task.progress.current;
   const repos = task.repoNames && task.repoNames.length > 0 ? `（工作区：${task.repoNames.join("、")}）` : "";
   return `正在准备执行环境${repos}…`;
 }

@@ -2,6 +2,30 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { join } from "node:path";
 import type { RunStreamEvent } from "../adapters/execution.js";
 
+const activityText = {
+  reading: "正在查阅文件或搜索资料",
+  editing: "正在编辑文件",
+  command: "正在运行命令",
+  working: "正在处理任务",
+  settling: "代理已生成结果，正在收尾",
+  error: "执行器报告异常，正在跟进",
+} as const;
+
+// Only a fixed label may leave the per-run stream. Never forward tool arguments,
+// reasoning, command output or free-form executor text to the global chat.
+function activityFor(event: RunStreamEvent): keyof typeof activityText | undefined {
+  if (event.type === "patch") return "editing";
+  if (event.type === "error") return "error";
+  if (event.type === "shell") return "command";
+  if (event.type === "status" && event.summary === "已生成结论正文，等待执行器收尾…") return "settling";
+  if (event.type !== "tool_call") return;
+  const tool = event.summary.split("(", 1)[0]!.trim().toLowerCase();
+  if (/^(read|read_file|read_many_files|list_directory|ls|grep|grep_search|glob|find|search)$/.test(tool)) return "reading";
+  if (/^(edit|write|write_file|apply_patch|replace|multiedit)$/.test(tool)) return "editing";
+  if (/^(shell|bash|run_shell_command|exec_command)$/.test(tool)) return "command";
+  return "working";
+}
+
 /**
  * Live run stream storage. Each run is an append-only NDJSON file at
  * `<home>/runs/<taskId>/<runId>.ndjson`.
@@ -14,13 +38,14 @@ export interface LatestTaskProgress {
   taskId: string;
   runId: string;
   type: RunStreamEvent["type"];
+  activity: keyof typeof activityText;
   summary: string;
   at: number;
 }
 
 export class RunStreamStore {
   private readonly listeners = new Map<string, Set<(event: RunStreamEvent) => void>>();
-  private readonly globalListeners = new Set<(event: RunStreamEvent) => void>();
+  private readonly globalListeners = new Set<(event: LatestTaskProgress) => void>();
   private readonly latestByTask = new Map<string, LatestTaskProgress>();
 
   constructor(private readonly home: string) {}
@@ -33,15 +58,6 @@ export class RunStreamStore {
     const path = this.pathFor(event.taskId, event.runId);
     mkdirSync(join(this.home, "runs", sanitize(event.taskId)), { recursive: true, mode: 0o700 });
     appendFileSync(path, `${JSON.stringify(event)}\n`, { mode: 0o600 });
-    if (event.type !== "text_delta" && event.summary.trim() !== "") {
-      this.latestByTask.set(event.taskId, {
-        taskId: event.taskId,
-        runId: event.runId,
-        type: event.type,
-        summary: event.summary,
-        at: event.at,
-      });
-    }
     const key = streamKey(event.taskId, event.runId);
     const subs = this.listeners.get(key);
     if (subs) {
@@ -53,17 +69,28 @@ export class RunStreamStore {
         }
       }
     }
+    const previous = this.latestByTask.get(event.taskId);
+    if (previous && event.at < previous.at) return;
+    const newRun = previous?.runId !== event.runId;
+    const activity = activityFor(event) ?? (newRun ? "working" : undefined);
+    if (!activity) return;
+    const progress: LatestTaskProgress = {
+      taskId: event.taskId, runId: event.runId, type: event.type, at: event.at,
+      activity, summary: activityText[activity],
+    };
+    this.latestByTask.set(event.taskId, progress);
+    if (!newRun && previous?.activity === activity) return;
     for (const listener of [...this.globalListeners]) {
       try {
-        listener(event);
+        listener(progress);
       } catch {
         // Ignore broken global subscriber.
       }
     }
   }
 
-  /** Subscribes to every live run stream event across all tasks (for compact task card updates). */
-  subscribeAll(listener: (event: RunStreamEvent) => void): () => void {
+  /** Global subscribers only receive safe task card transitions. */
+  subscribeProgress(listener: (event: LatestTaskProgress) => void): () => void {
     this.globalListeners.add(listener);
     return () => {
       this.globalListeners.delete(listener);
@@ -122,6 +149,7 @@ export class RunStreamStore {
 
   /** Removes all persisted run stream files for a deleted task. */
   removeTask(taskId: string): void {
+    this.latestByTask.delete(taskId);
     const dir = join(this.home, "runs", sanitize(taskId));
     if (existsSync(dir)) {
       rmSync(dir, { recursive: true, force: true });
