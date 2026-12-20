@@ -55,6 +55,14 @@ test("HTTP and chief MCP support deliberation through the same preset and reject
   assert.equal(response.status, 201);
   assert.deepEqual(roles((await response.json() as { taskId: string }).taskId), ["codex", "pi", "codex", "pi", "codex", "opencode"]);
   assert.equal((await post({ teamExecutors: ["pi", "codex"] })).status, 409);
+  const override = { requestId: "explicit-team", teamExecutors: ["opencode", "codex"], executorId: "pi" };
+  const explicit = await post(override);
+  assert.equal(explicit.status, 201);
+  const explicitId = (await explicit.json() as { taskId: string }).taskId;
+  assert.deepEqual(roles(explicitId), ["opencode", "codex", "opencode", "codex", "opencode", "pi"]);
+  const repeated = await (await post(override)).json() as { taskId: string; reused: boolean };
+  assert.equal(repeated.taskId, explicitId);
+  assert.equal(repeated.reused, true);
   const ordinary = await post({ requestId: "ordinary", reviewPreset: undefined });
   assert.equal(ordinary.status, 201);
   assert.deepEqual(roles((await ordinary.json() as { taskId: string }).taskId), []);

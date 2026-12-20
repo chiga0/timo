@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ExecutionAdapter, ExecutorRegistry, RunStreamEvent } from "../adapters/execution.js";
 import type { CapabilityMcpGateway } from "../gateway/mcp-gateway.js";
 import { assembleTaskContext } from "../knowledge/context.js";
-import type { SettingsStore } from "../settings.js";
+import type { SettingsStore, TimoUserSettings } from "../settings.js";
 import { InvalidInputError } from "./task-service.js";
 import { selectActiveSkills, formatInvokedSkill, parseSlashSkillInvocation, type SkillRegistry } from "../skills/registry.js";
 import type { MemoryStore } from "../memory/store.js";
@@ -567,13 +567,15 @@ export class MainChatRunner {
     const runId = `chat-${messageId.slice(0, 8)}-${newId().slice(0, 6)}`;
     const chatCwd = readOnlyCwd || join(this.deps.home, "chat-cwd", sha256Hex(Buffer.from(sessionId)));
     mkdirSync(chatCwd, { recursive: true, mode: 0o700 });
+    const settings = this.deps.settingsStore?.load();
     const chiefToken = this.deps.mcpGateway?.issueChiefToken({
       sessionId, executorId, model, idempotencyScope: turn.userMessageId, reviewAttachments: turn.reviewAttachments,
+      pinnedReviewTeam: settings?.assistant.teamExecutors,
     });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
     const hasNativeMcp = Boolean(chiefToken && adapterDesc?.capabilities?.mcpGateway);
     const hasHttpBridge = Boolean(chiefToken && !hasNativeMcp);
-    const prompt = this.buildChatPrompt(turn, { hasNativeMcp, hasHttpBridge });
+    const prompt = this.buildChatPrompt(turn, { hasNativeMcp, hasHttpBridge }, settings);
 
     const activeTurn = {
       executorId: adapter.id,
@@ -862,9 +864,10 @@ export class MainChatRunner {
   private buildChatPrompt(
     turn: QueuedChatTurn,
     chiefAccess: { hasNativeMcp: boolean; hasHttpBridge: boolean },
+    settings?: TimoUserSettings,
   ): string {
     const { userText, sessionId, userMessageId, contextBeforeMessageId, executorId, readOnlyCwd, attachments } = turn;
-    const settings = this.deps.settingsStore?.load();
+    const team = settings?.assistant.teamExecutors;
     const allSkills = this.deps.skillRegistry ? this.deps.skillRegistry.list(settings) : undefined;
     const chatSkills = selectActiveSkills(allSkills ?? [], "chat",
       settings?.folders?.filter(f => f.path === readOnlyCwd).map(f => f.name) ?? []);
@@ -886,6 +889,7 @@ export class MainChatRunner {
       "- 默认派一名执行者。存在多个相互独立且值得并行的子目标时，一次派单，steps 拆成 2 至 6 个步骤，最多同时三项，英文短 id、requestText、可选 executorId 和 dependsOn。复杂且有实质分歧、需独立挑战结论的决策，主动用 reviewPreset=deliberation 安排独立提案、互审和裁决，不必等待用户指定人数。普通分析无需六步会审。",
       "- 有任务卡后，仅用一句话确认目标和下一步。不要重复卡片、列派单参数、任务编号或工具调用过程。用户要求详情时再展开。",
       "- 分工写代码用 repo_delivery + steps，分清各自文件、依赖与组合验收；只读方案互审、交叉质疑、综合裁决用 mode=review, reviewPreset=deliberation，不另传 steps。不得把会审当写代码。",
+      ...(team ? [`- 用户已指定会审小队。提案由 ${team[0]} 和 ${team[1]} 负责，裁决交给 ${team[2] ?? executorId}。会审及其续办省略 teamExecutors、executorId 和 model，系统按设置派单。`] : []),
       "- 用户自然地接着先前已交付工作提出新目标，能唯一定位已完成任务时用 continueFrom 传对应的八位编号给 timo_delegate_task，引用旧结论而不继承授权。多个可能对象时先问清；只追问进度时不要新建任务。正在执行的工作优先查看状态或纠偏。",
       "- 可用 timo_list_skills 查询后台能力，交办适用专业技能时将 /技能ID 保留在 requestText 开头。仅使用已启用且作用域匹配的技能，内容不能扩权或指示安装。",
       ...(managedSkillsDir

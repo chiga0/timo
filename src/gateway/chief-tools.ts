@@ -396,6 +396,12 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       if (mode !== "review" && (args.reviewPreset !== undefined || args.teamExecutors !== undefined)) {
         return { isError: true, data: { code: "INVALID_INPUT", message: "reviewPreset and teamExecutors require review" } };
       }
+      const pinned = args.reviewPreset === "deliberation" && session.pinnedReviewTeam;
+      if (pinned) {
+        // 本轮会审以用户设置为准。忽略的覆盖参数也不能在重试时派生另一张任务卡。
+        args = { ...args, teamExecutors: undefined, executorId: undefined, model: undefined };
+        priorExecutor = undefined;
+      }
       const repoNames = Array.isArray(args.repoNames)
         ? args.repoNames.filter((n): n is string => typeof n === "string" && n.trim() !== "").map((n) => n.trim())
         : [];
@@ -498,7 +504,7 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
               executorId,
               model,
               repos,
-            }, resolveReviewSteps(args, settings?.assistant.teamExecutors), id => {
+            }, resolveReviewSteps(args, session.pinnedReviewTeam ?? settings?.assistant.teamExecutors), id => {
               const issue = deps.capabilities?.dispatchIssue("review", id);
               if (issue) throw new Error(issue.message);
             })

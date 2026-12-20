@@ -9,6 +9,7 @@ import { defaultConfig } from "../src/config.js";
 import { registerChiefTools } from "../src/gateway/chief-tools.js";
 import { CapabilityMcpGateway } from "../src/gateway/mcp-gateway.js";
 import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
+import { TaskStore } from "../src/store/tasks.js";
 import { TaskService } from "../src/service/task-service.js";
 import { MainChatRunner } from "../src/service/chat-runner.js";
 import { SettingsStore } from "../src/settings.js";
@@ -16,7 +17,7 @@ import { SettingsStore } from "../src/settings.js";
 type Delegation = { isError?: boolean; data: { taskId?: string; code?: string } };
 type Args = Record<string, unknown>;
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, chief = "pi") {
   const home = mkdtempSync(join(tmpdir(), "timo-routing-"));
   const { service, db } = TaskService.open(defaultConfig({}, home));
   const chatStore = new ChatStore(db);
@@ -30,8 +31,8 @@ async function setup(t: TestContext) {
   let prompt = "";
   const calls: Delegation[] = [];
   executors.register({
-    id: "pi",
-    async probe() { return { id: "pi", kind: "cli", available: true, capabilities: {} }; },
+    id: chief,
+    async probe() { return { id: chief, kind: "cli", available: true, capabilities: {} }; },
     async spawn(req) {
       prompt = req.prompt;
       for (const args of planned) {
@@ -66,7 +67,7 @@ async function setup(t: TestContext) {
         if (frame.event === "chat_done") { off(); resolve(); }
       });
     });
-    const sent = runner.send({ text, sessionId, executorId: "pi" });
+    const sent = runner.send({ text, sessionId, executorId: chief });
     assert.equal(sent.kind, "chat");
     await done;
     assert.equal(chatStore.get(sent.assistantMessage.messageId)?.status, "done");
@@ -75,7 +76,7 @@ async function setup(t: TestContext) {
     return [...calls];
   }
   const cards = (sessionId?: string) => chatStore.list(1000, sessionId).filter(m => m.role === "task_card");
-  return { turn, service, chatStore, cards, settingsStore, home };
+  return { turn, service, chatStore, cards, settingsStore, home, store: new TaskStore(db) };
 }
 
 function created(result: Delegation | undefined): string {
@@ -108,6 +109,60 @@ test("the chief can delegate a deliberation once per turn despite repeated tool 
   assert.deepEqual(children.map(s => s.executorId), ["opencode", "pi", "opencode", "pi", "opencode", "codex"]);
   assert.equal(children.filter(s => s.status === "accepted").length, 2);
   assert.notEqual(created((await turn("按相同要求重新审查", [args]))[0]), taskId);
+});
+
+test("configured deliberation ignores model-supplied overrides and preserves the main chat judge across retries", async t => {
+  const { turn, service, cards, settingsStore, store } = await setup(t, "qwen-code");
+  const settings = settingsStore.load();
+  settings.assistant.defaultExecutor = "codex";
+  settings.assistant.executorModels["qwen-code"] = "fixture-chief";
+  settings.assistant.teamExecutors = ["pi", "opencode"];
+  settingsStore.save(settings);
+
+  const args = { mode: "review", reviewPreset: "deliberation", requestText: "交叉审查两个备选方案" };
+  const results = await turn("让多名代理交叉审查两个备选方案", [
+    { ...args, teamExecutors: ["codex", "qwen-code", "pi"], executorId: "codex", model: "wrong-model" },
+    args,
+    { ...args, teamExecutors: ["opencode", "codex"], executorId: "pi", model: "another-model" },
+    { ...args, model: "ignored" },
+  ]);
+  const taskId = created(results[0]);
+  assert.deepEqual(results.map(created), Array(4).fill(taskId));
+  assert.deepEqual(cards().map(m => m.taskId), [taskId]);
+  assert.equal(service.listTasks().length, 1);
+  const children = service.coordinator.children(taskId);
+  assert.deepEqual(children.map(s => s.executorId), ["pi", "opencode", "pi", "opencode", "pi", "qwen-code"]);
+  assert.equal(store.executionFor(children.at(-1)!.taskId)?.model, "fixture-chief");
+});
+
+test("deliberation continuation uses the main chat or configured judge, not the previous reviewer", async t => {
+  const { turn, service, cards, settingsStore } = await setup(t, "qwen-code");
+  const settings = settingsStore.load();
+  settings.assistant.teamExecutors = ["pi", "opencode"];
+  settingsStore.save(settings);
+  const initial = created((await turn("先分析方案", [{ mode: "review", requestText: "分析方案", executorId: "pi" }]))[0]);
+  assert.equal(service.getTask(initial).executorId, "pi");
+  service.completeAssistantChat(initial, "fixture", "上次结论 F42");
+  const followUp = { mode: "review", continueFrom: initial.slice(0, 8), requestText: "复核方案" };
+  const args = { ...followUp, reviewPreset: "deliberation" };
+  const override = { ...args, teamExecutors: ["codex", "pi", "opencode"], executorId: "opencode" };
+  for (const judge of ["qwen-code", "codex"]) {
+    if (judge === "codex") {
+      settings.assistant.teamExecutors = ["pi", "opencode", judge];
+      settingsStore.save(settings);
+    }
+    const before = cards().length;
+    const [first, repeated] = await turn("接着让小队交叉复核上次的方案", [args, override]);
+    const taskId = created(first);
+    assert.equal(created(repeated), taskId);
+    assert.deepEqual(cards().slice(before).map(m => m.taskId), [taskId]);
+    assert.match(service.getTask(taskId).requestText!, /F42/);
+    assert.deepEqual(service.coordinator.children(taskId).map(s => s.executorId),
+      ["pi", "opencode", "pi", "opencode", "pi", judge]);
+  }
+  const ordinary = created((await turn("交回原代理复核", [followUp]))[0]);
+  assert.equal(service.getTask(ordinary).executorId, "pi");
+  assert.deepEqual(service.coordinator.children(ordinary), []);
 });
 
 test("continuation retains a bounded redacted result after paging and clearing, isolated to the original chat", async t => {

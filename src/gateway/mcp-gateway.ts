@@ -54,6 +54,8 @@ export interface ProactiveSessionState {
 }
 
 export interface ChiefSession {
+  /** 主对话本轮的指定会审成员。只能由服务端从设置读取。 */
+  pinnedReviewTeam?: string[];
   /** Only the submitted turn may supply review evidence. Never read this from tool arguments. */
   reviewAttachments?: import("../store/attachments.js").ReviewAttachmentRef[];
   /** 同一持久事件重试时沿用的派单幂等范围。 */
