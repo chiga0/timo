@@ -314,6 +314,9 @@ export class QwenCodeAdapter implements ExecutionAdapter {
             if (parsed.turnFinished) {
               run.pendingTurns = Math.max(0, run.pendingTurns - 1);
               if (run.pendingTurns === 0) {
+                // Qwen can emit a prose frame and the next tool call separately.
+                // Only the final result confirms that the turn is actually over.
+                if (!resultError && output.trim()) emit("status", "已生成结论正文，等待执行器收尾…");
                 if (child.stdin.writable && !child.stdin.writableEnded) {
                   child.stdin.end();
                 }
@@ -404,7 +407,6 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       const content = Array.isArray(message?.content) ? message!.content : [];
       const events: Array<{ type: RunStreamEventType; summary: string; data?: unknown }> = [];
       const texts: string[] = [];
-      let hasToolUse = false;
       for (const item of content) {
         const block = item as Record<string, unknown>;
         if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") {
@@ -412,7 +414,6 @@ export class QwenCodeAdapter implements ExecutionAdapter {
         } else if (block.type === "text" && typeof block.text === "string" && block.text.trim() !== "") {
           texts.push(block.text);
         } else if (block.type === "tool_use") {
-          hasToolUse = true;
           const name = typeof block.name === "string" ? block.name : "tool";
           const input = block.input;
           events.push({ type: "tool_call", summary: formatToolCallSummary(name, input), data: input });
@@ -425,11 +426,6 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       const joined = texts.join("\n").trim();
       if (joined !== "") {
         events.push({ type: "thinking", summary: joined, data: { fullText: joined } });
-        // When an assistant turn finishes writing prose with no follow-up tool call,
-        // emit an explicit settling status so the UI stays informative during CLI teardown.
-        if (!hasToolUse) {
-          events.push({ type: "status", summary: "已生成结论正文，等待执行器收尾…" });
-        }
       }
       if (events.length === 0) return sessionId ? { sessionId, events: [] } : null;
       return { sessionId, events, finalText: joined !== "" ? joined : undefined };

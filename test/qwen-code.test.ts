@@ -136,6 +136,7 @@ test("QwenCodeAdapter keeps non-zero tool_result out of error events and emits s
       dir,
       [
         "read -r turn1",
+        `echo '{"type":"assistant","session_id":"s-err","message":{"role":"assistant","content":[{"type":"text","text":"先核对文件"}]}}'`,
         `echo '{"type":"assistant","session_id":"s-err","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"run_shell_command","input":{"command":"git grep missing"}}]}}'`,
         `echo '{"type":"user","session_id":"s-err","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":"Command exited with code 1"}]}}'`,
         `echo '{"type":"assistant","session_id":"s-err","message":{"role":"assistant","content":[{"type":"text","text":"评审结论：无阻塞问题"}]}}'`,
@@ -153,7 +154,10 @@ test("QwenCodeAdapter keeps non-zero tool_result out of error events and emits s
     const toolRes = events.find((e) => e.type === "tool_result");
     assert.ok(toolRes);
     assert.deepEqual(toolRes.data, { isError: true });
-    assert.ok(events.some((e) => e.type === "status" && e.summary.includes("等待执行器收尾")));
+    const settling = events.filter((e) => e.type === "status" && e.summary.includes("等待执行器收尾"));
+    assert.equal(settling.length, 1);
+    const final = events.find(e => e.type === "status" && e.summary.startsWith("result success"));
+    assert.ok(final && settling[0]!.seq > final.seq);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
