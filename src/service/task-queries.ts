@@ -35,6 +35,8 @@ export function buildReviewSummary(
   const deliberation = store.getEvidence<string>(taskId, "reviewPreset") === "deliberation";
   const task = store.get(taskId);
   const coordinating = task?.waitingReason === "coordinating";
+  const durations = details && steps.some(s => s.status === "completed")
+    ? store.completedStepDurations(taskId) : undefined;
   const reviewSteps = steps.map((step) => {
     const child = coordinating || details ? store.get(step.taskId) : undefined;
     const activity = child && store.getEvidence<string>(step.taskId, "lastActivityAt");
@@ -45,6 +47,7 @@ export function buildReviewSummary(
     }
     return {
       ...step,
+      durationMs: step.status === "completed" ? durations?.get(step.taskId) : undefined,
       lastActivityAt,
       question: step.waitingReason === "clarification"
         ? store.getEvidence<{ id: string; text: string }>(step.taskId, "reviewQuestion") : undefined,
@@ -59,6 +62,17 @@ export function buildReviewSummary(
     progress.needsUser = reviewSteps.some((s) => s.question);
     progress.current = progress.needsUser ? "需要你补充信息" : `${label} · ${progress.completed}`;
     progress.next = progress.needsUser ? "在协作分工中回答问题后继续" : delivery ? "合并各项改动后，独立验收组合结果" : deliberation ? "交叉评审和修订完成后，由裁决者汇总" : "各项分析完成后，将在这里汇总报告";
+    if (deliberation && !progress.needsUser) {
+      const phases = new Set<string>();
+      for (const step of steps) {
+        if (step.status !== "accepted" && step.status !== "running") continue;
+        if (step.id.startsWith("proposal-")) phases.add("独立提案");
+        else if (step.id.includes("-reviews-")) phases.add("交叉评审");
+        else if (step.id === "revision") phases.add("修订方案");
+        else if (step.id === "decision") phases.add("综合裁决");
+      }
+      if (phases.size) progress.current = `${[...phases].join("、")}中 · ${progress.completed}`;
+    }
     if (!progress.needsUser && steps.some(s => s.waitingReason === "waiting_local_host")) {
       progress.current = `等待本机上线 · ${progress.completed}`;
       progress.next = "本机上线后自动继续未完成的分工，仍受协作时限约束";

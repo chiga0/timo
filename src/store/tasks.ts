@@ -318,6 +318,29 @@ export class TaskStore {
     };
   }
 
+  /** Time the last dispatch through completion. Queuing and earlier generations are excluded. */
+  completedStepDurations(parentId: string): Map<string, number> {
+    const events = this.db.prepare(`
+      SELECT task_id, type, created_at FROM task_events
+      WHERE task_id IN (SELECT child_id FROM review_steps WHERE parent_id = ?)
+        AND type IN ('dispatch_started', 'task_completed')
+      ORDER BY seq
+    `).all(parentId) as Array<{ task_id: string; type: string; created_at: string }>;
+    const starts = new Map<string, number>();
+    const durations = new Map<string, number>();
+    for (const { task_id: id, type, created_at } of events) {
+      const at = Date.parse(created_at);
+      if (type === "dispatch_started") {
+        starts.set(id, at);
+        durations.delete(id);
+      } else {
+        const start = starts.get(id);
+        if (start !== undefined && at >= start) durations.set(id, at - start);
+      }
+    }
+    return durations;
+  }
+
   listPendingDispatches(): Array<{ taskId: string; operationId: string; updatedAt: string }> {
     const rows = this.db
       .prepare("SELECT task_id, operation_id, updated_at FROM operations WHERE kind = 'dispatch' AND status IN ('pending', 'in_flight') ORDER BY created_at")

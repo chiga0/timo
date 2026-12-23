@@ -13,7 +13,7 @@ import type {
 } from "../api.js";
 import { AgentLogo, agentLabel } from "./AgentIcons.js";
 import { Composer, EMPTY_COMPOSER_DRAFT, type ComposerDraft } from "./Composer.js";
-import { TaskTimeline, type LocalSteerItem } from "./TaskTimeline.js";
+import { TaskTimeline, formatDuration, type LocalSteerItem } from "./TaskTimeline.js";
 import { ScrollToBottomButton, useAutoScroll } from "./ScrollNav.js";
 import { formatTaskStatus, formatWaitingReason, describeBlocker } from "../status.js";
 import { useImeGuard } from "./ime.js";
@@ -485,11 +485,20 @@ export function TaskDetailView(props: {
                           )}
                         </div>
                         {step.lastActivityAt && step.waitingReason !== "coordinating" && (
-                          <span className="muted">最近活动 <time dateTime={step.lastActivityAt}>{formatDateTime(step.lastActivityAt)}</time></span>
+                          <span className="muted">
+                            {step.durationMs !== undefined && <span title="从最近一次开始执行到完成，含本轮修正时间">用时 {step.durationMs < 1000 ? "不足 1 秒" : formatDuration(Math.floor(step.durationMs / 1000))} · </span>}
+                            最近活动 <time dateTime={step.lastActivityAt}>{formatDateTime(step.lastActivityAt)}</time>
+                          </span>
                         )}
-                        <div>{step.requestText}</div>
+                        {!detail.deliberation && <div>{step.requestText}</div>}
                         {step.dependsOn.length > 0 && <span className="muted">依据前序报告 · {step.dependsOn.map(id => stepLabel(detail, id)).join("、")}</span>}
-                        {step.report && <details><summary>查看分析报告</summary><Markdown content={step.report} /></details>}
+                        {(detail.deliberation || step.report) && (
+                          <details>
+                            <summary>{detail.deliberation ? (step.report ? "查看报告与分工" : "查看分工要求") : "查看分析报告"}</summary>
+                            {step.report && <Markdown content={step.report} />}
+                            {detail.deliberation && <div className="muted">分工要求 · {step.requestText}</div>}
+                          </details>
+                        )}
                         {step.question && <form key={step.question.id} className="stack" onSubmit={event => {
                           event.preventDefault();
                           const answer = String(new FormData(event.currentTarget).get("answer") ?? "").trim();

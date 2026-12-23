@@ -18,7 +18,7 @@ export function resolveReviewSteps(
     throw new InvalidInputError("teamExecutors 需要两名原生提案代理，可另指定一名裁决代理");
   }
   const [a, b, judge] = team ?? [];
-  const evidence = "以用户原始材料为准，区分实测事实和建议门槛。核对数字的来源、分母与指标含义，不得把不同指标合并或互换。";
+  const evidence = "以用户原始材料为准，区分实测事实和建议门槛。备选方案不能当成已经发生的事实。核对数字的来源、分母与指标含义，不得把不同指标合并或互换。";
   const proposal = "独立提出方案，说明关键依据、风险和验证方法。" + evidence;
   const audit = "审查对方提案。给出影响最大的反例、影响与可验证的修正，区分阻塞与偏好。无问题时说明检查范围。" + evidence;
   const steps: ReviewStep[] = [
