@@ -98,8 +98,11 @@ test("the chief can pass the exact current request without generating a second s
   const { turn, service, cards } = await setup(t);
   const text = "核对两份导出，差额用实收减应收。\n最多 350 字，不执行命令。";
   const args = { mode: "review", useCurrentMessage: true };
-  const results = await turn(text, [args, { ...args, requestText: "改用应收减实收，算式不限字数" },
-    { mode: "review", requestText: text }]);
+  const [conflict] = await turn("核对并提交报告", [{ ...args, requestText: "只核对，不提交" }]);
+  assert.ok(conflict?.isError);
+  assert.equal(cards().length, 0);
+  assert.equal(service.listTasks().length, 0);
+  const results = await turn(text, [args, { ...args, requestText: text }, { mode: "review", requestText: text }]);
   const id = created(results[0]);
   assert.deepEqual(results.map(created), [id, id, id]);
   assert.equal(service.getTask(id).requestText, text);

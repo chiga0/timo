@@ -381,6 +381,10 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       if (typeof source !== "string" || !source.trim()) {
         return { isError: true, data: { code: "INVALID_INPUT", message: "缺少交办内容，请提供 requestText 或引用本轮交办。" } };
       }
+      if (args.useCurrentMessage && args.requestText !== undefined &&
+          (typeof args.requestText !== "string" || args.requestText.trim() !== source.trim())) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "交办范围冲突。完整交办请省略 requestText，子任务请只传 requestText。" } };
+      }
       // Resolve and redact before hashing. Retrying with equivalent text must reuse the same card.
       const originalRequest = redactLogText(source.trim()).text;
       args = { ...args, currentMessage: undefined, useCurrentMessage: undefined, requestText: originalRequest };
