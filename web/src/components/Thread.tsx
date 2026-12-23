@@ -578,7 +578,7 @@ function buildLiveLine(
       case "reading": return "正在查阅文件或搜索资料";
       case "editing": return "正在编辑文件";
       case "command": return "正在运行命令";
-      case "working": return "正在处理任务";
+      case "working": return task.progress?.current ?? "正在处理任务";
       case "settling": return "代理已生成结果，正在收尾";
       case "error": return "执行器报告异常，正在跟进";
     }

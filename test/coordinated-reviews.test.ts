@@ -1,5 +1,5 @@
 import { RunStreamStore } from "../src/workspace/run-stream.js";
-import { reportLimit } from "../src/service/report-text.js";
+import { inconsistentDifference, reportLimit } from "../src/service/report-text.js";
 import { resolveReviewSteps } from "../src/service/review-preset.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -360,6 +360,7 @@ test("offline deliberation survives restart and only corrects the final answer",
 test("report limits distinguish a single final contract from quoted and partial constraints", () => {
   assert.equal(reportLimit("审核。报告最多 320 字，最终结论限 320 字。"), 320);
   assert.equal(reportLimit("报告最多 10 字。报告最多 11 字。"), undefined);
+  assert.equal(reportLimit("除此之外，报告最多 320 字。"), 320);
   assert.equal(reportLimit("标题最多 5 字。"), undefined);
   assert.equal(reportLimit("给个标题，最多 5 字。"), undefined);
   assert.equal(reportLimit("标题最多 5 字，字数不超过 320 字。"), 320);
@@ -387,4 +388,32 @@ test("last available attempt cannot extend the budget for an overlong report", a
   assert.equal(h.store.get(taskId)?.status, "failed");
   assert.match(h.service.getTask(taskId).progress!.current, /报告共 4 字符/);
   assert.equal(h.service.unreadResults().count, 0);
+});
+
+test("a compressed report cannot publish a difference contradicting its stated direction", async t => {
+  const wrong = "核算（应收−实收）\n合计：应收1791，实收1790，差−1。";
+  const h = fixture(t, ["长".repeat(90), wrong]);
+  const { taskId } = h.service.createTask({ ...request, requestText: "核对两批金额。报告最多 80 字。" });
+  await h.runner().runOnce();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.store.get(taskId)?.status, "failed");
+  assert.match(h.store.get(taskId)?.failureReason ?? "", /差额/);
+  assert.equal(h.service.unreadResults().count, 0);
+});
+
+test("a clear integer subtraction error gets one review even without a length cap", async t => {
+  const h = fixture(t, ["差额：1791−1790=−1。", "差额：1791−1790=1。"]);
+  const { taskId } = h.service.createTask(request);
+  await h.runner().runOnce();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.store.get(taskId)?.result?.assistantText, "差额：1791−1790=1。");
+});
+
+test("integer checks respect direction, skip ambiguous units and ignore quoted examples", () => {
+  assert.equal(inconsistentDifference("差额（预算-支出）\n合计：支出90，预算100，差额-10。"), true);
+  assert.equal(inconsistentDifference("核算（实收−应收）\n合计：应收1791，实收1790，差−1。"), false);
+  assert.equal(inconsistentDifference("合计：-3+5=2"), false);
+  assert.equal(inconsistentDifference("合计：1.25+2.25=5"), false);
+  assert.equal(inconsistentDifference("差值：3元-1美元=2"), false);
+  assert.equal(inconsistentDifference("> 差额：2-1=-1。\n~~~\n合计：1+1=3\n~~~"), false);
 });

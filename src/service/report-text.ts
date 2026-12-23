@@ -16,3 +16,37 @@ export function reportLimit(goal: string): number | undefined {
   }
   if (limits.size === 1) return limits.values().next().value;
 }
+
+/** Check only self-contained integer statements, never evaluate arbitrary model text. */
+export function inconsistentDifference(text: string): boolean {
+  let direction: [string, string] | undefined;
+  let fence = "";
+  for (const raw of text.split("\n")) {
+    const line = raw.trim().replaceAll("−", "-");
+    const marker = line.match(/^`{3,}|^~{3,}/u)?.[0];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = "";
+      continue;
+    }
+    if (fence || raw.startsWith("    ")) continue;
+    const equation = line.match(/^(?:差额|差值|合计)[:：]\s*([+-]?\d{1,15})\s*([+-])\s*([+-]?\d{1,15})\s*=\s*([+-]?\d{1,15})[。.]?$/u);
+    if (equation) {
+      const expected = Number(equation[1]) + (equation[2] === "-" ? -1 : 1) * Number(equation[3]);
+      if (expected !== Number(equation[4])) return true;
+    }
+    const heading = line.match(/^(?:核算|差额|差值|计算口径)[（(]([\p{Script=Han}]{1,12})\s*-\s*([\p{Script=Han}]{1,12})[）)]$/u);
+    if (heading) {
+      direction = heading[1] === heading[2] ? undefined : [heading[1]!, heading[2]!];
+      continue;
+    }
+    if (!line || line.startsWith("#")) direction = undefined;
+    if (!direction) continue;
+    const total = line.match(/^合计[:：]\s*([\p{Script=Han}]{1,12})\s*([+-]?\d{1,15})[,，]\s*([\p{Script=Han}]{1,12})\s*([+-]?\d{1,15})[,，]\s*差(?:额|值)?\s*([+-]?\d{1,15})[。.]?$/u);
+    if (!total || total[1] === total[3]) continue;
+    const values = new Map([[total[1]!, Number(total[2])], [total[3]!, Number(total[4])]]);
+    const a = values.get(direction[0]), b = values.get(direction[1]);
+    if (a !== undefined && b !== undefined && a - b !== Number(total[5])) return true;
+  }
+  return false;
+}

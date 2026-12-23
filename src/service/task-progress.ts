@@ -20,6 +20,7 @@ export function taskProgress(store: TaskStore, taskId: string): TaskProgressSumm
     case "accepted": return result("已接单，正在准备执行", "Timo 将自动开始，无需操作");
     case "running": {
       const phase = store.getEvidence<string>(taskId, "executionPhase");
+      if (phase === "checking") return result("正在复核报告中的计算", "交付前会再次核对算式，无需操作");
       if (phase === "shortening") return result("正在按要求精简报告", "交付前会再次检查篇幅，无需操作");
       if (phase === "settling") {
         return result("代理已生成结果，正在收尾", task.kind === "repo_delivery" ? "正式结束后会独立检查改动，暂时无需操作" : "Timo 会在执行结束后汇报，暂时无需操作");
@@ -36,8 +37,8 @@ export function taskProgress(store: TaskStore, taskId: string): TaskProgressSumm
       }
       return result("任务已停止，已有成果保留", "可查看已有成果");
     case "failed":
-      if (task.failureReason?.startsWith("报告共 ") && task.kind === "review") {
-        return result(task.failureReason, "可调整篇幅要求后重新交办", true);
+      if (task.failureReason?.endsWith("未作为完成结果发布。") && task.kind === "review") {
+        return result(task.failureReason, "请核对原始数据和篇幅要求后重试", true);
       }
       return result("自动处理未能完成", "请查看阻塞说明；检查环境后重试，或调整任务目标", true);
     case "completed": return result(task.kind === "review" ? "分析报告已完成" : "任务已完成", "可查看结论与依据，无需确认");
