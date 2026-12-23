@@ -39,6 +39,8 @@ export interface ClaimOptions {
   /** How long the claim stays valid before another pass may steal it. */
   leaseMs?: number;
   kinds?: string[];
+  /** Leave local recovery jobs unleased while still allowing parking and stop. */
+  localHostOffline?: boolean;
 }
 
 /**
@@ -117,6 +119,10 @@ export class Outbox {
     const leaseUntil = toIso(new Date(Date.parse(now) + leaseMs));
     return this.db.transaction(() => {
       const kindFilter = options.kinds && options.kinds.length > 0 ? `AND kind IN (${options.kinds.map(() => "?").join(", ")})` : "";
+      const locationFilter = options.localHostOffline
+        ? `AND EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = outbox_jobs.task_id
+              AND (t.execution_location = 'remote_allowed' OR t.status IN ('accepted', 'stopping')))`
+        : "";
       const rows = this.db
         .prepare(
           `SELECT * FROM outbox_jobs
@@ -124,6 +130,7 @@ export class Outbox {
              AND attempts < max_attempts
              AND (status = 'pending' AND run_after <= ? OR status = 'leased' AND lease_until <= ?)
              ${kindFilter}
+             ${locationFilter}
            ORDER BY run_after, created_at
            LIMIT ?`,
         )

@@ -98,8 +98,8 @@ async function fixture(uncommitted = false) {
   };
   const executors = new ExecutorRegistry(); executors.register(adapter); await executors.probeAll();
   const reopen = () => { opened.service.close(); opened = TaskService.open(config); store = new TaskStore(opened.db); };
-  const runner = () => new TaskRunner({
-    store, service: opened.service, writer: opened.writer, bus: opened.bus, artifacts: ArtifactStore.create(home),
+  const runner = (localHostOnline = () => true) => new TaskRunner({
+    localHostOnline, store, service: opened.service, writer: opened.writer, bus: opened.bus, artifacts: ArtifactStore.create(home),
     t3: null, clientFactory: async () => { throw new Error("no T3"); }, pollIntervalMs: 10, waitTimeoutMs: 10,
     runDeadlineMs: 0, executors, workspaces, watchdog: null, log: () => {},
   });
@@ -117,7 +117,12 @@ test("native restart fences to a fresh generation preserving committed and untra
     h.store.setEvidence(h.task.taskId, "attemptsUsed", 1, now);
     h.store.setStatus(h.task.taskId, "running", null, now);
     h.store.setOperationStatus(`${h.task.taskId}:dispatch`, "in_flight", {}, now);
-    h.reopen(); runner = h.runner();
+    let online = false;
+    h.reopen(); runner = h.runner(() => online);
+    await runner.runOnce();
+    assert.equal(h.store.executionFor(h.task.taskId)?.generation, 1);
+    assert.equal(h.store.get(h.task.taskId)?.status, "running");
+    online = true;
     await runner.runOnce();
     assert.equal(h.spawnCalls, 0);
     assert.equal(h.store.executionFor(h.task.taskId)?.generation, 2);
@@ -266,6 +271,9 @@ test("manual retry preserves task-wide attempts and cannot skip an outstanding p
     assert.equal(h.store.getEvidence(h.task.taskId, "attemptsUsed"), 8);
     h.service.requestAuthorization(h.task.taskId, { action: "deploy_prod", environment: "prod", resource: "sample" });
     assert.throws(() => h.service.retryTask(h.task.taskId), /不能用重试/);
+    const runner = h.runner(() => false);
+    await runner.runOnce();
+    await runner.stop();
     assert.equal(h.store.get(h.task.taskId)!.waitingReason, "needs_human_decision");
   } finally { h.dispose(); }
 });
@@ -326,7 +334,14 @@ test("restart during verification rechecks frozen commits without a model call",
     };
     h.store.setEvidence(h.task.taskId, "verificationCheckpoint", checkpoint, now);
     h.store.setStatus(h.task.taskId, "verifying", null, now);
-    h.reopen(); runner = h.runner(); await runner.runOnce();
+    let online = false;
+    h.reopen(); runner = h.runner(() => online);
+    await runner.runOnce();
+    assert.equal(h.store.get(h.task.taskId)?.status, "verifying");
+    const jobs = h.store.db.prepare("SELECT attempts FROM outbox_jobs WHERE task_id = ?").all(h.task.taskId) as Array<{ attempts: number }>;
+    assert.ok(jobs.length > 0 && jobs.every(j => j.attempts === 0));
+    online = true;
+    await runner.runOnce();
     assert.equal(h.spawnCalls, 0);
     assert.equal(h.store.get(h.task.taskId)!.status, "completed", JSON.stringify(h.store.view(h.task.taskId)));
     assert.equal(h.store.view(h.task.taskId)!.verification!.result, "accepted");

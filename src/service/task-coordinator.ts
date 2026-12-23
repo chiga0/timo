@@ -614,6 +614,7 @@ export class TaskCoordinator {
           c.status === "waiting" &&
           c.waitingReason !== "coordinating" &&
           c.waitingReason !== "retrying" &&
+          c.waitingReason !== "waiting_local_host" &&
           c.waitingReason !== "clarification",
       );
     const recordedFailure = store.getEvidence<string | null>(parentId, "reviewFailure") || undefined;

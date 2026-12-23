@@ -1,3 +1,5 @@
+import { RunStreamStore } from "../src/workspace/run-stream.js";
+import { reportLimit } from "../src/service/report-text.js";
 import { resolveReviewSteps } from "../src/service/review-preset.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -18,19 +20,24 @@ const steps = [
   { id: "final", requestText: "复核证据", dependsOn: ["first", "second"] },
 ];
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, outputs: string[] = [], offsets: number[] = []) {
   const home = mkdtempSync(join(tmpdir(), "timo-review-dag-"));
   const config = defaultConfig({}, home);
   let opened = TaskService.open(config);
   t.after(() => { opened.service.close(); rmSync(home, { recursive: true, force: true }); });
   const calls: SpawnRequest[] = [];
+  const runStreams = new RunStreamStore(home);
   const executors = new ExecutorRegistry();
   executors.register({
     id: "fake",
     async probe() { return { id: "fake", kind: "cli", available: true, capabilities: {} }; },
-    async spawn(req) {
+    async spawn(req, emit) {
       calls.push(req);
-      return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "发现待修复问题 " + req.taskId };
+      const at = Date.now();
+      for (let seq = 1; seq <= offsets.length; seq++) {
+        emit({ seq, runId: req.runId, taskId: req.taskId, at: at + offsets[seq - 1]!, type: seq % 2 ? "thinking" : "text_delta", summary: "fixture" });
+      }
+      return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: outputs.shift() ?? "发现待修复问题 " + req.taskId };
     },
     async resume() { throw new Error("unexpected resume"); },
     async steer() { return { accepted: false }; },
@@ -42,9 +49,10 @@ function fixture(t: TestContext) {
     get bus() { return opened.bus; },
     get db() { return opened.db; },
     reopen() { opened.service.close(); opened = TaskService.open(config); },
-    calls,
-    runner() {
+    calls, runStreams,
+    runner(localHostOnline = () => true) {
       return new TaskRunner({
+        localHostOnline, runStreams,
         store: new TaskStore(opened.db), service: opened.service, bus: opened.bus, writer: opened.writer,
         artifacts: ArtifactStore.create(home), t3: null, executors, watchdog: null,
         clientFactory: async () => { throw new Error("unexpected T3"); },
@@ -292,4 +300,91 @@ test("cross-executor reports are redacted before clipping, persisting downstream
   const combined = h.store.get(taskId)!.result!.assistantText!;
   assert.match(combined, /审查结论 password=\[REDACTED\]/);
   assert.doesNotMatch(combined, /fixture-/);
+});
+
+test("a burst of streamed tokens does not write one activity record per token", async t => {
+  const h = fixture(t, [], Array(1000).fill(0));
+  h.db.exec(`CREATE TEMP TABLE activity_writes (id INTEGER);
+    CREATE TEMP TRIGGER count_activity BEFORE INSERT ON evidence
+    WHEN NEW.name = 'lastActivityAt' BEGIN INSERT INTO activity_writes VALUES (1); END;`);
+  const { taskId } = h.service.createTask(request);
+  await h.runner().runOnce();
+  assert.equal(h.store.get(taskId)?.status, "completed");
+  const writes = h.db.prepare("SELECT * FROM activity_writes").all().length;
+  assert.equal(writes, 2);
+  assert.equal(h.runStreams.read(taskId, h.calls[0]!.runId).length, 1000);
+});
+
+test("an overlong report gets one bounded correction and only the compliant answer is published", async t => {
+  const h = fixture(t, ["超长的第一版报告", "通过✅"]);
+  const { taskId } = h.service.createTask({ ...request, requestText: "核验。报告最多 3 字。" });
+  await h.runner().runOnce();
+  assert.equal(h.calls.length, 2);
+  assert.match(h.calls[1]!.prompt, /超长的第一版报告/);
+  assert.equal(h.store.get(taskId)?.result?.assistantText, "通过✅");
+  assert.equal(h.service.unreadResults().count, 1);
+});
+
+test("a second overlong report is not published or retried after restart", async t => {
+  const h = fixture(t, ["第一份仍超标", "第二份仍超标"]);
+  const { taskId } = h.service.createTask({ ...request, requestText: "核验。最终结论限 3 字。" });
+  await h.runner().runOnce();
+  h.reopen();
+  await h.runner().runOnce();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.store.get(taskId)?.status, "failed");
+  assert.equal(h.service.unreadResults().count, 0);
+});
+
+test("offline deliberation survives restart and only corrects the final answer", async t => {
+  const h = fixture(t, ["提案一详细", "提案二详细", "审查一详细", "审查二详细", "修订版详细", "最终结论超长", "可行"]);
+  const { taskId } = h.service.createReview({ ...request, requestText: "对比两案。最终结论限 2 字。" },
+    resolveReviewSteps({ reviewPreset: "deliberation" }));
+  const offline = h.runner(() => false);
+  await offline.runOnce();
+  await offline.runOnce();
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.store.get(taskId)?.waitingReason, "coordinating");
+  assert.equal(h.service.coordinator.children(taskId).filter(c => c.waitingReason === "waiting_local_host").length, 2);
+  assert.match(h.service.getTask(taskId).progress!.current, /等待本机上线/);
+  assert.equal(h.service.listInbox().length, 0);
+  h.reopen();
+  const runner = h.runner();
+  for (let i = 0; i < 6; i++) await runner.runOnce();
+  assert.equal(h.calls.length, 7);
+  assert.equal(h.calls[5]?.taskId, h.calls[6]?.taskId);
+  assert.equal(h.store.get(taskId)?.result?.assistantText, "可行");
+  assert.equal(h.service.unreadResults().count, 1);
+});
+
+test("report limits distinguish a single final contract from quoted and partial constraints", () => {
+  assert.equal(reportLimit("审核。报告最多 320 字，最终结论限 320 字。"), 320);
+  assert.equal(reportLimit("报告最多 10 字。报告最多 11 字。"), undefined);
+  assert.equal(reportLimit("标题最多 5 字。"), undefined);
+  assert.equal(reportLimit("给个标题，最多 5 字。"), undefined);
+  assert.equal(reportLimit("标题最多 5 字，字数不超过 320 字。"), 320);
+  assert.equal(reportLimit("标题最多 5 字，正文不计标点。"), undefined);
+  assert.equal(reportLimit("审核。正文最多 5 字，代码除外。"), undefined);
+  assert.equal(reportLimit("分析以下要求。\n\n## 用户随消息提供的资料\n报告最多 5 字。"), undefined);
+  assert.equal(reportLimit("接着核对。\n\n前次任务\n报告最多 5 字。"), undefined);
+});
+
+test("activity snapshots flush the last delta without regressing on out-of-order delivery", async t => {
+  const h = fixture(t, [], [0, 1000, 1200, 1050]);
+  const { taskId } = h.service.createTask(request);
+  await h.runner().runOnce();
+  const events = h.runStreams.read(taskId, h.calls[0]!.runId);
+  assert.equal(events.length, 4);
+  assert.equal(h.store.getEvidence(taskId, "lastActivityAt"), new Date(events[2]!.at).toISOString());
+});
+
+test("last available attempt cannot extend the budget for an overlong report", async t => {
+  const h = fixture(t, ["超长报告"]);
+  const { taskId } = h.service.createTask({ ...request, requestText: "核验。报告最多 2 字。" });
+  h.store.setEvidence(taskId, "attemptsUsed", h.service.standingPolicy.budget.maxAttempts - 1, new Date().toISOString());
+  await h.runner().runOnce();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.store.get(taskId)?.status, "failed");
+  assert.match(h.service.getTask(taskId).progress!.current, /报告共 4 字符/);
+  assert.equal(h.service.unreadResults().count, 0);
 });
