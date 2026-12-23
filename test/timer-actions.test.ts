@@ -270,6 +270,13 @@ test("quiet reminders, stopped events and deleted sessions cannot be redirected 
 test("upgrade pauses retired schedules and suppresses their pending events and reports without converting them to assistant calls", async () => {
   const app = fixture();
   try {
+    const appliedMigrations = (app.db.raw.prepare("SELECT id FROM schema_migrations").all() as Array<{ id: string }>).map((r) => r.id);
+    assert.equal(appliedMigrations.includes("daily-briefings"), false);
+    const timerCols = new Set((app.db.raw.prepare("PRAGMA table_info(timers)").all() as Array<{ name: string }>).map((c) => c.name));
+    assert.equal(timerCols.has("timer_action"), true);
+    assert.equal(timerCols.has("daily_briefing"), false);
+    assert.equal(timerCols.has("city"), false);
+
     const old = app.timers.create({ kind: "schedule", cronExpr: "0 10 * * *", name: "原计划", prompt: "旧指令" });
     const generic = app.timers.create({ kind: "schedule", cronExpr: "0 8 * * *", name: "普通", prompt: "普通交办" });
     const event = app.fire(old.timerId);

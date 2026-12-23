@@ -511,13 +511,6 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string; run?: (raw: DatabaseS
     },
   },
   {
-    id: "daily-briefings",
-    sql: `
-      ALTER TABLE timers ADD COLUMN daily_briefing TEXT;
-      ALTER TABLE timers ADD COLUMN city TEXT;
-    `,
-  },
-  {
     id: "main-chat-view",
     sql: `
       CREATE TABLE main_chat_view (
@@ -534,18 +527,28 @@ const MIGRATIONS: ReadonlyArray<{ id: string; sql: string; run?: (raw: DatabaseS
   {
     id: "generic-timer-actions",
     sql: `
-      ALTER TABLE timers ADD COLUMN timer_action TEXT CHECK(timer_action IN ('reminder', 'assistant', 'legacy_paused'));
-      -- Never reinterpret a retired built-in operation as an instruction to an executor.
-      UPDATE timers SET enabled = 0, timer_action = 'legacy_paused' WHERE daily_briefing IS NOT NULL;
       UPDATE event_inbox SET status = 'done', lease_until = NULL, lease_owner = NULL
         WHERE event_type = 'timer_fired' AND status IN ('pending', 'processing', 'dead')
           AND json_valid(payload_json) AND json_extract(payload_json, '$.dailyBriefing') IS NOT NULL;
       UPDATE message_outbox SET status = 'suppressed'
         WHERE status IN ('pending', 'deferred_quiet') AND category = 'timer_report'
           AND dedupe_key LIKE 'event-message:briefing:%';
-      ALTER TABLE timers DROP COLUMN daily_briefing;
-      ALTER TABLE timers DROP COLUMN city;
     `,
+    run: (raw: DatabaseSync) => {
+      const hasCol = (col: string) =>
+        (raw.prepare("PRAGMA table_info(timers)").all() as Array<{ name: string }>).some((c) => c.name === col);
+      if (!hasCol("timer_action")) {
+        raw.exec("ALTER TABLE timers ADD COLUMN timer_action TEXT CHECK(timer_action IN ('reminder', 'assistant', 'legacy_paused'))");
+      }
+      // Never reinterpret a retired built-in operation as an instruction to an executor.
+      if (hasCol("daily_briefing")) {
+        raw.exec("UPDATE timers SET enabled = 0, timer_action = 'legacy_paused' WHERE daily_briefing IS NOT NULL");
+        raw.exec("ALTER TABLE timers DROP COLUMN daily_briefing");
+      }
+      if (hasCol("city")) {
+        raw.exec("ALTER TABLE timers DROP COLUMN city");
+      }
+    },
   },
 ];
 
