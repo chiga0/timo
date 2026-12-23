@@ -5,31 +5,45 @@ export function cleanReportText(value: string): string {
   return redactLogText(value).text.replace(/https?:\/\/[^\s/]+\/mcp\/[^\s"'<>]+/gi, "[已隐藏工具地址]");
 }
 
-/** Only enforce unambiguous whole-report limits. A title, example or attachment may have its own limit. */
-export function reportLimit(goal: string): number | undefined {
+/** Match a complete instruction, not a number inside an example, title or earlier task. */
+export function reportLimit(goal: string, scope: "report" | "step" = "report"): number | undefined {
   const request = goal.split(/\n\n(?:前次任务|## 用户随消息)/u, 1)[0]!;
-  if (/不计|不含|除外|不算|不包括|字数不限|不限字数/u.test(request)) return;
   const limits = new Set<number>();
-  for (const clause of request.split(/[。；，！？\n,.!?;]/u)) {
-    const match = clause.trim().match(/^(?:最终)?(?:报告|结论|答复|回复|正文|输出|全文|结果|字数)\s*(?:不超过|最多|限|控制在)\s*([1-9]\d{0,4})\s*字(?:以内|内)?$/u);
-    if (match) limits.add(Number(match[1]));
+  const subject = scope === "step" ? /^(?:每步|每一步|每个步骤|各步骤)/u
+    : /^(?:最终)?(?:报告|结论|答复|回复|正文|输出|全文|结果|字数)/u;
+  for (const line of proseLines(request)) {
+    if (/不计|不含|除外|不算|不包括|字数不限|不限字数/u.test(line)) return;
+    for (const clause of line.split(/[。；，！？,.!?;]/u)) {
+      const name = clause.trim().match(subject);
+      if (!name) continue;
+      const rest = clause.trim().slice(name[0].length).trim();
+      const match = rest.match(/^(?:不超过|最多|限|控制在)\s*([1-9]\d{0,4})\s*字(?:以内|内)?$/u)
+        ?? rest.match(/^([1-9]\d{0,4})\s*字(?:以内|内)$/u);
+      if (match) limits.add(Number(match[1]));
+    }
   }
   if (limits.size === 1) return limits.values().next().value;
 }
 
-/** Check only self-contained integer statements, never evaluate arbitrary model text. */
-export function inconsistentDifference(text: string): boolean {
-  let direction: [string, string] | undefined;
+function* proseLines(text: string): Generator<string> {
   let fence = "";
   for (const raw of text.split("\n")) {
-    const line = raw.trim().replaceAll("−", "-");
+    const line = raw.trim();
     const marker = line.match(/^`{3,}|^~{3,}/u)?.[0];
     if (marker) {
       if (!fence) fence = marker;
       else if (marker.startsWith(fence)) fence = "";
       continue;
     }
-    if (fence || raw.startsWith("    ")) continue;
+    if (!fence && !raw.startsWith("    ") && !line.startsWith(">")) yield line;
+  }
+}
+
+/** Check only self-contained integer statements, never evaluate arbitrary model text. */
+export function inconsistentDifference(text: string): boolean {
+  let direction: [string, string] | undefined;
+  for (const raw of proseLines(text)) {
+    const line = raw.replaceAll("−", "-");
     const equation = line.match(/^(?:差额|差值|合计)[:：]\s*([+-]?\d{1,15})\s*([+-])\s*([+-]?\d{1,15})\s*=\s*([+-]?\d{1,15})[。.]?$/u);
     if (equation) {
       const expected = Number(equation[1]) + (equation[2] === "-" ? -1 : 1) * Number(equation[3]);
