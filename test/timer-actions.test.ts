@@ -176,6 +176,43 @@ test("repeated assignments keep user constraints without mixing delivery history
   } finally { await app.close(); }
 });
 
+test("scheduled delegation binds the triggering assignment, never the latest chat or a fabricated tool field", async () => {
+  const app = fixture();
+  try {
+    await app.gateway.start();
+    const prompt = "只读核验订货明细，保留原始单位。";
+    app.chatStore.append({ role: "user", content: "无关聊天" });
+    app.settingsStore.save({ assistant: { teamExecutors: ["pi", "opencode", "codex"] } });
+    const args = { mode: "review", reviewPreset: "deliberation", useCurrentMessage: true };
+    const standalone = app.gateway.issueChiefToken({ sessionId: app.chatStore.defaultSessionId() });
+    assert.equal((await call(standalone.url, "timo_delegate_task", args)).isError, true);
+    app.executors.register({
+      id: "fixture",
+      async probe() { return { id: "fixture", kind: "cli", available: true, capabilities: {} }; },
+      async spawn(req) {
+        assert.match(req.prompt, /useCurrentMessage/);
+        for (let i = 0; i < 2; i++) {
+          const r = await call(req.mcpGatewayUrl!, "timo_delegate_task", i ? args : { ...args, currentMessage: "伪造的交办" });
+          assert.ok(!r.isError);
+        }
+        return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "[NO_OP]" };
+      },
+      async resume() { throw new Error("unexpected resume"); },
+      async steer() { return { accepted: false }; },
+      async interrupt() { return { interrupted: true }; },
+    });
+    const timer = app.timers.create({ kind: "schedule", name: "独立核验", action: "assistant",
+      executorId: "fixture", intervalMs: 60_000, prompt });
+    await app.runner.handleBatch([app.fire(timer.timerId)]);
+    assert.equal(app.service.listTasks().length, 1);
+    const id = app.service.listTasks()[0]!.taskId;
+    assert.equal(app.service.getTask(id).requestText, prompt);
+    assert.deepEqual(app.service.coordinator.children(id).map(s => s.executorId),
+      ["pi", "opencode", "pi", "opencode", "pi", "codex"]);
+    assert.deepEqual(app.chatStore.list().map(m => m.content), ["无关聊天", prompt]);
+  } finally { await app.close(); }
+});
+
 test("a final NO_OP suppresses commentary and a stream-only result still reaches the chat", async () => {
   const app = fixture();
   try {

@@ -72,7 +72,7 @@ async function setup(t: TestContext, chief = "pi") {
     await done;
     assert.equal(chatStore.get(sent.assistantMessage.messageId)?.status, "done");
     assert.ok(prompt.includes(text), "the chief receives the user's message");
-    assert.match(prompt, /requestText 直接沿用本轮用户要求.*原样保留字数.*不添加例外/);
+    assert.match(prompt, /useCurrentMessage=true.*省略 requestText.*原样保留字数.*不添加例外/);
     assert.equal(calls.length, actions.length);
     return [...calls];
   }
@@ -92,6 +92,32 @@ test("slash text does not bypass the chief or create tasks on its own", async t 
   }
   assert.equal(service.listTasks().length, 0);
   assert.equal(cards().length, 0);
+});
+
+test("the chief can pass the exact current request without generating a second specification", async t => {
+  const { turn, service, cards } = await setup(t);
+  const text = "核对两份导出，差额用实收减应收。\n最多 350 字，不执行命令。";
+  const args = { mode: "review", useCurrentMessage: true };
+  const results = await turn(text, [args, { ...args, requestText: "改用应收减实收，算式不限字数" },
+    { mode: "review", requestText: text }]);
+  const id = created(results[0]);
+  assert.deepEqual(results.map(created), [id, id, id]);
+  assert.equal(service.getTask(id).requestText, text);
+  assert.deepEqual(cards().map(m => m.content), [text]);
+  const secret = "再核对样本 token=synthetic-secret";
+  const [automatic, explicit] = await turn(secret, [args, { mode: "review", requestText: secret }]);
+  const next = created(automatic);
+  assert.equal(created(explicit), next);
+  assert.equal(service.getTask(next).requestText, "再核对样本 token=[REDACTED]");
+  assert.doesNotMatch(cards().map(m => m.content).join(""), /synthetic-secret/);
+  const rejected = await turn("核对", [{ ...args, useCurrentMessage: "yes" }, { mode: "review" }]);
+  assert.ok(rejected.every(r => r.isError));
+  assert.equal(cards().length, 2);
+  const continuation = { ...args, continueFrom: id.slice(0, 8) };
+  assert.ok((await turn("接着核对", [continuation]))[0]?.isError);
+  service.completeAssistantChat(id, "fixture", "第一轮结论");
+  const follow = created((await turn("接着核对，保留原始单位。", [continuation]))[0]);
+  assert.match(service.getTask(follow).requestText!, /^接着核对，保留原始单位。.*第一轮结论/s);
 });
 
 test("the chief can delegate a deliberation once per turn despite repeated tool calls", async t => {
@@ -215,4 +241,8 @@ test("delivery resolves a registered Git workspace and rejects ambiguous or unkn
   assert.equal(task.requestText, "修正文档");
   assert.equal(task.repos![0]!.name, "example");
   assert.deepEqual(cards().map(m => m.taskId), [taskId]);
+  const delivery = { mode: "repo_delivery", useCurrentMessage: true };
+  const [missing, accepted] = await turn("在 demo 只改示例文件", [delivery, { ...delivery, repoNames: ["demo"] }]);
+  assert.equal(missing?.isError, true);
+  assert.equal(service.getTask(created(accepted)).requestText, "在 demo 只改示例文件");
 });

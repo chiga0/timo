@@ -307,7 +307,8 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
     inputSchema: {
       type: "object",
       properties: {
-        requestText: { type: "string", description: "Goal, expected result, and constraints for this task" },
+        useCurrentMessage: { type: "boolean", description: "Set true for a self-contained chat request or scheduled assignment. Timo passes the exact request with secrets redacted. Omit requestText." },
+        requestText: { type: "string", description: "Required unless useCurrentMessage is true. Use for a subtask or a request needing extra context." },
         mode: {
           type: "string",
           enum: ["repo_delivery", "review"],
@@ -368,17 +369,25 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
           description: "External actions explicitly required by the user. Listing an action does not authorize it.",
         },
       },
-      required: ["requestText"],
     },
     handler: async (args, { session }) => {
       if (session.sessionId && !deps.chatStore?.getSession(session.sessionId)) {
         return { isError: true, data: { code: "SESSION_NOT_FOUND", message: "发起会话已删除。" } };
       }
-      const originalRequest = typeof args.requestText === "string" ? args.requestText.trim() : "";
+      if (args.useCurrentMessage !== undefined && typeof args.useCurrentMessage !== "boolean") {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "useCurrentMessage 需要布尔值。" } };
+      }
+      const source = args.useCurrentMessage ? session.currentMessage : args.requestText;
+      if (typeof source !== "string" || !source.trim()) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "缺少交办内容，请提供 requestText 或引用本轮交办。" } };
+      }
+      // Resolve and redact before hashing. Retrying with equivalent text must reuse the same card.
+      const originalRequest = redactLogText(source.trim()).text;
+      args = { ...args, currentMessage: undefined, useCurrentMessage: undefined, requestText: originalRequest };
       let requestText = originalRequest;
       let priorExecutor: string | undefined;
       if (args.continueFrom !== undefined) {
-        if (!requestText || !session.sessionId || !deps.chatStore || typeof args.continueFrom !== "string" || session.proactiveState) {
+        if (!session.sessionId || !deps.chatStore || typeof args.continueFrom !== "string" || session.proactiveState) {
           return { isError: true, data: { code: "INVALID_INPUT", message: "续办需在原会话中指定原任务与新目标。" } };
         }
         try {
@@ -405,15 +414,12 @@ export function registerChiefTools(gateway: CapabilityMcpGateway, deps: ChiefToo
       const repoNames = Array.isArray(args.repoNames)
         ? args.repoNames.filter((n): n is string => typeof n === "string" && n.trim() !== "").map((n) => n.trim())
         : [];
-      if (!requestText || (mode === "repo_delivery" && repoNames.length === 0)) {
+      if (mode === "repo_delivery" && repoNames.length === 0) {
         return {
           isError: true,
           data: {
             code: "INVALID_INPUT",
-            message:
-              mode === "repo_delivery"
-                ? "requestText and non-empty repoNames are required for repo_delivery (or pass mode: 'review')"
-                : "requestText is required",
+            message: "non-empty repoNames are required for repo_delivery (or pass mode: 'review')",
           },
         };
       }

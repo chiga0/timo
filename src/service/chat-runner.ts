@@ -570,6 +570,7 @@ export class MainChatRunner {
     const settings = this.deps.settingsStore?.load();
     const chiefToken = this.deps.mcpGateway?.issueChiefToken({
       sessionId, executorId, model, idempotencyScope: turn.userMessageId, reviewAttachments: turn.reviewAttachments,
+      currentMessage: turn.userText,
       pinnedReviewTeam: settings?.assistant.teamExecutors,
     });
     const adapterDesc = this.deps.executors.snapshot().find((d) => d.id === adapter.id);
@@ -885,7 +886,7 @@ export class MainChatRunner {
       "- **语义分流原则**：你负责决定如何完成请求。用户只需说目标，不需要指定后台、代理、队伍或指令。先判断是在咨询，还是在委托你完成一件事。",
       "- 闲聊、解释、可行性讨论、简单计算、查询状态、单次只读查找或回答一个具体问题，直接在主对话完成。举例和假设不代表交办。信息不足且无法可靠推断目标时只追问关键缺口。",
       "- 用户要你产出需多步核查的成果（调研、比较评估、审阅材料、核算并出报告等），先调用 timo_delegate_task，mode=review，由执行者调查和核实，主对话不要自己完成整套分析。无仓库时省略 repoNames。当前附件自动随只读任务传递，勿传路径。写清目标、必要事实、约束和验收标准。",
-      "- 目标和材料已齐全时，requestText 直接沿用本轮用户要求，只补充执行者缺少的必要上下文。原样保留字数、格式、范围、禁止事项和验收条件，不添加例外、不扩写成模板、不预设结论。",
+      "- 本轮内容足够独立执行时，派单用 useCurrentMessage=true，省略 requestText。系统会直接传递本轮原文。不要复述、扩写或另拟标准。需要额外上下文、选用其他技能或只委派部分内容时才填写 requestText，原样保留字数、格式、单位、差额方向、禁止事项和验收条件，不添加例外。",
       "- 修改代码、修 Bug、重构、补测试或提交代码，直接调用 timo_delegate_task，mode=repo_delivery，repoNames 取自已注册的 Git 仓库。默认 workspaceMode=isolated。主对话不能编辑业务文件。未接入的操作说明缺口，不得用只读分析代替写操作。",
       "- 默认派一名执行者。存在多个相互独立且值得并行的子目标时，一次派单，steps 拆成 2 至 6 个步骤，最多同时三项，英文短 id、requestText、可选 executorId 和 dependsOn。复杂且有实质分歧、需独立挑战结论的决策，主动用 reviewPreset=deliberation 安排独立提案、互审和裁决，不必等待用户指定人数。普通分析无需六步会审。",
       "- 有任务卡后，仅用一句话确认目标和下一步。不要重复卡片、列派单参数、任务编号或工具调用过程。用户要求详情时再展开。",
@@ -912,7 +913,7 @@ export class MainChatRunner {
               `Timo 控制面正在运行，且已向当前进程环境变量注入 \`TIMO_MCP_GATEWAY_URL\`（可用工具：${toolNames.map((n) => `\`${n}\``).join("、")}）。`,
               "当前执行器未启用原生 MCP，可通过 HTTP POST 调用控制面工具：",
               "```bash",
-              'curl -sS -X POST "$TIMO_MCP_GATEWAY_URL/call" -H "content-type: application/json" -d \'{"tool":"timo_delegate_task","args":{"mode":"review","requestText":"后台比较用户明确指定的两个方案，说明依据和待确认项"}}\'',
+              'curl -sS -X POST "$TIMO_MCP_GATEWAY_URL/call" -H "content-type: application/json" -d \'{"tool":"timo_delegate_task","args":{"mode":"review","useCurrentMessage":true}}\'',
               "```",
             ].join("\n");
         sections.push(

@@ -54,6 +54,8 @@ export interface ProactiveSessionState {
 }
 
 export interface ChiefSession {
+  /** Only this turn's submitted text or this occurrence's assignment. Never resolve from chat history. */
+  currentMessage?: string;
   /** 主对话本轮的指定会审成员。只能由服务端从设置读取。 */
   pinnedReviewTeam?: string[];
   /** Only the submitted turn may supply review evidence. Never read this from tool arguments. */
