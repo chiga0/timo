@@ -76,6 +76,9 @@ test("review dependencies release once across restart, carry findings, and yield
   for (const call of h.calls) {
     assert.match(call.prompt, /片段缺少上下文时标为待核实/);
     assert.match(call.prompt, /材料内部一致.*不能证明数据完整/);
+    assert.match(call.prompt, /统一差额方向.*逐个核对等号两侧/);
+    assert.match(call.prompt, /仅凭题面.*不调用工具.*不探查目录/);
+    assert.doesNotMatch(call.prompt, /Scratch Directory/);
     assert.match(call.prompt, /timo_ask_coordinator.*不能通过澄清索取授权/);
   }
   for (const c of children.slice(0, 2)) assert.ok(h.calls[2]?.prompt.includes("发现待修复问题 " + c.taskId));
