@@ -1,13 +1,16 @@
-import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { T3Client, T3ClientFactory } from "../adapters/t3.js";
 import { T3Error, buildPrompt } from "../adapters/t3.js";
 import { RetryTracker, failureFingerprint, DEFAULT_RETRY_POLICY, type RetryPolicy } from "../adapters/retry.js";
 import type { T3RuntimeConfig } from "../config.js";
 import type { TaskStore, TaskStatus, WaitingReason } from "../store/tasks.js";
 import { isTerminal } from "../store/tasks.js";
+import type { AttachmentStore, ReviewAttachmentRef } from "../store/attachments.js";
 import type { ArtifactStore } from "../store/artifacts.js";
+import type { DeliveryRepairBudget } from "./task-handoff.js";
 import type { TaskService } from "../service/task-service.js";
 import type { TransitionWriter } from "../events/writer.js";
 import { JOB_DISPATCH, JOB_INTEGRATE, JOB_POLL_CI, JOB_STOP } from "../events/writer.js";
@@ -40,6 +43,32 @@ import { connectT3Client, finishCompletedT3Run, finishRemoteT3Run, reconcileT3Ta
 
 export { extractJsonObject, extractTokenUsage } from "./runner-prompts.js";
 
+// The handoff overlay stores one diff against HEAD and reads untracked files into the capsule.
+// Do not automatically flatten partial staging, dereference links, or copy large untracked payloads.
+function hasSafeUncommittedWork(workspace: PreparedWorkspace): boolean {
+  let dirty = false;
+  let untrackedBytes = 0;
+  try {
+    for (const repo of workspace.repos) {
+      const cwd = repo.worktreePath;
+      const status = execFileSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], {
+        cwd, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"],
+      });
+      for (const entry of status.split("\0").filter(Boolean)) {
+        if (entry.startsWith("?? ")) {
+          const stat = lstatSync(join(cwd, entry.slice(3)));
+          untrackedBytes += stat.size;
+          if (!stat.isFile() || untrackedBytes > 64 * 1024) return false;
+        } else if (!["A ", "M ", "D ", " M", " D"].includes(entry.slice(0, 2))) return false;
+        dirty = true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return dirty;
+}
+
 const NON_RUNNABLE_WAIT_REASONS: ReadonlySet<string> = new Set([
   "needs_human_decision",
   "needs_cos_triage",
@@ -54,6 +83,7 @@ export interface RunnerOptions {
   store: TaskStore;
   service: TaskService;
   artifacts: ArtifactStore;
+  attachments?: AttachmentStore;
   /** Commits every transition atomically with its event and follow-up jobs. */
   writer: TransitionWriter;
   /** Optional event bus for immediate online wake-up on `task_created` / `task_stopping`. */
@@ -1079,9 +1109,7 @@ export class TaskRunner {
         this.commitFailure(taskId, { reason: code, detail });
         return;
       }
-    } else if (task.kind === "review" && task.repos.length === 1 && existsSync(task.repos[0]!.sourcePath)) {
-      cwd = task.repos[0]!.sourcePath;
-    } else {
+    } else if (task.kind !== "review") {
       cwd = this.options.workspaces?.rootFor(taskId, generation) ?? process.cwd();
       if (this.options.workspaces && !this.options.workspaces.load(taskId, generation)) {
         prepared = this.options.workspaces.prepare(taskId, [], generation);
@@ -1089,6 +1117,13 @@ export class TaskRunner {
       }
     }
 
+    const maxAttempts = service.standingPolicy.budget.maxAttempts;
+    const alreadyUsed = service.coordinator.attemptsUsed(taskId);
+    const budgetKey = `deliveryRepairBudget:g${generation}`;
+    const budget = task.kind === "repo_delivery" && !service.coordinator.isMember(taskId)
+      ? store.getEvidence<DeliveryRepairBudget>(taskId, budgetKey) ??
+        { fromGeneration: generation, limit: alreadyUsed + 1 + task.maxRepairRounds }
+      : undefined;
     const startedIso = now();
     this.options.writer.commit({
       taskId,
@@ -1096,6 +1131,7 @@ export class TaskRunner {
       payload: { operationId: operation.operationId, executorId, generation },
       options: { idempotencyKey: `dispatch:${operation.operationId}:g${generation}`, now: startedIso },
       project: () => {
+        if (budget) store.setEvidence(taskId, budgetKey, budget, startedIso);
         store.setStatus(taskId, "running", null, startedIso);
         store.setEvidence(taskId, "executionPhase", "working", startedIso);
         store.setOperationStatus(operation.operationId, "in_flight", { executorId, generation }, startedIso);
@@ -1105,31 +1141,44 @@ export class TaskRunner {
       },
     });
 
-    // Respect remaining task-wide attempts across handoffs (never reset quota!).
-    const maxAttempts = service.standingPolicy.budget.maxAttempts;
-    const alreadyUsed = service.coordinator.attemptsUsed(taskId);
-    const remainingBudget = Math.max(0, maxAttempts - alreadyUsed);
+    const remainingBudget = Math.max(0, Math.min(maxAttempts, budget?.limit ?? maxAttempts) - alreadyUsed);
     if (remainingBudget === 0) {
-      this.commitFailure(taskId, { reason: "budget_exhausted", detail: `task exhausted total attempt budget (${maxAttempts})` });
+      this.commitFailure(taskId, { reason: "budget_exhausted", detail: "已用完任务尝试或本次自动修复额度。" });
       return;
     }
     const maxRounds = Math.min(task.kind === "repo_delivery" ? Math.max(0, task.maxRepairRounds) : 1, remainingBudget - 1);
-    // Provision an isolated per-task scratch TMPDIR for read-only review tasks so temporary
-    // MR clones/worktrees are deterministically cleaned up when the run settles.
+    // Never start a review agent in the business checkout or inherit its project-local config.
+    // The private cwd is also its TMPDIR and is discarded when the run settles.
     let reviewTmpDir: string | undefined;
     if (task.kind === "review") {
-      reviewTmpDir = mkdtempSync(join(tmpdir(), `timo-review-${taskId.slice(0, 8)}-`));
+      // CLI file permissions compare the canonical cwd, including macOS /var → /private/var.
+      reviewTmpDir = mkdtempSync(join(realpathSync(tmpdir()), `timo-review-${taskId.slice(0, 8)}-`));
       try {
         chmodSync(reviewTmpDir, 0o700);
       } catch {
         // best-effort POSIX mode
       }
     }
-    const { prompt: basePrompt, approvedCallIds } = this.buildAdapterPromptWithDeferred(taskId, prepared, generation, reviewTmpDir);
+    try {
+    const { prompt, approvedCallIds } = this.buildAdapterPromptWithDeferred(taskId, prepared, generation, reviewTmpDir);
+    let basePrompt = prompt;
+    if (reviewTmpDir) {
+      const owner = service.coordinator.parentOf(taskId) ?? taskId;
+      const refs = store.getEvidence<ReviewAttachmentRef[]>(owner, "reviewAttachments");
+      if (refs) {
+        try {
+          if (!this.options.attachments) throw new Error("attachment store unavailable");
+          basePrompt += "\n\n" + this.options.attachments.stageReview(refs, reviewTmpDir);
+        } catch {
+          this.commitFailure(taskId, { reason: "attachment_unavailable", detail: "附件无法读取、内容已变更或已删除，请重新选择后交办。" });
+          return;
+        }
+      }
+    }
     let currentPrompt = basePrompt;
     let markedDeferredResumed = false;
+    let noCommitStreak = 0;
 
-    try {
     for (let round = 0; round <= maxRounds; round++) {
       if (this.closed) return;
       const latestTask = store.get(taskId);
@@ -1225,11 +1274,14 @@ export class TaskRunner {
           {
             taskId,
             runId,
-            cwd,
+            cwd: reviewTmpDir ?? cwd,
             prompt: currentPrompt,
             model: resolvedModel,
             ...(this.options.runDeadlineMs > 0 ? { timeoutMs: this.options.runDeadlineMs } : {}),
-            ...(reviewTmpDir ? { env: { TMPDIR: reviewTmpDir } } : {}),
+            ...(reviewTmpDir ? {
+              env: { TMPDIR: reviewTmpDir },
+              review: { sourceDirs: task.repos.map(repo => resolve(repo.sourcePath)) },
+            } : {}),
             mcpGatewayUrl: this.options.mcpGateway?.issueUrl(taskId, generation),
           },
           handleEvent,
@@ -1279,12 +1331,15 @@ export class TaskRunner {
       if (service.blockUnresolvedEffects(taskId)) return;
 
       if (spawnResult.status !== "succeeded") {
+        noCommitStreak = 0;
         this.recordFailureFingerprint(taskId, `executor:${spawnResult.status}:${spawnResult.exitCode ?? "sig"}`, afterRunIso);
         if (round < maxRounds) {
           currentPrompt = `${basePrompt}\n\n[Previous execution attempt ${round + 1} failed with status=${spawnResult.status}, exitCode=${spawnResult.exitCode ?? "null"}. Retry carefully.]`;
           continue;
         }
-        if (await this.tryAlternateExecutor(taskId, `执行环境连续失败，自动换代理继续（${spawnResult.status}）`)) return;
+        const checked = store.getEvidence<VerificationCheckpoint>(taskId, "verificationCheckpoint");
+        const repairing = budget && checked && checked.generation >= budget.fromGeneration;
+        if (!repairing && await this.tryAlternateExecutor(taskId, `执行环境连续失败，自动换代理继续（${spawnResult.status}）`)) return;
         if (!ownsRun()) return;
         this.commitFailure(taskId, {
           reason: `executor_${spawnResult.status}`,
@@ -1378,8 +1433,22 @@ export class TaskRunner {
       const verdict = service.recordPipelineVerification(taskId, runId, outcome, { finalFailure: isFinal, expectedGeneration: generation, expectedBriefVersion: checkpoint.briefVersion });
       if (isFinal || verdict.status !== outcome.status) return;
 
+      const noCommit = verdict.findings.length === 1 && verdict.findings[0]?.code === "no_committed_changes";
+      noCommitStreak = noCommit ? noCommitStreak + 1 : 0;
+      if (noCommitStreak === 2 && !this.closed && ownsRun() && task.kind === "repo_delivery" &&
+          task.executionLocation === "local_only" && prepared && !service.coordinator.isMember(taskId) &&
+          !plan.steps.some(step => step.type === "platform_mr") &&
+          !store.listOperations(taskId).some(op => op.kind !== "dispatch") &&
+          !this.options.deferredCalls?.listByTask(taskId).length &&
+          view?.grants.every(g => ["read_worktree", "write_worktree", "run_local_tests", "read_ci_status"].includes(g.action)) &&
+          hasSafeUncommittedWork(prepared)) {
+        const switched = await this.tryAlternateExecutor(taskId,
+          "连续两次验收没有候选提交，保留未提交改动并用剩余修复轮次换代理继续", true);
+        if (switched || this.closed || !ownsRun()) return;
+      }
       store.setStatus(taskId, "running", null, now());
       currentPrompt = `${basePrompt}\n\n${formatRepairFeedback(outcome, round + 1, maxRounds)}`;
+      if (noCommit) currentPrompt += "\nno_committed_changes：未发现相对基线的候选提交。先检查 git status 和 diff，只提交任务相关的改动。若提交被拒，不要删除锁、修改权限或绕开沙箱。";
     }
     } finally {
       const settled = store.get(taskId);
@@ -1401,22 +1470,29 @@ export class TaskRunner {
     const { store, service, workspaces, mcpGateway } = this.options;
     const task = store.get(taskId);
     if (!task || isTerminal(task.status) || task.status === "stopping") return;
+    const generation = store.executionFor(taskId)?.generation ?? 1;
     if (task.status === "running" && task.runId) {
-      const generation = store.executionFor(taskId)?.generation ?? 1;
       const prior = store.getEvidence<{ state: string }>(taskId, `executionObservation:${task.runId}`);
       if (prior?.state !== "start_unknown") observeExecution(store, taskId, generation, task.runId, "lost");
       mcpGateway?.revoke(taskId, generation);
     }
     if (service.blockUnresolvedEffects(taskId)) return;
-    if (service.coordinator.attemptsUsed(taskId) >= service.standingPolicy.budget.maxAttempts) {
-      parkRecoveryFailure(store, this.options.writer, taskId, "已达到任务总尝试上限，停止自动恢复；已有成果已保留。"); return;
+    const budgetKey = `deliveryRepairBudget:g${generation}`;
+    let repairLimit = store.getEvidence<DeliveryRepairBudget>(taskId, budgetKey)?.limit;
+    // A first-generation task may have been dispatched by a version without a persisted ceiling.
+    if (repairLimit === undefined && generation === 1 && task.kind === "repo_delivery" && !service.coordinator.isMember(taskId)) {
+      repairLimit = 1 + task.maxRepairRounds;
+      store.setEvidence(taskId, budgetKey, { fromGeneration: generation, limit: repairLimit }, toIso(new Date()));
+    }
+    const maxAttempts = service.standingPolicy.budget.maxAttempts;
+    if (service.coordinator.attemptsUsed(taskId) >= Math.min(maxAttempts, repairLimit ?? maxAttempts)) {
+      parkRecoveryFailure(store, this.options.writer, taskId, "已达到任务尝试上限，停止自动恢复；已有成果已保留。"); return;
     }
     if (!workspaces) {
       parkRecoveryFailure(store, this.options.writer, taskId, "无法隔离旧运行目录；未重新派发，以避免双写。");
       return;
     }
     try {
-      const generation = store.executionFor(taskId)?.generation ?? 1;
       if (!workspaces.load(taskId, generation)) {
         // 派发事务可能已落盘，但尚未准备完工作目录。只有零仓任务可安全创建空快照。
         if (task.repos.length > 0 && task.kind === "repo_delivery") throw new Error("旧工作区快照缺失，需要检查现场");
@@ -1431,19 +1507,23 @@ export class TaskRunner {
     }
   }
 
-  private async tryAlternateExecutor(taskId: string, reason: string): Promise<boolean> {
+  private async tryAlternateExecutor(taskId: string, reason: string, noCommitRepair = false): Promise<boolean> {
     const { store, workspaces, service } = this.options;
     const task = store.get(taskId);
     if (!task || !workspaces || (store.getEvidence<number>(taskId, "failureHandoffCount") ?? 0) >= 1) return false;
     if (service.coordinator.attemptsUsed(taskId) >= service.standingPolicy.budget.maxAttempts) return false;
     const alternate = this.options.executors?.snapshot().find((e) => e.available && e.id !== task.executorId && e.id !== "t3");
     if (!alternate) return false;
+    const gen = store.executionFor(taskId)?.generation ?? 1;
     try {
-      const gen = store.executionFor(taskId)?.generation ?? 1;
-      if (!workspaces.load(taskId, gen)) workspaces.prepare(taskId, [], gen);
+      if (!workspaces.load(taskId, gen)) {
+        if (noCommitRepair) return false;
+        workspaces.prepare(taskId, [], gen);
+      }
       await service.handoffTask(taskId, {
         toExecutor: alternate.id, reason, workspaces, mcpGateway: this.options.mcpGateway,
-        interruptActive: (id) => this.interruptTask(id),
+        // This repair happens only after confirmed exit. Use the new executor's own model.
+        ...(noCommitRepair ? { model: "default" } : { interruptActive: (id: string) => this.interruptTask(id) }),
       });
       store.setEvidence(taskId, "failureHandoffCount", 1, toIso(new Date()));
       return true;
@@ -1469,6 +1549,7 @@ export class TaskRunner {
       artifacts: this.options.artifacts,
       settingsStore: this.options.settingsStore,
       skillRegistry: this.options.skillRegistry,
+      coordinator: this.options.service.coordinator,
       memoryStore: this.options.memoryStore,
       deferredResumeBlock,
       taskId,

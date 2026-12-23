@@ -277,7 +277,7 @@ export function ConversationMinimap(props: {
     <nav
       ref={wrapRef}
       className="minimap-wrap"
-      aria-label="会话记录快速导航"
+      aria-label="对话记录快速导航"
       onMouseLeave={() => setHoveredId(null)}
     >
       <div className="minimap-rail">

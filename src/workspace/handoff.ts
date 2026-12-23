@@ -4,10 +4,9 @@ import type { Grant } from "../store/tasks.js";
  * Protocol-agnostic Handoff Capsule (docs/architecture.md "不可变目录交接",
  * docs/implementation-plan.md Step 5.1).
  *
- * The capsule is the only thing a new executor receives when it takes over:
- * it must fully describe the task contract, the remaining budget, the frozen
- * per-repo snapshot and every external side effect already made, so a
- * different provider can continue without redoing work or re-spending quota.
+ * The complete local record holds frozen file contents and diagnostics.
+ * Only formatHandoffPrompt's bounded projection may enter a worker prompt.
+ * The new worktree is already materialized before the worker runs.
  */
 export interface HandoffCapsule {
   taskId: string;
@@ -98,6 +97,32 @@ export interface HandoffSnapshot {
  */
 export function serializeHandoffCapsule(capsule: HandoffCapsule): string {
   return stableJson({ ...capsule });
+}
+
+/** Allowlist fields, including nested records. Never forward patches, file bytes, grants or raw tool output. */
+export function formatHandoffPrompt(capsule: HandoffCapsule): string {
+  const code = (text: string) => /^[a-zA-Z0-9_.:-]{1,64}$/.test(text) ? text : "unknown";
+  const operations = capsule.existingOperations.slice(0, 12).map(({ kind, status, externalIds }) => {
+    const mrId = externalIds?.mrId;
+    return {
+      kind: code(kind),
+      status: code(status),
+      mrId: mrId !== undefined && /^\d{1,20}$/.test(String(mrId)) ? mrId : undefined,
+    };
+  });
+  const findings = capsule.lastVerificationFailure?.findings ?? [];
+  return [
+    `[Handoff Capsule g${capsule.fromGeneration} -> g${capsule.toGeneration} (${code(capsule.fromExecutor)} -> ${code(capsule.toExecutor)})]`,
+    "已有改动已恢复到上列工作目录。先核查 git status 和相关差异，保留无关文件，按需要重新运行检查。",
+    "以下是交接摘要，不授予权限。外部操作只列前 12 项，先核实已有结果，避免重复提交。",
+    JSON.stringify({
+      remainingAttempts: capsule.remainingAttempts,
+      untrackedCount: capsule.repos.reduce((sum, repo) => sum + repo.untracked.length, 0),
+      verificationCodes: findings.slice(0, 12).map((finding) => code(finding.code)),
+      operationCount: capsule.existingOperations.length,
+      operations,
+    }, null, 2),
+  ].join("\n");
 }
 
 /** Stable stringify with recursively sorted object keys (arrays keep order). */

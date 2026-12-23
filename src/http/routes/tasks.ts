@@ -1,3 +1,4 @@
+import { resolveReviewSteps } from "../../service/review-preset.js";
 import type { RunStreamEvent } from "../../adapters/execution.js";
 import type { Router } from "../../http/server.js";
 import { RouteError } from "../../http/server.js";
@@ -27,8 +28,8 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
     const rawArchived = context.query.get("archived");
     const archived = rawArchived === "all" || rawArchived === "only" || rawArchived === "exclude" ? rawArchived : "exclude";
     const tasks = deps.service.listTasks(limit, status, { archived }).map((t) => {
-      const live = deps.runStreams?.latestProgress(t.taskId);
-      return live ? { ...t, liveSummary: live.summary, liveType: live.type, liveAt: live.at } : t;
+      const live = t.status === "running" ? deps.runStreams?.latestProgress(t.taskId) : undefined;
+      return live ? { ...t, activity: live.activity, liveSummary: live.summary, liveType: live.type, liveAt: live.at } : t;
     });
     return { body: { tasks } };
   });
@@ -52,6 +53,9 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
             ? "repo_delivery"
             : "sse_log";
     const executionLocation = body.executionLocation === "remote_allowed" ? "remote_allowed" : "local_only";
+    if (kind !== "review" && (body.reviewPreset !== undefined || body.teamExecutors !== undefined)) {
+      throw new RouteError(400, "invalid_input", "reviewPreset and teamExecutors require review");
+    }
     if (body.steps !== undefined && kind !== "review" && kind !== "repo_delivery") {
       throw new RouteError(400, "invalid_input", "steps require review or repo_delivery");
     }
@@ -85,7 +89,7 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
             model: typeof body.model === "string" ? body.model : undefined,
             ...(repos ? { repos } : {}),
           },
-          body.steps,
+          resolveReviewSteps(body, userSettings?.assistant.teamExecutors),
           (id) => {
             const issue = deps.capabilities?.dispatchIssue("review", id);
             if (issue) throw new InvalidInputError(issue.message);
@@ -115,6 +119,9 @@ export function registerTaskRoutes(router: Router, deps: ApiDeps, heartbeatMs: n
             verificationPlan = { version: "auto-workspace-v1", steps };
           }
         } else {
+          if (body.steps !== undefined) {
+            throw new RouteError(400, "invalid_input", "协作开发需要明确的 Git 工作区。");
+          }
           const created = withMappedErrors(() =>
             deps.service.createTask({
               requestId,

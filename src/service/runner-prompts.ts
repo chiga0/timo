@@ -1,9 +1,11 @@
+import { resolve } from "node:path";
+import type { TaskCoordinator } from "./task-coordinator.js";
 import type { ArtifactStore } from "../store/artifacts.js";
 import type { TaskStore } from "../store/tasks.js";
 import type { SettingsStore } from "../settings.js";
-import type { SkillRegistry } from "../skills/registry.js";
+import { formatInvokedSkill, parseSlashSkillInvocation, selectActiveSkills, type SkillRegistry } from "../skills/registry.js";
 import type { PreparedWorkspace } from "../workspace/manager.js";
-import { serializeHandoffCapsule, type HandoffCapsule } from "../workspace/handoff.js";
+import { formatHandoffPrompt, type HandoffCapsule } from "../workspace/handoff.js";
 import { assembleTaskContext, formatAssembledContext } from "../knowledge/context.js";
 import { buildPrompt } from "../adapters/t3.js";
 import type { MemoryStore } from "../memory/store.js";
@@ -18,6 +20,7 @@ export function buildNativeAdapterPrompt(deps: {
   artifacts: ArtifactStore;
   settingsStore?: SettingsStore;
   skillRegistry?: SkillRegistry;
+  coordinator?: TaskCoordinator;
   memoryStore?: MemoryStore;
   deferredResumeBlock?: string;
   taskId: string;
@@ -36,44 +39,69 @@ export function buildNativeAdapterPrompt(deps: {
       logText: input ? new TextDecoder().decode(input) : "",
     });
   }
+  const settings = settingsStore?.load();
+  const skills = skillRegistry?.list(settings);
+  const target = view.task.kind === "assistant_chat" ? "chat" : "task";
+  const repoPaths = view.task.repos.map((r) => r.sourcePath);
+  // A task may supply its own display name. Only a registered folder can bind repo-scoped skills.
+  const sources = new Set(repoPaths.map((path) => path.replace(/\/+$/, "")));
+  const repoNames = settings?.folders?.filter((folder) => sources.has(folder.path)).map((folder) => folder.name) ?? [];
+  const settingsBlock = settings
+    ? formatAssembledContext(assembleTaskContext(settings, repoPaths, { skills, target, repoNames }))
+    : "";
+  // Recheck current scope and enablement on every handoff. Workers do not have Chief's timo_read_skill tool.
+  // Read the original goals instead of parsing the coordinator's localized "总目标…" wrapper.
+  const parentId = deps.coordinator?.parentOf(taskId);
+  const step = parentId ? deps.coordinator?.children(parentId).find((c) => c.taskId === taskId) : undefined;
+  const stepGoal = step?.requestText.trimStart();
+  const goal = parentId ? store.view(parentId)?.brief.goal : view.brief.goal;
+  const invoked = parseSlashSkillInvocation(stepGoal?.startsWith("/") ? stepGoal : goal ?? "", skills ?? []);
+  const full = invoked && selectActiveSkills([invoked.skill], target, repoNames).length > 0
+    ? skillRegistry?.readFull(invoked.skill.id, settings)
+    : undefined;
+  const skillBlock = full?.body && full.skill.filePath === invoked?.skill.filePath &&
+    selectActiveSkills([full.skill], target, repoNames).length > 0
+    ? formatInvokedSkill(full.skill, full.body)
+    : invoked ? "指定 Skill 在当前任务中不可用。请说明限制，不能绕过作用域或假称已使用。" : "";
   if (view.task.kind === "assistant_chat" || view.task.kind === "review") {
-    const settings = settingsStore?.load();
-    const skills = skillRegistry?.list(settings);
-    const repoPaths = view.task.repos.map((r) => r.sourcePath);
-    const repoNames = view.task.repos.map((r) => r.name);
-    const settingsBlock = settings
-      ? formatAssembledContext(
-          assembleTaskContext(settings, repoPaths, {
-            skills,
-            target: view.task.kind === "review" ? "task" : "chat",
-            repoNames,
-          }),
-        )
-      : "";
     if (view.task.kind === "review") {
+      // A role description or upstream report must not replace the user's requested output length.
+      const limit = goal?.split("\n\n前次任务")[0]?.split("\n\n## 用户随消息")[0]
+        ?.match(/(?:不超过|最多|限|控制在|少于|仅用|只用)\s*([1-9]\d{0,4})\s*字|([1-9]\d{0,4})\s*字以?内/u);
+      const outputLimit = limit?.[1] ?? limit?.[2];
       const memoryBlock = memoryStore?.buildIndexPromptSection({ currentTaskId: taskId, readOnly: true }) ?? "";
       return [
         settingsBlock,
+        skillBlock,
         memoryBlock,
-        store.getEvidence(taskId, "coordinatedReview") ? "Use timo_ask_coordinator for the shared brief and prior answers when available. Only if a human choice is essential, call with needsDecision:true and stop the turn when waiting. Never request authorization through a clarification." : "",
+        store.getEvidence(taskId, "coordinatedReview") ? [
+          "先核对本轮目标、材料和上游意见的原始依据。片段缺少上下文时标为待核实，多人引用同一片段不能证明未展示的逻辑不存在。",
+          "仅在需要补充共享简报或先前答复时使用可用的 timo_ask_coordinator。它不提供文件读取。必须由用户选择时才传 needsDecision:true 并在等待时停止，不能通过澄清索取授权。",
+        ].join("\n") : "",
         store.getEvidence(taskId, "reviewAnswers") ? `Clarifications (not authorization): ${JSON.stringify(store.getEvidence(taskId, "reviewAnswers"))}` : "",
         `Read-only Analysis Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
         `Goal: ${view.brief.goal}`,
         `Must:\n${view.brief.must.map((m) => `- ${m}`).join("\n")}`,
         `Must Not:\n${view.brief.mustNot.map((m) => `- ${m}`).join("\n")}`,
-        repoPaths.length > 0 ? `Read-only Context Folders:\n${view.task.repos.map((r) => `- ${r.name}: ${r.sourcePath}`).join("\n")}` : "",
+        repoPaths.length > 0 ? `Read-only Context Folders:\n${view.task.repos.map((r) => `- ${r.name}: ${resolve(r.sourcePath)}`).join("\n")}` : "",
         deferredResumeBlock ?? "",
-        reviewTmpDir
-          ? `Scratch Directory ($TMPDIR): ${reviewTmpDir} — place any temporary git clone, worktree, or scratch files inside $TMPDIR; Timo automatically cleans up this directory when the task finishes.`
+        reviewTmpDir && repoPaths.length > 0
+          ? `Scratch Directory ($TMPDIR): ${reviewTmpDir} — this is your isolated working directory, not a source checkout. Use absolute context paths with read-only tools. Report missing access instead of requesting write privileges.`
           : "",
         "You are a non-interactive background worker. Do not call interactive tools such as ask_user_question. Perform read-only analysis and return the complete Markdown report in the user’s language. Cite the materials used and state any missing evidence or permissions. List any recommended external changes in the report for the user to decide.",
-        "This task permits no changes to source material, existing local directories, or external systems. Use only the designated scratch directory for temporary files.",
+        "按用户要求的字数和格式输出，优先给出直接结论及必要依据，默认简短。省略内部工具、权限自述、任务编号、协议和未使用的技能。只有缺口确实影响证据时，简要说明对结论的影响。",
+        "区分事实、假设和判断。材料内部一致只说明已核对部分相符，不能证明数据完整。核算时统一差额方向，逐个核对等号两侧，分步运算另起算式。用已知条件反查每个解释，剔除与事实或金额不符的推断。缺少独立证据时不得排除遗漏或其他合理原因，说明还需核对的证据。",
+        "不得改动源材料、已有目录和外部系统。遵守用户对工具和资料的限制。仅凭题面即可回答时，直接作答，不调用工具，不探查目录或寻找额外文件。只有任务允许且确实需要临时文件时才使用隔离的 TMPDIR。",
+        outputLimit ? `用户要求本轮输出总计不超过 ${outputLimit} 字。除非用户另定口径，数字、标点和字母均计入。优先保留结论和必要依据，省略重复说明、标题和过程。把排版和空白也算入预算，尽量控制在上限的八成，输出前检查全文长度。`
+          : parentId && store.getEvidence(parentId, "reviewPreset") === "deliberation"
+            ? "没有额外格式要求时，最多写三条短句，只回答当前分工。不要复述上游报告。" : "",
       ]
         .filter(Boolean)
         .join("\n\n");
     }
     return [
       settingsBlock,
+      skillBlock,
       `User Request: ${view.brief.goal}`,
       "Respond directly, concisely, and helpfully in the user's language. Do NOT modify any local repositories unless explicitly asked; you may use MCP workspace tools if the user asks to inspect or register folders.",
     ]
@@ -84,23 +112,11 @@ export function buildNativeAdapterPrompt(deps: {
     (repo) => `- ${repo.name}: path=${repo.worktreePath} branch=${repo.branch} baseRef=${repo.baseRef} baseSha=${repo.baseSha}`,
   );
   const capsule = generation > 1 ? store.getEvidence<HandoffCapsule>(taskId, `handoffCapsule:g${generation}`) : undefined;
-  const capsuleBlock = capsule
-    ? `[Handoff Capsule g${capsule.fromGeneration} -> g${capsule.toGeneration} (${capsule.fromExecutor} -> ${capsule.toExecutor})]\n${serializeHandoffCapsule(capsule)}`
-    : "";
-  const settings = settingsStore?.load();
-  const skills = skillRegistry?.list(settings);
-  const settingsBlock = settings
-    ? formatAssembledContext(
-        assembleTaskContext(
-          settings,
-          view.task.repos.map((r) => r.sourcePath),
-          { skills, target: "task", repoNames: view.task.repos.map((r) => r.name) },
-        ),
-      )
-    : "";
+  const capsuleBlock = capsule ? formatHandoffPrompt(capsule) : "";
   const memoryBlock = memoryStore?.buildIndexPromptSection({ currentTaskId: taskId, readOnly: true }) ?? "";
   return [
     settingsBlock,
+    skillBlock,
     memoryBlock,
     `Task ${taskId} (Brief v${view.briefVersion}, Generation g${generation})`,
     "最终汇报使用用户的语言，先用简短结论说明改了什么、实际检查结果、是否仍有阻塞和是否需要用户操作。不要在正文重复任务编号、执行代次、运行编号、长分支名、完整 SHA 或本机绝对路径；这些技术依据由控制面单独提供。用户明确要求时再给出。不要把中间推理、工具协议或原始报错当成最终结论。",

@@ -15,40 +15,30 @@ import { useImeGuard } from "./ime.js";
 const MAX_ATTACHMENTS = 8;
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
+/** The same invocation is used in the slash menu and the skill library. */
+export function skillInvocation(skill: Pick<SkillRecord, "id" | "scope">) {
+  const workspace = skill.scope.startsWith("repo:") ? skill.scope.slice(5) + " " : "";
+  return "/" + skill.id + " " + workspace;
+}
+
 export interface ComposerDraft {
   text: string;
-  mode: "repo_delivery" | "sse_log";
-  selectedFolderId: string;
-  repoPath: string;
-  baseRef: string;
-  checkCommand: string;
   attachments: ChatAttachment[];
   uploadingCount: number;
 }
 
 export const EMPTY_COMPOSER_DRAFT: ComposerDraft = {
   text: "",
-  mode: "repo_delivery",
-  selectedFolderId: "__auto__",
-  repoPath: "",
-  baseRef: "main",
-  checkCommand: "",
   attachments: [],
   uploadingCount: 0,
 };
 
-export type ComposerSubmission =
-  | { kind: "sse_log"; text: string; executorId: string }
-  | {
-      kind: "repo_delivery";
-      text: string;
-      executorId: string;
-      model?: string;
-      sourcePath?: string;
-      baseRef?: string;
-      checkCommand?: string;
-      attachments?: ChatAttachment[];
-    };
+export interface ComposerSubmission {
+  text: string;
+  executorId: string;
+  model?: string;
+  attachments?: ChatAttachment[];
+}
 
 /**
  * Unified minimal composer shared by Main Chat and Task Detail:
@@ -110,38 +100,20 @@ export function Composer(props: {
   const savedModelForExecutor = props.settings?.assistant.executorModels[executorId] ?? "";
   const effectiveModel = modelOverride.trim() || savedModelForExecutor;
 
-  // Detect `/query` at the end of input to surface installed Skills cleanly.
-  const slashMatch = useMemo(() => {
-    if (slashDismissed) return null;
-    const match = text.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
-    if (!match) return null;
-    return { full: match[0], query: (match[1] ?? "").toLowerCase(), index: match.index ?? 0 };
-  }, [text, slashDismissed]);
-
+  const slashQuery = slashDismissed ? undefined : text.match(/^\/([\p{L}\p{N}._-]*)$/u)?.[1]?.toLowerCase();
   const slashItems = useMemo(() => {
-    if (!slashMatch) return [];
-    const enabled = (props.skills ?? []).filter((s) => s.enabled);
-    const q = slashMatch.query;
-    const filtered = enabled.filter((s) => {
-      if (!q) return true;
-      return (
-        s.id.toLowerCase().includes(q) ||
-        s.name.toLowerCase().includes(q) ||
-        (s.description ?? "").toLowerCase().includes(q)
-      );
-    });
-    return filtered.slice(0, 8);
-  }, [slashMatch, props.skills]);
+    if (slashQuery === undefined) return [];
+    return (props.skills ?? []).filter(skill => skill.enabled &&
+      [skill.id, skill.name, skill.description].some(value => value?.toLowerCase().includes(slashQuery))
+    ).slice(0, 8);
+  }, [slashQuery, props.skills]);
 
   useEffect(() => {
     setSlashIndex(0);
-  }, [slashMatch?.query, slashItems.length]);
+  }, [slashQuery, slashItems.length]);
 
   const applySlashSkill = (skill: SkillRecord) => {
-    if (!slashMatch) return;
-    const prefix = text.slice(0, slashMatch.index);
-    const leadingSpace = slashMatch.full.startsWith(" ") ? " " : "";
-    patchDraft({ text: `${prefix}${leadingSpace}/${skill.id} ` });
+    patchDraft({ text: props.inline ? "/" + skill.id + " " : skillInvocation(skill) });
     setSlashDismissed(false);
   };
 
@@ -204,7 +176,6 @@ export function Composer(props: {
     const trimmed = text.trim();
     const submittedAttachments = attachments.slice();
     props.onSubmit({
-      kind: "repo_delivery",
       text: trimmed,
       executorId,
       ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -216,7 +187,7 @@ export function Composer(props: {
   };
 
   const executorOptions = props.executors.length > 0 ? props.executors : [];
-  const placeholder = props.placeholder ?? "发消息或输入 / 唤起 Skill…";
+  const placeholder = props.placeholder ?? "告诉我你想做什么，输入 / 选择技能";
 
   const card = (
     <div
@@ -245,7 +216,7 @@ export function Composer(props: {
       {dragging && <div className="compose-drop-hint">松开添加附件</div>}
 
       {slashItems.length > 0 && (
-        <div className="slash-popover" role="listbox" aria-label="Skills">
+        <div className="slash-popover" role="listbox" aria-label="技能">
           {slashItems.map((skill, idx) => (
             <button
               key={skill.id}
@@ -259,7 +230,7 @@ export function Composer(props: {
               }}
             >
               <span className="mono slash-item-id">/{skill.id}</span>
-              {skill.description && <span className="muted slash-item-desc">{skill.description}</span>}
+              {skill.description && <span className="muted slash-item-desc">{skill.scope.startsWith("repo:") && "限 " + skill.scope.slice(5) + " · "}{skill.description}</span>}
             </button>
           ))}
         </div>
@@ -352,7 +323,7 @@ export function Composer(props: {
               }
               if (event.key === "Tab" || event.key === "Enter") {
                 event.preventDefault();
-                applySlashSkill(slashItems[slashIndex]!);
+                applySlashSkill(slashItems[slashIndex] ?? slashItems[0]!);
                 return;
               }
               if (event.key === "Escape") {

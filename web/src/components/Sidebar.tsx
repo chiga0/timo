@@ -1,38 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import type { ChatSessionSummary, InboxItem, TaskSummary } from "../api.js";
+import type { InboxItem, TaskSummary } from "../api.js";
 import { formatTaskStatus, isTerminalStatus, statusDot } from "../status.js";
 import { useImeGuard } from "./ime.js";
 
-function sessionLabel(session: ChatSessionSummary): string {
-  const title = session.title.trim();
-  return title || "新会话";
-}
-
-function formatSessionTime(raw: string | null): string {
-  if (!raw) return "";
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) return "";
-  const now = new Date();
-  const sameDay = date.toDateString() === now.toDateString();
-  return sameDay
-    ? date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
-    : date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
-}
-
 export function Sidebar(props: {
   tasks: TaskSummary[];
+  taskLoad: "loading" | "ready" | "error";
+  onRetryTasks: () => void;
   inbox: InboxItem[];
   selectedTaskId: string | null;
   chatActive: boolean;
-  hasChatMessages: boolean;
-  chatSessions: ChatSessionSummary[];
-  activeSessionId: string | null;
   onFocusMainChat: () => void;
-  onSelectSession: (sessionId: string) => void;
-  onNewSession: () => void;
-  onRenameSession: (sessionId: string, title: string) => void;
-  /** Removes the whole session (and its messages) after an explicit confirm. */
-  onDeleteSession: (sessionId: string) => void;
   onSelectTask: (taskId: string) => void;
   onRenameTask: (taskId: string, title: string) => void;
   onArchiveTask: (taskId: string, archived: boolean) => void;
@@ -44,27 +22,9 @@ export function Sidebar(props: {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [menuSessionId, setMenuSessionId] = useState<string | null>(null);
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
-  const [sessionDraft, setSessionDraft] = useState("");
-  const [confirmSessionDeleteId, setConfirmSessionDeleteId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const sessionRenameInputRef = useRef<HTMLInputElement | null>(null);
   const ime = useImeGuard();
-
-  useEffect(() => {
-    if (renamingSessionId) {
-      sessionRenameInputRef.current?.focus();
-      sessionRenameInputRef.current?.select();
-    }
-  }, [renamingSessionId]);
-
-  const commitSessionRename = (sessionId: string) => {
-    const next = sessionDraft.trim();
-    setRenamingSessionId(null);
-    props.onRenameSession(sessionId, next);
-  };
 
   // Filter out legacy conversational tasks (`assistant_chat`) from the background
   // task list so casual greetings never clutter background delivery tasks.
@@ -72,6 +32,7 @@ export function Sidebar(props: {
   const activeTasks = backgroundTasks.filter((t) => !t.archivedAt);
   const archivedTasks = backgroundTasks.filter((t) => Boolean(t.archivedAt));
   const visibleTasks = filter === "archived" ? archivedTasks : activeTasks;
+  const runningCount = activeTasks.filter(t => !isTerminalStatus(t.status)).length;
   const taskById = new Map(props.tasks.map((t) => [t.taskId, t]));
 
   useEffect(() => {
@@ -109,44 +70,29 @@ export function Sidebar(props: {
   return (
     <div className="sidebar-shell">
       <div className="sidebar-top">
-        <div className="row" style={{ gap: 6 }}>
-          <button
-            type="button"
-            className={props.chatActive ? "nav-primary-btn active" : "nav-primary-btn"}
-            onClick={props.onFocusMainChat}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-            </svg>
-            <span>主对话</span>
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            title="新建会话"
-            aria-label="新建会话"
-            onClick={props.onNewSession}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <path d="M12 5v14" />
-              <path d="M5 12h14" />
-            </svg>
-          </button>
-        </div>
+        <button
+          type="button"
+          className={props.chatActive ? "nav-primary-btn active" : "nav-primary-btn"}
+          aria-current={props.chatActive ? "page" : undefined}
+          onClick={props.onFocusMainChat}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>主对话</span>
+        </button>
       </div>
 
       <section className="sidebar-inbox" aria-label="待我处理">
         <div className="group-label" style={{ marginTop: 4 }}>
           <span>待我处理</span>
-          {props.inbox.length > 0 ? (
+          {props.taskLoad !== "ready" && !props.inbox.length ? null : props.inbox.length > 0 ? (
             <span className="badge-count mono">{props.inbox.length}</span>
           ) : (
             <span className="muted mono" style={{ marginLeft: "auto", fontSize: 11 }}>0</span>
           )}
         </div>
-        {props.inbox.length === 0 ? (
-          <div className="inbox-empty">暂无待处理项</div>
-        ) : (
+        {props.inbox.length > 0 && (
           <div className="nav-list sidebar-inbox-list">
             {props.inbox.map((item) => {
               const linked = taskById.get(item.taskId);
@@ -174,140 +120,8 @@ export function Sidebar(props: {
 
       <div className="sidebar-scroll">
         <div className="group-label">
-          <span>会话</span>
-          {props.chatSessions.length > 0 && <span className="muted mono" style={{ fontSize: 11 }}>{props.chatSessions.length}</span>}
-          <button
-            type="button"
-            className="sidebar-filter-btn"
-            style={{ marginLeft: "auto" }}
-            onClick={props.onNewSession}
-            title="新建会话"
-          >
-            + 新建
-          </button>
-        </div>
-        {props.chatSessions.length === 0 ? (
-          <div className="empty-box">暂无会话</div>
-        ) : (
-          <div className="nav-list">
-            {props.chatSessions.map((session) => {
-              const isActive = props.activeSessionId === session.sessionId;
-              const isRenaming = renamingSessionId === session.sessionId;
-              const isMenuOpen = menuSessionId === session.sessionId;
-              const isConfirmingDelete = confirmSessionDeleteId === session.sessionId;
-              return (
-                <div
-                  key={session.sessionId}
-                  className={["nav-item-wrap", isActive ? "active" : "", isMenuOpen ? "menu-open" : ""].filter(Boolean).join(" ")}
-                >
-                  {isRenaming ? (
-                    <div className="nav-rename-box">
-                      <input
-                        ref={sessionRenameInputRef}
-                        className="input"
-                        value={sessionDraft}
-                        placeholder="会话标题（留空则用首条消息）"
-                        maxLength={120}
-                        onChange={(event) => setSessionDraft(event.target.value)}
-                        {...ime.compositionProps}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" && !ime.isImeEvent(event)) {
-                            event.preventDefault();
-                            commitSessionRename(session.sessionId);
-                          } else if (event.key === "Escape") {
-                            event.preventDefault();
-                            setRenamingSessionId(null);
-                          }
-                        }}
-                        onBlur={() => commitSessionRename(session.sessionId)}
-                      />
-                    </div>
-                  ) : (
-                    <>
-                      <button type="button" className="nav-item-main" onClick={() => props.onSelectSession(session.sessionId)}>
-                        <span className="row" style={{ gap: 6, minWidth: 0 }}>
-                          <span className="t">{sessionLabel(session)}</span>
-                        </span>
-                        <span className="s">
-                          {session.messageCount > 0 ? `${session.messageCount} 条` : "空会话"}
-                          {formatSessionTime(session.lastMessageAt ?? session.updatedAt)
-                            ? ` · ${formatSessionTime(session.lastMessageAt ?? session.updatedAt)}`
-                            : ""}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="nav-item-more"
-                        aria-label="管理会话"
-                        title="管理会话"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setConfirmSessionDeleteId(null);
-                          setMenuSessionId((cur) => (cur === session.sessionId ? null : session.sessionId));
-                        }}
-                      >
-                        ⋯
-                      </button>
-                      {isMenuOpen && (
-                        <div className="task-menu" onClick={(event) => event.stopPropagation()}>
-                          {isConfirmingDelete ? (
-                            <div className="task-menu-confirm">
-                              <div className="small muted">
-                                删除会话将同时删除其 {session.messageCount} 条消息，不可恢复。其他会话不受影响。
-                              </div>
-                              <div className="row" style={{ justifyContent: "flex-end", gap: 6, marginTop: 6 }}>
-                                <button type="button" className="btn btn-sm" onClick={() => setConfirmSessionDeleteId(null)}>
-                                  取消
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-danger-solid btn-sm"
-                                  onClick={() => {
-                                    setMenuSessionId(null);
-                                    setConfirmSessionDeleteId(null);
-                                    props.onDeleteSession(session.sessionId);
-                                  }}
-                                >
-                                  删除会话
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className="task-menu-item"
-                                onClick={() => {
-                                  setMenuSessionId(null);
-                                  setRenamingSessionId(session.sessionId);
-                                  setSessionDraft(session.title);
-                                }}
-                              >
-                                重命名
-                              </button>
-                              <div className="task-menu-sep" />
-                              <button
-                                type="button"
-                                className="task-menu-item danger"
-                                onClick={() => setConfirmSessionDeleteId(session.sessionId)}
-                              >
-                                删除会话
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="group-label">
           <span>{filter === "archived" ? "已归档任务" : "任务"}</span>
-          {visibleTasks.length > 0 && <span className="muted mono" style={{ fontSize: 11 }}>{visibleTasks.length}</span>}
+          {filter === "active" && runningCount > 0 && <span className="muted">{runningCount} 项进行中</span>}
           <button
             type="button"
             className={filter === "archived" ? "sidebar-filter-btn active" : "sidebar-filter-btn"}
@@ -323,7 +137,14 @@ export function Sidebar(props: {
           </button>
         </div>
 
-        {visibleTasks.length === 0 ? (
+        {props.taskLoad === "error" && (
+          <div className="empty-box" role="alert">
+            任务更新失败。<button type="button" className="btn-link" onClick={props.onRetryTasks}>重试</button>
+          </div>
+        )}
+        {props.taskLoad === "loading" ? (
+          <div className="empty-box" role="status">正在加载任务…</div>
+        ) : visibleTasks.length === 0 ? props.taskLoad === "ready" && (
           <div className="empty-box">{filter === "archived" ? "暂无已归档任务" : "暂无后台任务"}</div>
         ) : (
           <div className="nav-list">

@@ -103,24 +103,11 @@ export async function serve(): Promise<void> {
   const chatBus = new ChatStreamBus();
   // Forward meaningful live worker progress to Main Chat so embedded Task Cards
   // update in real time with a single clean status line (never raw token spam).
-  runStreams.subscribeAll((event) => {
-    if (event.type === "text_delta" || event.summary.trim() === "") return;
-    chatBus.publish({
-      event: "task_progress",
-      data: { taskId: event.taskId, runId: event.runId, type: event.type, summary: event.summary, at: event.at },
-    });
-    const step = service.coordinator.stepInfoOf(event.taskId);
+  runStreams.subscribeProgress((progress) => {
+    chatBus.publish({ event: "task_progress", data: progress });
+    const step = service.coordinator.stepInfoOf(progress.taskId);
     if (step) {
-      chatBus.publish({
-        event: "task_progress",
-        data: {
-          taskId: step.parentId,
-          runId: event.runId,
-          type: event.type,
-          summary: `[${step.stepId}] ${event.summary}`,
-          at: event.at,
-        },
-      });
+      chatBus.publish({ event: "task_progress", data: { ...progress, taskId: step.parentId } });
     }
   });
   const executors = new ExecutorRegistry();
@@ -280,6 +267,7 @@ export async function serve(): Promise<void> {
   });
 
   const runner = new TaskRunner({
+    attachments,
     store,
     service,
     artifacts,

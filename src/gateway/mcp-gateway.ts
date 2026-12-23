@@ -54,6 +54,12 @@ export interface ProactiveSessionState {
 }
 
 export interface ChiefSession {
+  /** Only this turn's submitted text or this occurrence's assignment. Never resolve from chat history. */
+  currentMessage?: string;
+  /** 主对话本轮的指定会审成员。只能由服务端从设置读取。 */
+  pinnedReviewTeam?: string[];
+  /** Only the submitted turn may supply review evidence. Never read this from tool arguments. */
+  reviewAttachments?: import("../store/attachments.js").ReviewAttachmentRef[];
   /** 同一持久事件重试时沿用的派单幂等范围。 */
   idempotencyScope?: string;
   sessionId?: string;
@@ -62,6 +68,17 @@ export interface ChiefSession {
   readOnly?: boolean;
   proactiveState?: ProactiveSessionState;
 }
+
+// Apply the read-only boundary before evaluating Tier 0 and explicit grants.
+// The only local write here is the worker's own progress note.
+const REVIEW_TOOLS = new Set([
+  "timo_workspace_list",
+  "timo_worktree_list",
+  "timo_read_logs",
+  "timo_memory_list",
+  "timo_memory_read",
+  "timo_update_task_progress",
+]);
 
 const READ_ONLY_CHIEF_TOOLS = new Set([
   "timo_list_tasks",
@@ -247,9 +264,10 @@ export class CapabilityMcpGateway {
         && this.options.service.getTaskView(taskId)?.task.status === "running";
     }
     if (tool.name === "timo_ask_coordinator") return false;
-    if (!tool.requiredAction) return true;
     const view = this.options.service.getTaskView(taskId);
     if (!view) return false;
+    if (view.task.kind === "review" && !REVIEW_TOOLS.has(tool.name)) return false;
+    if (!tool.requiredAction) return true;
 
     // 1. Check explicit grants in the latest GrantRevision.
     const nowMs = Date.now();

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.js";
@@ -69,7 +69,7 @@ test("verification forcibly terminates a TERM-resistant process on timeout and u
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-async function fixture() {
+async function fixture(uncommitted = false) {
   const home = mkdtempSync(join(tmpdir(), "timo-native-recovery-"));
   const repo = join(home, "repo");
   execFileSync("git", ["init", "-q", "-b", "main", repo]);
@@ -86,7 +86,7 @@ async function fixture() {
   const prepared = workspaces.prepare(task.taskId, [{ name: "repo", sourcePath: repo, baseRef: "main" }]);
   const oldPath = prepared.repos[0]!.worktreePath;
   writeFileSync(join(oldPath, "app.txt"), "committed\n");
-  git(oldPath, "add", "."); git(oldPath, "commit", "-qm", "fix");
+  if (!uncommitted) { git(oldPath, "add", "."); git(oldPath, "commit", "-qm", "fix"); }
   const headSha = git(oldPath, "rev-parse", "HEAD");
   opened.service.updateRepoStates(task.taskId, [{ ...prepared.repos[0]!, headSha }]);
   let spawnCalls = 0;
@@ -355,3 +355,131 @@ test("stopping a live verification cancels it and a late pass cannot revive the 
     assert.equal(h.store.get(h.task.taskId)!.status, "stopped");
   } finally { await runner?.stop(); h.dispose(); }
 });
+
+for (const scenario of ["commit", "bad-commit", "still-dirty", "clean", "external", "link", "partial-index", "budget", "interrupted-streak"] as const) {
+  test(`two consecutive no-commit rejections respect local repair bounds: ${scenario}`, async () => {
+    const h = await fixture(true);
+    const id = h.task.taskId;
+    let runner: TaskRunner | undefined;
+    try {
+      const now = new Date().toISOString();
+      if (scenario === "clean") writeFileSync(join(h.oldPath, "app.txt"), "base\n");
+      else if (scenario === "link") symlinkSync(join(h.repo, "app.txt"), join(h.oldPath, "link"));
+      else writeFileSync(join(h.oldPath, "notes.txt"), "untracked");
+      if (scenario === "partial-index") {
+        git(h.oldPath, "add", "app.txt");
+        writeFileSync(join(h.oldPath, "app.txt"), "different unstaged work\n");
+      }
+      if (scenario === "external") {
+        h.store.ensureOperationIntent({ operationId: "mr", taskId: id, kind: "mr", operationKey: "mr", clientRequestId: "mr", payload: {}, now });
+        h.store.setOperationStatus("mr", "done", { mrId: "fixture" }, now);
+      }
+      if (scenario === "budget") h.store.setEvidence(id, "attemptsUsed", h.service.standingPolicy.budget.maxAttempts - 2, now);
+      const primary: string[] = [];
+      let alternate = 0;
+      h.adapter.spawn = async req => {
+        primary.push(req.prompt);
+        const failed = scenario === "interrupted-streak" && primary.length === 2;
+        return { runId: req.runId, externalId: null, status: failed ? "failed" : "succeeded", exitCode: failed ? 1 : 0, output: "index.lock denied" };
+      };
+      h.executors.register({ ...h.adapter, id: "alternate",
+        async probe() { return { id: "alternate", kind: "cli", available: true, capabilities: {} }; },
+        async spawn(req) {
+          alternate++;
+          assert.notEqual(req.cwd, h.oldPath);
+          assert.equal(readFileSync(join(req.cwd, "app.txt"), "utf8"), "committed\n");
+          assert.equal(readFileSync(join(req.cwd, "notes.txt"), "utf8"), "untracked");
+          assert.match(req.prompt, /no_committed_changes/);
+          if (scenario === "bad-commit") writeFileSync(join(req.cwd, "app.txt"), "wrong\n");
+          if (scenario !== "still-dirty") {
+            git(req.cwd, "add", "app.txt"); git(req.cwd, "commit", "-qm", "repair");
+          }
+          return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "已修复" };
+        },
+      });
+      await h.executors.probeAll();
+      runner = h.runner();
+      await runner.runOnce();
+      const switched = ["commit", "bad-commit", "still-dirty"].includes(scenario);
+      assert.equal(primary.length, switched || scenario === "budget" ? 2 : 3);
+      assert.match(primary[1]!, /no_committed_changes/);
+      assert.equal(h.store.executionFor(id)?.generation, switched ? 2 : 1);
+      if (switched) {
+        assert.equal(h.store.get(id)?.status, "waiting");
+        assert.equal(h.service.listInbox().length, 0);
+        assert.equal(readFileSync(join(h.oldPath, "app.txt"), "utf8"), "committed\n");
+        await runner.stop(); h.reopen(); runner = h.runner();
+        await runner.runOnce();
+        assert.equal(h.store.getEvidence(id, "attemptsUsed"), 3);
+      }
+      assert.equal(alternate, switched ? 1 : 0);
+      assert.equal(h.store.get(id)?.status, scenario === "commit" ? "completed" : "failed");
+      assert.equal(readFileSync(join(h.repo, "app.txt"), "utf8"), "base\n");
+    } finally { await runner?.stop(); h.dispose(); }
+  });
+}
+
+test("restart refuses to migrate an untracked symlink instead of copying bytes outside the worktree", async () => {
+  const h = await fixture();
+  let runner: TaskRunner | undefined;
+  try {
+    const now = new Date().toISOString();
+    const outside = join(h.home, "outside-fixture");
+    writeFileSync(outside, "fixture-private");
+    symlinkSync(outside, join(h.oldPath, "notes.txt"));
+    h.store.setStatus(h.task.taskId, "running", null, now);
+    h.store.setOperationStatus(h.task.taskId + ":dispatch", "in_flight", {}, now);
+    h.reopen();
+    runner = h.runner();
+    await runner.runOnce();
+    assert.equal(h.spawnCalls, 0);
+    assert.equal(h.store.get(h.task.taskId)?.status, "failed");
+    assert.equal(h.store.executionFor(h.task.taskId)?.generation, 1);
+    assert.equal(h.store.getEvidence(h.task.taskId, "handoffCapsule:g2"), undefined);
+    assert.equal(readFileSync(outside, "utf8"), "fixture-private");
+  } finally { await runner?.stop(); h.dispose(); }
+});
+
+for (const stopDuring of [2, 3]) {
+  test(`restart while verifying attempt ${stopDuring} carries the original delivery repair limit`, async () => {
+    const h = await fixture(true);
+    const id = h.task.taskId;
+    let runner = h.runner();
+    try {
+      // Interrupt after persisting the real checkpoint but before recording its verdict.
+      const run = h.service.verifiers.run.bind(h.service.verifiers);
+      h.service.verifiers.run = async (plan, context) => {
+        if (h.spawnCalls === stopDuring) await runner.stop(0);
+        return run(plan, context);
+      };
+      await runner.runOnce();
+      assert.equal(h.spawnCalls, stopDuring);
+      assert.equal(h.store.get(id)?.status, "verifying");
+      assert.deepEqual(h.store.getEvidence(id, "deliveryRepairBudget:g1"), { fromGeneration: 1, limit: 3 });
+      h.reopen();
+      runner = h.runner();
+      await runner.runOnce();
+      if (stopDuring === 2) {
+        assert.equal(h.store.executionFor(id)?.generation, 2);
+        assert.equal(h.store.getEvidence<{ remainingAttempts: number }>(id, "handoffCapsule:g2")?.remainingAttempts, 1);
+        await runner.runOnce();
+      }
+      assert.equal(h.spawnCalls, 3);
+      assert.equal(h.store.get(id)?.status, "failed");
+      assert.match(h.store.get(id)?.failureReason ?? "", /no_committed_changes/);
+      assert.equal(h.store.getEvidence(id, "attemptsUsed"), 3);
+      // Manual retries can start another series, but never erase attempts already charged to standing policy.
+      if (stopDuring === 2) {
+        const retry = await h.service.handoffTask(id, { toExecutor: "fake", workspaces: h.workspaces });
+        assert.equal(retry.capsule.remainingAttempts, 3);
+      } else {
+        h.service.retryTask(id);
+      }
+      await runner.runOnce();
+      assert.equal(h.spawnCalls, 6);
+      assert.equal(h.store.getEvidence(id, "attemptsUsed"), 6);
+    } finally {
+      await runner.stop(); h.dispose();
+    }
+  });
+}

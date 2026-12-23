@@ -9,7 +9,9 @@ import { defaultConfig } from "../src/config.js";
 import { TaskService } from "../src/service/task-service.js";
 import { TaskStore } from "../src/store/tasks.js";
 import { CapabilityMcpGateway } from "../src/gateway/mcp-gateway.js";
-import { registerPlatformTools } from "../src/gateway/tools.js";
+import { SettingsStore } from "../src/settings.js";
+import { WorkspaceManager } from "../src/workspace/manager.js";
+import { registerPlatformTools, registerWorkspaceTools } from "../src/gateway/tools.js";
 import { FakePlatformAdapter } from "../src/platform/adapter.js";
 import { PiAdapter } from "../src/adapters/pi.js";
 
@@ -239,5 +241,39 @@ exit 0
     if (prevProd === undefined) delete process.env.PROD_API_KEY;
     else process.env.PROD_API_KEY = prevProd;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ordinary reviews retain read tools but cannot widen authority or register workspaces via MCP", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "timo-review-gateway-"));
+  const { service, db } = TaskService.open(defaultConfig({}, home));
+  const settingsStore = new SettingsStore(home, {});
+  const gateway = new CapabilityMcpGateway({ service });
+  t.after(async () => {
+    await gateway.close();
+    service.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  registerWorkspaceTools(gateway, { settingsStore, workspaces: new WorkspaceManager({ home: join(home, "workspaces") }) });
+  registerPlatformTools(gateway, { service, store: new TaskStore(db), platform: new FakePlatformAdapter() });
+  await gateway.start();
+  const { taskId } = service.createTask({ kind: "review", requestId: "review-only", requestText: "检查本地资料" });
+  const mcp = await connectMcp(gateway.issueUrl(taskId, 1));
+  try {
+    const names = (await mcp.client.listTools()).tools.map((tool) => tool.name);
+    assert.deepEqual(names.sort(), ["timo_read_logs", "timo_workspace_list", "timo_worktree_list"]);
+    assert.equal((await mcp.client.callTool({ name: "timo_workspace_list", arguments: {} })).isError, false);
+    for (const [name, args] of [
+      ["timo_workspace_register_folder", { path: home }],
+      ["timo_request_grant", { action: "write_worktree" }],
+      ["timo_ask_coordinator", { question: "是否继续？" }],
+    ] as const) {
+      const result = await mcp.client.callTool({ name, arguments: args });
+      assert.equal(result.isError, true);
+      assert.equal(parseToolText(result).code, "PERMISSION_DENIED");
+    }
+    assert.deepEqual(settingsStore.load().folders, []);
+  } finally {
+    await mcp.close();
   }
 });

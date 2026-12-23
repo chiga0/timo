@@ -1,6 +1,18 @@
+import { ChatStore } from "../store/chat.js";
 import type { Database } from "../store/database.js";
 import type { EventInboxStore } from "./event-inbox.js";
 import { newId, sha256Hex, toIso } from "../util.js";
+
+export type TimerAction = "reminder" | "assistant";
+
+export function parseTimerAction(input: Record<string, unknown>): TimerAction {
+  if (input.dailyBriefing !== undefined || input.city !== undefined) {
+    throw new Error("旧版专属计划已停用，请用文字提醒或定时交办重新安排。");
+  }
+  if (input.action === undefined || input.action === "assistant") return "assistant";
+  if (input.action === "reminder") return "reminder";
+  throw new Error("请选择文字提醒或定时交办。");
+}
 
 export type TimerKind = "followup" | "schedule";
 export type TimerStatus = "active" | "done" | "cancelled";
@@ -26,6 +38,8 @@ export function parseMissedRunPolicy(value: unknown): MissedRunPolicy {
 }
 
 export interface TimerRecord {
+  action?: TimerAction;
+  legacyPaused?: boolean;
   missedRunPolicy: MissedRunPolicy;
   lastSkippedAt: string | null;
   timerId: string;
@@ -48,6 +62,7 @@ export interface TimerRecord {
 }
 
 export interface CreateTimerInput {
+  action?: TimerAction;
   missedRunPolicy?: MissedRunPolicy;
   idempotencyKey?: string;
   kind: TimerKind;
@@ -66,6 +81,7 @@ export interface CreateTimerInput {
 }
 
 interface TimerRow {
+  timer_action: TimerAction | "legacy_paused" | null;
   missed_run_strategy: MissedRunPolicy["strategy"];
   grace_minutes: number | null;
   last_skipped_at: string | null;
@@ -92,6 +108,8 @@ function toTimer(row: TimerRow): TimerRecord {
   return {
     missedRunPolicy: parseMissedRunPolicy({ strategy: row.missed_run_strategy, graceMinutes: row.grace_minutes ?? undefined }),
     lastSkippedAt: row.last_skipped_at,
+    action: row.timer_action === "legacy_paused" ? undefined : row.timer_action ?? undefined,
+    legacyPaused: row.timer_action === "legacy_paused" || undefined,
     timerId: row.timer_id,
     kind: row.kind,
     name: row.name,
@@ -269,6 +287,12 @@ function latestDue(timer: TimerRecord, nowMs: number, graceMs: number): number {
   return latest;
 }
 
+function scheduleKey(expr: string): string {
+  const cron = parseCronExpr(expr);
+  const fields = [cron.minutes, cron.hours, cron.doms, cron.months, cron.dows];
+  return JSON.stringify([cron.domWildcard || cron.dowWildcard, ...fields.map(field => [...field].sort((a, b) => a - b))]);
+}
+
 /**
  * Durable timer store for both one-shot Follow-ups and recurring Schedules.
  * Firing a timer NEVER invokes an LLM directly — it updates timer state and
@@ -277,6 +301,18 @@ function latestDue(timer: TimerRecord, nowMs: number, graceMs: number): number {
 export class TimerStore {
   constructor(private readonly db: Database) {}
 
+  canReport(eventId: string, sessionId: string | undefined): boolean {
+    return Boolean(sessionId && this.db.prepare(`SELECT 1 FROM event_inbox JOIN chat_sessions USING(session_id)
+      WHERE event_id = ? AND session_id = ? AND event_type = 'timer_fired' AND status IN ('pending', 'processing')`)
+      .get(eventId, sessionId));
+  }
+
+  private matchingSchedule(action: TimerAction, prompt: string, sessionId: string | null, cron: string, exceptId?: string) {
+    const key = scheduleKey(cron);
+    return this.list().find(t => t.timerId !== exceptId && t.action === action && t.sessionId === sessionId &&
+      t.prompt === prompt && t.cronExpr && scheduleKey(t.cronExpr) === key);
+  }
+
   create(input: CreateTimerInput): TimerRecord {
     const timerId = input.idempotencyKey ? `tmr-${sha256Hex(Buffer.from(input.idempotencyKey))}` : `tmr-${newId()}`;
     const existing = this.get(timerId);
@@ -284,6 +320,7 @@ export class TimerStore {
     const nowDate = input.now ? new Date(input.now) : new Date();
     const nowIso = toIso(nowDate);
     const name = input.name.trim();
+    const action = input.action;
     const prompt = input.prompt.trim();
     if (!name || !prompt) throw new Error("timer name and prompt are required");
 
@@ -322,13 +359,27 @@ export class TimerStore {
     }
 
     const policy = parseMissedRunPolicy(input.missedRunPolicy);
+    let sessionId = input.sessionId ?? null;
+    if (action) {
+      const chats = new ChatStore(this.db);
+      sessionId ??= chats.defaultSessionId();
+      if (!chats.getSession(sessionId)) throw new Error("接收会话已删除，请在主对话重新安排。");
+      const duplicate = cronExpr && this.matchingSchedule(action, prompt, sessionId, cronExpr);
+      if (duplicate) {
+        if (!duplicate.enabled) throw new Error("同一计划已暂停，请启用原计划或先取消。");
+        if (input.enabled === false || (input.missedRunPolicy && JSON.stringify(duplicate.missedRunPolicy) !== JSON.stringify(policy))) {
+          throw new Error("已存在相同计划，启用状态或补发策略不同，请先取消原计划再安排。");
+        }
+        return duplicate;
+      }
+    }
     const enabled = input.enabled === false ? 0 : 1;
     this.db
       .prepare(
         `INSERT INTO timers (
            timer_id, kind, name, prompt, cron_expr, interval_ms, next_run_at, last_run_at,
-           session_id, task_id, executor_id, model, enabled, status, run_count, created_at, updated_at, missed_run_strategy, grace_minutes
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?)`,
+           session_id, task_id, executor_id, model, enabled, status, run_count, created_at, updated_at, missed_run_strategy, grace_minutes, timer_action
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?)`,
       )
       .run(
         timerId,
@@ -338,7 +389,7 @@ export class TimerStore {
         cronExpr,
         intervalMs,
         nextRunAt,
-        input.sessionId ?? null,
+        sessionId,
         input.taskId ?? null,
         input.executorId ?? null,
         input.model ?? null,
@@ -347,6 +398,7 @@ export class TimerStore {
         nowIso,
         policy.strategy,
         policy.strategy === "latest" ? policy.graceMinutes! : null,
+        action ?? null,
       );
     return this.get(timerId)!;
   }
@@ -378,10 +430,18 @@ export class TimerStore {
     const existing = this.get(timerId);
     if (!existing) return undefined;
     const policy = patch.missedRunPolicy === undefined ? existing.missedRunPolicy : parseMissedRunPolicy(patch.missedRunPolicy);
+    if (existing.legacyPaused) throw new Error("旧版专属计划已停用，请用文字提醒或定时交办重新安排。");
+    if (existing.action && patch.enabled && !new ChatStore(this.db).getSession(existing.sessionId ?? "")) {
+      throw new Error("接收会话已删除，请在主对话重新安排。");
+    }
     const nowDate = patch.now ? new Date(patch.now) : new Date();
     const nowIso = toIso(nowDate);
     const nextCron = patch.cronExpr !== undefined ? patch.cronExpr.trim() || null : existing.cronExpr;
     if (nextCron) validateCronExpr(nextCron);
+    if (nextCron && existing.action && (patch.cronExpr || patch.prompt) &&
+      this.matchingSchedule(existing.action, patch.prompt?.trim() || existing.prompt, existing.sessionId, nextCron, timerId)) {
+      throw new Error("该时刻已安排相同计划，请选择其他时间。");
+    }
     let nextInterval = existing.intervalMs;
     if (patch.intervalMs !== undefined) {
       if (!Number.isFinite(patch.intervalMs) || patch.intervalMs < 1_000) {
@@ -398,7 +458,8 @@ export class TimerStore {
       const parsedMs = Date.parse(patch.nextRunAt.trim());
       if (!Number.isFinite(parsedMs)) throw new Error(`invalid nextRunAt timestamp: '${patch.nextRunAt}'`);
       nextRunAt = toIso(new Date(parsedMs));
-    } else if (existing.kind === "schedule" && (patch.cronExpr !== undefined || patch.intervalMs !== undefined)) {
+    } else if (existing.kind === "schedule" && (patch.cronExpr !== undefined || patch.intervalMs !== undefined ||
+      (existing.action && !existing.enabled && patch.enabled))) {
       if (nextCron) {
         nextRunAt = toIso(nextCronOccurrence(nextCron, nowDate));
       } else if (nextInterval) {
@@ -406,37 +467,56 @@ export class TimerStore {
       }
     }
 
-    this.db
-      .prepare(
-        `UPDATE timers
-         SET name = ?, prompt = ?, enabled = ?, cron_expr = ?, interval_ms = ?, next_run_at = ?, updated_at = ?, missed_run_strategy = ?, grace_minutes = ?
-         WHERE timer_id = ?`,
-      )
-      .run(
-        patch.name?.trim() || existing.name,
-        patch.prompt?.trim() || existing.prompt,
-        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
-        nextCron,
-        nextInterval,
-        nextRunAt,
-        nowIso,
-        policy.strategy,
-        policy.strategy === "latest" ? policy.graceMinutes! : null,
-        timerId,
-      );
-    return this.get(timerId);
+    return this.db.transaction(() => {
+      if (existing.action && patch.enabled === false) this.stopTimerDelivery(timerId, nowIso);
+      this.db
+        .prepare(
+          `UPDATE timers
+           SET name = ?, prompt = ?, enabled = ?, cron_expr = ?, interval_ms = ?, next_run_at = ?, updated_at = ?, missed_run_strategy = ?, grace_minutes = ?
+           WHERE timer_id = ?`,
+        )
+        .run(
+          patch.name?.trim() || existing.name,
+          patch.prompt?.trim() || existing.prompt,
+          patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+          nextCron,
+          nextInterval,
+          nextRunAt,
+          nowIso,
+          policy.strategy,
+          policy.strategy === "latest" ? policy.graceMinutes! : null,
+          timerId,
+        );
+      return this.get(timerId);
+    });
+  }
+
+  /** A stopped report must not return on resume, a lease retry, or at the end of quiet hours. */
+  private stopTimerDelivery(timerId: string, now: string): void {
+    const key = "timer:" + timerId;
+    this.db.prepare(`UPDATE event_inbox SET status = 'done', lease_owner = NULL, lease_until = NULL, updated_at = ?
+      WHERE inbox_key = ? AND event_type = 'timer_fired' AND status IN ('pending', 'processing')`).run(now, key);
+    this.db.prepare(`UPDATE message_outbox SET status = 'suppressed', updated_at = ?
+      WHERE status IN ('pending', 'deferred_quiet') AND dedupe_key IN (
+        SELECT 'event-message:timer:' || event_id FROM event_inbox WHERE inbox_key = ?)`).run(now, key);
   }
 
   cancel(timerId: string, now = toIso(new Date())): boolean {
-    const res = this.db
-      .prepare("UPDATE timers SET status = 'cancelled', enabled = 0, updated_at = ? WHERE timer_id = ? AND status = 'active'")
-      .run(now, timerId) as { changes?: number };
-    return Number(res.changes ?? 0) > 0;
+    return this.db.transaction(() => {
+      if (this.get(timerId)?.action) this.stopTimerDelivery(timerId, now);
+      const res = this.db
+        .prepare("UPDATE timers SET status = 'cancelled', enabled = 0, updated_at = ? WHERE timer_id = ? AND status = 'active'")
+        .run(now, timerId);
+      return Number(res.changes) > 0;
+    });
   }
 
   delete(timerId: string): boolean {
-    const res = this.db.prepare("DELETE FROM timers WHERE timer_id = ?").run(timerId) as { changes?: number };
-    return Number(res.changes ?? 0) > 0;
+    return this.db.transaction(() => {
+      if (this.get(timerId)?.action) this.stopTimerDelivery(timerId, toIso(new Date()));
+      const res = this.db.prepare("DELETE FROM timers WHERE timer_id = ?").run(timerId);
+      return Number(res.changes) > 0;
+    });
   }
 
   scanDue(now = new Date()): TimerRecord[] {
@@ -467,6 +547,7 @@ export class TimerStore {
     return this.db.transaction(() => {
       const timer = this.get(timerId);
       if (!timer || timer.status !== "active") return null;
+      if (timer.legacyPaused || (timer.action && !new ChatStore(this.db).getSession(timer.sessionId ?? ""))) return null;
       if (!options.force && (!timer.enabled || timer.nextRunAt > nowIso)) return null;
 
       let nextStatus: TimerStatus = timer.status;
@@ -521,6 +602,7 @@ export class TimerStore {
           kind: timer.kind,
           name: timer.name,
           prompt: timer.prompt,
+          action: timer.action,
           executorId: timer.executorId,
           model: timer.model,
           runCount: nextCount,

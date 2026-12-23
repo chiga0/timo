@@ -1,8 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CapabilityMcpGateway } from "../src/gateway/mcp-gateway.js";
+import { registerChiefTools } from "../src/gateway/chief-tools.js";
 import { defaultConfig } from "../src/config.js";
 import { AttachmentStore, MAX_ATTACHMENT_BYTES } from "../src/store/attachments.js";
 import { ChatStore, ChatStreamBus } from "../src/store/chat.js";
@@ -325,7 +327,10 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
         assert.equal(reviewRes.kind, "chat");
         await new Promise((r) => setTimeout(r, 40));
         assert.match(lastPrompt, /timo_delegate_task/);
-        assert.match(lastPrompt, /mode:\s*"review"/);
+        assert.match(lastPrompt, /mode\s*[:=]\s*"?review\b/);
+        assert.match(lastPrompt, /reviewPreset\s*=\s*deliberation/);
+        assert.match(lastPrompt, /continueFrom/);
+        assert.equal(service.listTasks().length, 0);
       } finally {
         service.close();
       }
@@ -342,6 +347,8 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
       let capturedPrompt = "";
       let capturedTmpDir = "";
       let createdScratchFile = "";
+      const source = mkdtempSync(join(dir, "source-"));
+      writeFileSync(join(source, "sample.txt"), "original");
       const reviewAdapter: ExecutionAdapter = {
         id: "review-exec",
         probe: async () => ({
@@ -353,6 +360,11 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
         spawn: async (req) => {
           capturedPrompt = req.prompt;
           capturedTmpDir = req.env?.TMPDIR ?? "";
+          assert.equal(req.cwd, capturedTmpDir);
+          assert.equal(req.cwd, realpathSync(capturedTmpDir));
+          assert.notEqual(req.cwd, source);
+          assert.deepEqual(req.review?.sourceDirs, [source]);
+          assert.ok(req.prompt.includes(source));
           if (capturedTmpDir) {
             createdScratchFile = join(capturedTmpDir, "mr-clone.txt");
             writeFileSync(createdScratchFile, "temporary clone artifact", "utf8");
@@ -388,6 +400,7 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
       try {
         const created = service.createTask({
           requestId: "review-tmpdir-test",
+          repos: [{ name: "source", sourcePath: source, baseRef: "HEAD" }],
           kind: "review",
           requestText: "评审 MR 42",
           executorId: "review-exec",
@@ -396,6 +409,8 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
         const detail = service.getTask(created.taskId);
         assert.equal(detail.status, "completed");
         assert.ok(capturedPrompt.includes("ask_user_question"), "review prompt must explicitly forbid ask_user_question");
+        assert.match(capturedPrompt, /材料内部一致.*不能证明数据完整/);
+        assert.match(capturedPrompt, /反查每个解释/);
         assert.ok(capturedTmpDir.length > 0, "review worker must receive isolated TMPDIR");
         assert.ok(capturedPrompt.includes(capturedTmpDir), "review prompt must point worker to $TMPDIR");
         assert.equal(existsSync(createdScratchFile), false, "scratch files inside $TMPDIR must be auto-cleaned");
@@ -522,4 +537,126 @@ describe("Chat Attachments: storage, safety, persistence and prompt injection", 
       }
     });
   });
+});
+
+describe("review attachment isolation", () => {
+  it("rejects oversized, redirected, or symlinked attachments and metadata", async () => {
+    await withTempDir(home => {
+      const attachments = new AttachmentStore(home);
+      const save = () => attachments.saveBase64({ name: "sample.png", mimeType: "image/png", dataBase64: TINY_PNG_BASE64 });
+      const selected = save();
+      const other = save();
+      const meta = join(attachments.dir, selected.id + ".meta.json");
+      assert.equal(attachments.captureReview(Array(9).fill(selected.id)), null);
+      truncateSync(selected.filePath, MAX_ATTACHMENT_BYTES + 1);
+      assert.equal(attachments.captureReview([selected.id]), null);
+      rmSync(selected.filePath);
+      symlinkSync(other.filePath, selected.filePath);
+      assert.equal(attachments.captureReview([selected.id]), null);
+      writeFileSync(meta, JSON.stringify({ ...selected, filePath: other.filePath }));
+      assert.equal(attachments.captureReview([selected.id]), null);
+      rmSync(meta);
+      symlinkSync(join(attachments.dir, other.id + ".meta.json"), meta);
+      assert.equal(attachments.captureReview([selected.id]), null);
+    });
+  });
+
+  for (const mode of ["后台", "会审", "changed"] as const) {
+    it(`stages only selected materials in each review cwd and cleans them up: ${mode}`, async () => {
+      await withTempDir(async home => {
+        const opened = TaskService.open(defaultConfig({}, home));
+        const { service, db } = opened;
+        const chatStore = new ChatStore(db);
+        const attachments = new AttachmentStore(home);
+        const chatBus = new ChatStreamBus();
+        const gateway = new CapabilityMcpGateway({ service });
+        registerChiefTools(gateway, { service, chatStore, chatBus });
+        await gateway.start();
+        const selected = attachments.saveBase64({ name: "示例.png", mimeType: "image/png", dataBase64: TINY_PNG_BASE64 });
+        const ignored = attachments.saveBase64({ name: "ignored.png", mimeType: "image/png", dataBase64: TINY_PNG_BASE64 });
+        const log = attachments.saveBase64({ name: "sample.log", mimeType: "text/plain", dataBase64: Buffer.from("F42 token=sample-secret").toString("base64") });
+        const executors = new ExecutorRegistry();
+        const chat = new MainChatRunner({ home, service, chatStore, attachments, chatBus, executors, mcpGateway: gateway });
+        const captures: Array<{ cwd: string; prompt: string; files: string[]; image: Buffer; permissions: number }> = [];
+        let chiefPrompt = "";
+        const delegated: string[] = [];
+        executors.register({
+          id: "opencode",
+          async probe() { return { id: "opencode", kind: "cli", available: true, capabilities: {} }; },
+          async spawn(req) {
+            if (!req.review) {
+              chiefPrompt = req.prompt;
+              const args = { mode: "review", requestText: "分析所选资料", ...(mode === "会审" ? { reviewPreset: "deliberation" } : {}) };
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const response = await fetch(req.mcpGatewayUrl + "/call", {
+                  method: "POST", headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ tool: "timo_delegate_task", args }),
+                });
+                const result = await response.json() as { data: { taskId: string } };
+                delegated.push(result.data.taskId);
+              }
+              return { runId: req.runId, status: "succeeded", externalId: null, exitCode: 0, output: "分析已安排" };
+            }
+            const dir = join(req.cwd, readdirSync(req.cwd)[0]!);
+            const imagePath = join(dir, "file-1.png");
+            captures.push({ cwd: req.cwd, prompt: req.prompt, files: readdirSync(dir).sort(),
+              image: readFileSync(imagePath), permissions: statSync(imagePath).mode & 0o777 });
+            return { runId: req.runId, status: "succeeded", externalId: null, exitCode: 0, output: "检查完成" };
+          },
+          async resume() { throw new Error("unexpected resume"); },
+          async steer() { return { accepted: false }; },
+          async interrupt() { return { interrupted: false }; },
+        });
+        await executors.probeAll();
+        const runner = new TaskRunner({
+          ...opened, store: new TaskStore(db), artifacts: ArtifactStore.create(home), attachments, executors,
+          t3: null, clientFactory: async () => { throw new Error("unused"); }, pollIntervalMs: 10, waitTimeoutMs: 10,
+          runDeadlineMs: 0, watchdog: null, log() {},
+        });
+        try {
+          assert.throws(() => chat.send({ text: "检查附件", attachmentIds: ["missing"] }), /附件不可用/);
+          assert.equal(chatStore.list().length, 0);
+          const done = new Promise<void>(resolve => {
+            const off = chatBus.subscribe(frame => {
+              if (frame.event === "chat_done") { off(); resolve(); }
+            });
+          });
+          const sent = chat.send({ text: mode === "会审" ? "请小队审议附件" : "请帮我分析附件",
+            executorId: "opencode", attachmentIds: [selected.id, log.id] });
+          assert.equal(sent.kind, "chat");
+          await done;
+          assert.equal(chatStore.get(sent.assistantMessage.messageId)?.status, "done");
+          assert.match(chiefPrompt, /F42/);
+          assert.doesNotMatch(chiefPrompt, /sample-secret|ignored.png/);
+          const taskId = delegated[0];
+          assert.ok(taskId);
+          assert.deepEqual(delegated, [taskId, taskId]);
+          assert.deepEqual(chatStore.list().filter(m => m.role === "task_card").map(m => m.taskId), [taskId]);
+          assert.equal(service.getTask(taskId).requestText, "分析所选资料");
+          if (mode === "changed") writeFileSync(log.filePath, Buffer.alloc(log.sizeBytes, 65));
+          for (let i = 0; i < 6; i++) await runner.runOnce();
+          assert.equal(service.getTask(taskId).status, mode === "changed" ? "failed" : "completed");
+          assert.equal(captures.length, mode === "changed" ? 0 : mode === "会审" ? 6 : 1);
+          assert.equal(new Set(captures.map(c => c.cwd)).size, captures.length);
+          for (const capture of captures) {
+            assert.equal(existsSync(capture.cwd), false);
+            assert.equal(capture.permissions, 0o400);
+            assert.deepEqual(capture.files, ["file-1.png", "file-2.log"]);
+            assert.deepEqual(capture.image, Buffer.from(TINY_PNG_BASE64, "base64"));
+            assert.ok(capture.prompt.includes(capture.cwd + "/inputs-"));
+            assert.match(capture.prompt, /file-1.png/);
+            assert.match(capture.prompt, /F42/);
+            assert.doesNotMatch(capture.prompt, /sample-secret|ignored.png/);
+            assert.equal(capture.prompt.includes(attachments.dir), false);
+          }
+          assert.ok(existsSync(selected.filePath) && existsSync(ignored.filePath));
+        } finally {
+          await chat.shutdown();
+          await runner.stop();
+          await gateway.close();
+          service.close();
+        }
+      });
+    });
+  }
 });

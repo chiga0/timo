@@ -67,10 +67,16 @@ export function loadPolicyFile(home: string): LoadedPolicy {
 // Secrets are NEVER stored in settings.json or SQLite, and NEVER exposed to Workers.
 // ---------------------------------------------------------------------------
 
+export function isReviewTeam(team: unknown): team is string[] {
+  return Array.isArray(team) && (team.length === 2 || team.length === 3)
+    && team.every((id) => ["codex", "qwen-code", "pi", "opencode"].includes(id));
+}
+
 export interface AssistantSettings {
   defaultExecutor: string;
   /** Per-executor optional model override, e.g. `{ "codex": "gpt-5.4" }`. */
   executorModels: Record<string, string>;
+  teamExecutors?: string[];
   /** Global custom prompt / team conventions injected when dispatching tasks. */
   systemPrompt: string;
   defaultMaxRepairRounds: number;
@@ -489,6 +495,7 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
     assistant: {
       defaultExecutor: cleanString(assistantRaw.defaultExecutor) || base.assistant.defaultExecutor,
       executorModels,
+      ...(isReviewTeam(assistantRaw.teamExecutors) ? { teamExecutors: assistantRaw.teamExecutors } : {}),
       systemPrompt: typeof assistantRaw.systemPrompt === "string" ? assistantRaw.systemPrompt.trim() : "",
       defaultMaxRepairRounds,
     },

@@ -184,8 +184,23 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       "stream-json",
       "--include-partial-messages",
       "--approval-mode",
-      this.approvalMode,
+      request.review ? "plan" : this.approvalMode,
     ];
+    if (request.review) {
+      // Plan mode still advertises secondary agents, worktree management and desktop tools.
+      args.push("--exclude-tools",
+        "run_shell_command", "write_file", "edit", "exit_plan_mode", "notebook_edit", "agent", "create_sub_session",
+        "cron_create", "cron_delete", "cron_list", "enter_worktree", "exit_worktree", "record_artifact", "send_message",
+        "task_stop", "todo_write", "update_goal", "loop_wakeup", "skill", "tool_search",
+        // Direct stream-json has no interactive approval handler. The Timo gateway
+        // provides tools, not MCP resources. A resource read can wait indefinitely.
+        "read_mcp_resource", "ask_user_question",
+        "computer_use__click", "computer_use__double_click", "computer_use__right_click", "computer_use__drag",
+        "computer_use__press_key", "computer_use__hotkey", "computer_use__type_text", "computer_use__set_value",
+        "computer_use__launch_app", "computer_use__kill_app", "computer_use__start_session", "computer_use__replay_trajectory",
+      );
+      for (const dir of request.review.sourceDirs) args.push("--include-directories", dir);
+    }
     if (resumeSessionId) {
       args.push("--resume", resumeSessionId);
     }
@@ -215,6 +230,7 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       QWEN_CODE_SUPPRESS_YOLO_WARNING: "1",
       ...(request.mcpGatewayUrl ? { TIMO_MCP_GATEWAY_URL: request.mcpGatewayUrl } : {}),
       ...(request.env ?? {}),
+      ...(request.review ? { QWEN_COMPUTER_USE_AUTO_APPROVE: "0" } : {}),
     });
 
     const child = spawn(binary, args, {
@@ -285,7 +301,8 @@ export class QwenCodeAdapter implements ExecutionAdapter {
             if (parsed.sessionId) {
               externalId = parsed.sessionId;
               run.sessionId = parsed.sessionId;
-              this.sessions.set(request.runId, {
+              // Review scratch directories are discarded after the run. Never resume with delivery permissions.
+              if (!request.review) this.sessions.set(request.runId, {
                 sessionId: parsed.sessionId,
                 cwd: request.cwd,
                 taskId: request.taskId,
@@ -300,6 +317,9 @@ export class QwenCodeAdapter implements ExecutionAdapter {
             if (parsed.turnFinished) {
               run.pendingTurns = Math.max(0, run.pendingTurns - 1);
               if (run.pendingTurns === 0) {
+                // Qwen can emit a prose frame and the next tool call separately.
+                // Only the final result confirms that the turn is actually over.
+                if (!resultError && output.trim()) emit("status", "已生成结论正文，等待执行器收尾…");
                 if (child.stdin.writable && !child.stdin.writableEnded) {
                   child.stdin.end();
                 }
@@ -390,7 +410,6 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       const content = Array.isArray(message?.content) ? message!.content : [];
       const events: Array<{ type: RunStreamEventType; summary: string; data?: unknown }> = [];
       const texts: string[] = [];
-      let hasToolUse = false;
       for (const item of content) {
         const block = item as Record<string, unknown>;
         if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") {
@@ -398,7 +417,6 @@ export class QwenCodeAdapter implements ExecutionAdapter {
         } else if (block.type === "text" && typeof block.text === "string" && block.text.trim() !== "") {
           texts.push(block.text);
         } else if (block.type === "tool_use") {
-          hasToolUse = true;
           const name = typeof block.name === "string" ? block.name : "tool";
           const input = block.input;
           events.push({ type: "tool_call", summary: formatToolCallSummary(name, input), data: input });
@@ -411,11 +429,6 @@ export class QwenCodeAdapter implements ExecutionAdapter {
       const joined = texts.join("\n").trim();
       if (joined !== "") {
         events.push({ type: "thinking", summary: joined, data: { fullText: joined } });
-        // When an assistant turn finishes writing prose with no follow-up tool call,
-        // emit an explicit settling status so the UI stays informative during CLI teardown.
-        if (!hasToolUse) {
-          events.push({ type: "status", summary: "已生成结论正文，等待执行器收尾…" });
-        }
       }
       if (events.length === 0) return sessionId ? { sessionId, events: [] } : null;
       return { sessionId, events, finalText: joined !== "" ? joined : undefined };

@@ -39,7 +39,11 @@ test("DeferredCallStore & RiskClassifier: blocks destructive args, escalates pro
     });
 
     await gateway.start();
-    const task = service.createTask({ requestId: "def-1", kind: "review", requestText: "Test deferred calls" });
+    // A review cannot invoke arbitrary tools. Exercise risk classification after the tool-visibility gate.
+    const task = service.createTask({
+      requestId: "def-1", kind: "repo_delivery", requestText: "Test deferred calls",
+      repos: [{ name: "fixture", sourcePath: home, baseRef: "HEAD" }],
+    });
     const client = new McpClient({ name: "worker-risk", version: "1" });
     try {
       await client.connect(new StreamableHTTPClientTransport(new URL(gateway.issueUrl(task.taskId, 1))));

@@ -473,7 +473,7 @@ export function TaskDetailView(props: {
                     {detail.reviewSteps.map(step => (
                       <div key={step.taskId} className="stack" style={{ overflowWrap: "anywhere" }}>
                         <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <strong>{step.id} · {agentLabel(step.executorId)} · {step.waitingReason === "coordinating" ? "等待前置步骤或空位" : formatTaskStatus(step.status, step.waitingReason)}</strong>
+                          <strong>{stepLabel(detail, step.id)} · {agentLabel(step.executorId)} · {step.waitingReason === "coordinating" ? "等待前置步骤或空位" : formatTaskStatus(step.status, step.waitingReason)}</strong>
                           {detail.coordinated && (detail.status === "failed" || detail.status === "stopped") && (step.status === "failed" || step.status === "stopped") && props.onRetryCoordinatedSteps && (
                             <button
                               type="button"
@@ -484,8 +484,11 @@ export function TaskDetailView(props: {
                             </button>
                           )}
                         </div>
+                        {step.lastActivityAt && step.waitingReason !== "coordinating" && (
+                          <span className="muted">最近活动 <time dateTime={step.lastActivityAt}>{formatDateTime(step.lastActivityAt)}</time></span>
+                        )}
                         <div>{step.requestText}</div>
-                        {step.dependsOn.length > 0 && <span className="muted">依据前序报告 · {step.dependsOn.join("、")}</span>}
+                        {step.dependsOn.length > 0 && <span className="muted">依据前序报告 · {step.dependsOn.map(id => stepLabel(detail, id)).join("、")}</span>}
                         {step.report && <details><summary>查看分析报告</summary><Markdown content={step.report} /></details>}
                         {step.question && <form key={step.question.id} className="stack" onSubmit={event => {
                           event.preventDefault();
@@ -815,6 +818,19 @@ export function TaskDetailView(props: {
       />
     </div>
   );
+}
+
+function stepLabel(task: TaskDetail, id: string): string {
+  if (!task.deliberation) return id;
+  const labels: Record<string, string> = {
+    "proposal-A": "提案 A · 快速交付",
+    "proposal-B": "提案 B · 长期可靠性",
+    "A-reviews-B": "A 审查方案 B",
+    "B-reviews-A": "B 审查方案 A",
+    revision: "综合修订",
+    decision: "最终裁决",
+  };
+  return labels[id] ?? id;
 }
 
 function shortSha(sha: string | null | undefined): string {

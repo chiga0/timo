@@ -22,11 +22,6 @@ export function summarizeTaskTitle(raw: string, kind: TaskKind, taskId: string):
   return cleaned.length > 48 ? `${cleaned.slice(0, 47)}…` : cleaned;
 }
 
-function pendingQuestion(store: TaskStore, taskId: string) {
-  if (store.get(taskId)?.waitingReason !== "clarification") return undefined;
-  return store.getEvidence<{ id: string; text: string }>(taskId, "reviewQuestion");
-}
-
 export function buildReviewSummary(
   store: TaskStore,
   coordinator: TaskCoordinator,
@@ -37,19 +32,35 @@ export function buildReviewSummary(
   const progress = taskProgress(store, taskId);
   const steps = preloadedSteps ?? coordinator.children(taskId);
   if (!steps.length) return { progress };
-  const reviewSteps = steps.map((step) => ({
-    ...step,
-    question: pendingQuestion(store, step.taskId),
-    report: details && step.status === "completed" ? store.get(step.taskId)?.result?.assistantText : undefined,
-  }));
-  if (store.get(taskId)?.waitingReason === "coordinating") {
+  const deliberation = store.getEvidence<string>(taskId, "reviewPreset") === "deliberation";
+  const task = store.get(taskId);
+  const coordinating = task?.waitingReason === "coordinating";
+  const reviewSteps = steps.map((step) => {
+    const child = coordinating || details ? store.get(step.taskId) : undefined;
+    const activity = child && store.getEvidence<string>(step.taskId, "lastActivityAt");
+    const lastActivityAt = child && activity && Date.parse(activity) > Date.parse(child.updatedAt)
+      ? activity : child?.updatedAt;
+    if (coordinating && lastActivityAt && Date.parse(lastActivityAt) > Date.parse(progress.lastActivityAt)) {
+      progress.lastActivityAt = lastActivityAt;
+    }
+    return {
+      ...step,
+      lastActivityAt,
+      question: step.waitingReason === "clarification"
+        ? store.getEvidence<{ id: string; text: string }>(step.taskId, "reviewQuestion") : undefined,
+      report: details && step.status === "completed" ? child?.result?.assistantText : undefined,
+    };
+  });
+  if (coordinating) {
     const count = steps.filter((s) => s.status === "completed").length;
-    progress.completed = `已完成 ${count}/${steps.length} 项分析`;
+    const delivery = task.kind === "repo_delivery";
+    const label = delivery ? "协作开发中" : deliberation ? "小队会审中" : "协作分析中";
+    progress.completed = `已完成 ${count}/${steps.length} 项${delivery ? "开发" : deliberation ? "会审步骤" : "分析"}`;
     progress.needsUser = reviewSteps.some((s) => s.question);
-    progress.current = progress.needsUser ? "需要你补充信息" : `协作分析中 · ${progress.completed}`;
-    progress.next = progress.needsUser ? "在下方回答问题后继续" : "各项分析完成后，将在这里汇总报告";
+    progress.current = progress.needsUser ? "需要你补充信息" : `${label} · ${progress.completed}`;
+    progress.next = progress.needsUser ? "在协作分工中回答问题后继续" : delivery ? "合并各项改动后，独立验收组合结果" : deliberation ? "交叉评审和修订完成后，由裁决者汇总" : "各项分析完成后，将在这里汇总报告";
   }
-  return { coordinated: true, progress, ...(details ? { reviewSteps } : {}) };
+  return { coordinated: true, progress, ...(details ? { reviewSteps, deliberation } : {}) };
 }
 
 export function buildTaskDetail(

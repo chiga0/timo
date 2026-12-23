@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Api,
   readSessionToken,
@@ -61,6 +61,7 @@ export function SettingsView(props: {
   resultReminders: boolean;
   onResultRemindersChange: (enabled: boolean) => void;
   onRefreshProviders: () => Promise<void>;
+  onUseSkill: (skill: SkillRecord) => string | undefined;
   onRefreshSkills: () => Promise<void>;
   onSaveSkill: (input: { id?: string; name: string; description: string; content: string; scope?: string }) => Promise<void>;
   onUpdateSkill: (id: string, patch: { enabled?: boolean; scope?: string }) => Promise<void>;
@@ -77,17 +78,17 @@ export function SettingsView(props: {
   onTestConnection: (connectionId: string) => Promise<{ ok: boolean; message: string }>;
 }): React.JSX.Element {
   const [section, setSection] = useState<SettingsSection>(props.initialSection ?? "assistant");
-  const [draft, setDraft] = useState<TimoUserSettings>(props.payload?.settings ?? EMPTY_SETTINGS);
+  // A background task refresh can replace props.payload on every progress event.
+  // Follow the server until the first local edit, then keep the draft until saved.
+  const [edits, setEdits] = useState<TimoUserSettings | null>(null);
+  const saved = props.payload?.settings ?? EMPTY_SETTINGS;
+  const draft = edits ?? saved;
+  const setDraft: React.Dispatch<React.SetStateAction<TimoUserSettings>> = (update) =>
+    setEdits(current => typeof update === "function" ? update(current ?? saved) : update);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const api = useMemo(() => new Api(readSessionToken()), []);
-
-  useEffect(() => {
-    if (props.payload?.settings) {
-      setDraft(props.payload.settings);
-    }
-  }, [props.payload?.settings]);
 
   const formatError = (err: unknown): string => {
     const raw = err instanceof Error ? err.message : String(err);
@@ -103,6 +104,7 @@ export function SettingsView(props: {
     setErrorMsg(null);
     try {
       await props.onSaveSettings(next);
+      setEdits(current => current === edits ? null : current);
       setNotice(msg);
       return true;
     } catch (err) {
@@ -212,6 +214,7 @@ export function SettingsView(props: {
               draft={draft}
               setDraft={setDraft}
               executorIds={executorIds}
+              availableExecutors={props.executors.filter((e) => e.available).map((e) => e.id)}
               executorProviders={props.executorProviders}
               saving={saving}
               onRefreshProviders={props.onRefreshProviders}
@@ -267,6 +270,7 @@ export function SettingsView(props: {
               saving={saving}
               setSaving={setSaving}
               onPersist={persist}
+              onUseSkill={skill => edits ? "你有尚未保存的设置，请先保存。" : props.onUseSkill(skill)}
               onRefreshSkills={props.onRefreshSkills}
               onSaveSkill={props.onSaveSkill}
               onUpdateSkill={props.onUpdateSkill}

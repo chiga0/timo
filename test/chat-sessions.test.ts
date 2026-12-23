@@ -1,3 +1,6 @@
+import { EventInboxStore } from "../src/always-on/event-inbox.js";
+import { SettingsStore } from "../src/settings.js";
+import { AttachmentStore } from "../src/store/attachments.js";
 import { test } from "node:test";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -113,7 +116,7 @@ test("migration adopts every legacy chat message into one default session titled
     const adopted = store.list(50, DEFAULT_CHAT_SESSION_ID);
     assert.deepEqual(adopted.map((m) => m.messageId), ["m1", "m2"]);
     assert.ok(adopted.every((m) => m.sessionId === DEFAULT_CHAT_SESSION_ID));
-    // Bare list() falls back to the most recent session, so legacy callers keep working.
+    // Bare list() uses the pinned conversation, so legacy callers keep working.
     assert.equal(store.list(50).length, 2);
 
     // Idempotent: replaying the migration never duplicates the default session.
@@ -484,6 +487,250 @@ test("separate sessions run concurrently, while same-session turns queue and del
       releaseA();
       await runner.stop();
       service.close();
+    }
+  });
+});
+
+test("upgrade pins the last conversation with messages, even after legacy writes, clearing and restart", async () => {
+  await withTempDir((dir) => {
+    const db = openDb(dir);
+    const store = new ChatStore(db);
+    const old = store.createSession("旧话题").sessionId;
+    const main = store.createSession("进行中").sessionId;
+    store.append({ sessionId: old, role: "user", content: "旧记录", now: "2026-01-01T00:00:00Z" });
+    store.append({ sessionId: main, role: "user", content: "保留上下文", now: "2026-01-02T00:00:00Z" });
+    store.createSession("空话题", { now: "2026-01-04T00:00:00Z" });
+
+    // Re-run only the new migration against a populated multi-session database.
+    db.exec("DROP TABLE main_chat_view; DELETE FROM schema_migrations WHERE id='main-chat-view'");
+    migrate(db);
+    store.append({ sessionId: old, role: "assistant", content: "迟到的通知" });
+    assert.equal(store.defaultSessionId(), main);
+    const card = store.append({ role: "task_card", taskId: "fixture" });
+    const view = store.setMainView("clear")!;
+    assert.equal(view.hiddenThrough, card.sequence);
+    db.raw.close();
+
+    const reopened = openDb(dir);
+    try {
+      const chats = new ChatStore(reopened);
+      assert.deepEqual(chats.mainView(), view);
+      chats.removeByTaskId("fixture");
+      const followUp = chats.append({ role: "user", content: "继续" });
+      assert.equal(followUp.sessionId, main);
+      assert.ok(followUp.sequence! > view.hiddenThrough);
+      assert.deepEqual(chats.contextBefore(main, followUp.messageId).map(m => m.content), ["保留上下文"]);
+      assert.deepEqual(chats.list(10, old).map(m => m.content), ["旧记录", "迟到的通知"]);
+    } finally {
+      reopened.raw.close();
+    }
+  });
+});
+
+test("clear and restore affect only the displayed page, preserving context, attachments, cards and new work", async () => {
+  await withTempDir(async (home) => {
+    const { service, db, bus, writer } = TaskService.open(defaultConfig({}, home));
+    const chatStore = new ChatStore(db);
+    const chatBus = new ChatStreamBus();
+    const attachments = new AttachmentStore(home);
+    const { adapter, prompts } = echoAdapter({ "继续上文": "记得" });
+    const executors = new ExecutorRegistry();
+    executors.register(adapter);
+    await executors.probeAll();
+    const chatRunner = new MainChatRunner({ home, service, chatStore, chatBus, attachments, executors });
+    const router = new Router();
+    registerApi(router, { service, ledger: writer.ledger, bus, startedAt: new Date().toISOString(),
+      t3Configured: false, chatStore, chatBus, chatRunner, attachments });
+    const token = newSessionToken();
+    const listener = await startListener({ router, target: { host: "127.0.0.1", port: 0 }, token });
+    const url = `http://127.0.0.1:${listener.port}/api/chat`;
+    const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+    const call = async (path = "", body?: object, status = 200, method = body ? "POST" : "GET") => {
+      const response = await fetch(url + path, { method, headers, body: JSON.stringify(body) });
+      assert.equal(response.status, status);
+      return await response.json() as {
+        messages: Array<{ messageId: string; content: string; taskId: string | null }>; nextBefore: string | null; hasMore: boolean;
+        sessionId: string; viewVersion: number; hiddenThrough: number; taskId: string;
+      };
+    };
+    const stream = new AbortController();
+    try {
+      const { sessionId, viewVersion } = await call();
+      const legacy = chatStore.createSession("旧会话").sessionId;
+      chatStore.append({ sessionId: legacy, role: "user", content: "不应拼接旧话题" });
+      const file = attachments.saveBase64({ name: "note.txt", dataBase64: Buffer.from("原始附件").toString("base64") });
+      const first = chatStore.append({ role: "user", content: "记住合成项目蓝莓", attachments: [file] });
+      const task = service.createTask({ kind: "review", requestId: "before-clear", requestText: "整理项目" });
+      chatStore.append({ role: "task_card", content: "整理项目", taskId: task.taskId });
+      const original = await call("?limit=1");
+      const sse = await fetch(url + "/stream", { headers, signal: stream.signal });
+      const cleared = await call("/clear", { sessionId, viewVersion });
+      const reader = sse.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let frame = "";
+      while (!frame.includes("\n\n")) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        frame += chunk.value;
+      }
+      stream.abort();
+      assert.match(frame, /event: chat_view.*\n.*"viewVersion":1/);
+      assert.equal(cleared.viewVersion, 1);
+      assert.equal(cleared.hiddenThrough, chatStore.list().at(-1)!.sequence);
+      const empty = await call("?before=" + encodeURIComponent(original.nextBefore!));
+      assert.deepEqual(empty.messages, []);
+      assert.equal(empty.hasMore, false);
+      assert.equal(empty.nextBefore, null);
+      assert.deepEqual((await call()).messages, []);
+      assert.equal((await call("?sessionId=" + legacy)).messages.length, 1);
+      await call("/restore", { viewVersion }, 409);
+      await call("/clear", { sessionId: legacy }, 409);
+      await call("/restore", { viewVersion: -1 }, 400);
+      assert.equal(chatStore.get(first.messageId)?.attachments?.[0]?.id, file.id);
+      assert.equal(attachments.readBytes(file.id)?.bytes.toString(), "原始附件");
+      assert.equal(chatStore.resolveCard(sessionId, task.taskId), task.taskId);
+      assert.equal(service.getTask(task.taskId).status, "accepted");
+
+      const done = new Promise<void>((resolve) => {
+        const stop = chatBus.subscribe(frame => {
+          if (frame.event === "chat_done") { stop(); resolve(); }
+        });
+      });
+      await call("/send", { text: "继续上文" }, 201);
+      await done;
+      assert.match(prompts[0]!, /记住合成项目蓝莓/);
+      assert.doesNotMatch(prompts[0]!, /不应拼接旧话题/);
+      const latest = await call("?limit=1");
+      assert.deepEqual(latest.messages.map(m => m.content), ["记得"]);
+      const previous = await call("?limit=1&before=" + encodeURIComponent(latest.nextBefore!));
+      assert.deepEqual(previous.messages.map(m => m.content), ["继续上文"]);
+      assert.equal(previous.hasMore, false);
+      const restored = await call("/restore", { viewVersion: cleared.viewVersion, sessionId });
+      assert.equal(restored.hiddenThrough, 0);
+      assert.equal(restored.viewVersion, 2);
+      const restoredMessages = (await call()).messages;
+      assert.deepEqual(restoredMessages.map(m => m.content), ["记住合成项目蓝莓", "整理项目", "继续上文", "记得"]);
+      await call("", undefined, 200, "DELETE");
+      assert.deepEqual((await call()).messages, []);
+      assert.deepEqual(chatStore.list().map(m => m.messageId), restoredMessages.map(m => m.messageId));
+      const next = service.createTask({ kind: "review", requestId: "after-clear", requestText: "继续分析" });
+      chatStore.append({ role: "task_card", content: "继续分析", taskId: next.taskId });
+      assert.equal(chatStore.resolveCard(sessionId, next.taskId), next.taskId);
+      assert.deepEqual((await call()).messages.map(m => m.taskId), [next.taskId]);
+    } finally {
+      stream.abort();
+      await chatRunner.shutdown();
+      await listener.close();
+      service.close();
+    }
+  });
+});
+
+test("queued turns never mix files, executors, models, folders or skill invocations", async () => {
+  await withTempDir(async home => {
+    const { service, db } = TaskService.open(defaultConfig({}, home));
+    const attachments = new AttachmentStore(home);
+    const settingsStore = new SettingsStore(home, {});
+    const settings = settingsStore.load();
+    const repo = join(home, "demo");
+    settings.folders = [{ id: "demo", kind: "git", name: "demo", path: repo, baseRef: "main" }];
+    settingsStore.save(settings);
+    const calls: Array<SpawnRequest & { executorId: string }> = [];
+    const executors = new ExecutorRegistry();
+    for (const id of ["pi", "codex"]) {
+      executors.register({
+        ...echoAdapter({}).adapter, id,
+        async probe() { return { id, kind: "cli", available: true, capabilities: {} }; },
+        async spawn(req) {
+          calls.push({ ...req, executorId: id });
+          return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "已完成" };
+        },
+      });
+    }
+    await executors.probeAll();
+    const runner = new MainChatRunner({
+      home, service, chatStore: new ChatStore(db), chatBus: new ChatStreamBus(), executors, attachments, settingsStore,
+    });
+    const files = ["Alpha", "Beta"].map(name => attachments.saveBase64({
+      name: name + ".txt", mimeType: "text/plain", dataBase64: Buffer.from("fixture-" + name).toString("base64"),
+    }));
+    const send = (text: string, executorId = "pi", model = "m1", file?: number) =>
+      runner.send({ text, executorId, model, attachmentIds: file === undefined ? [] : [files[file]!.id] });
+    const latest = (req: SpawnRequest) => req.prompt.split("## 用户最新消息\n").at(-1);
+    try {
+      send("占用主对话");
+      send("前文");
+      send("材料甲", "pi", "m1", 0);
+      send("材料乙", "pi", "m1", 1);
+      send("后文");
+      send("模型二", "pi", "m2");
+      send("另一个执行器", "codex", "m2");
+      send("查看 demo", "codex", "m2");
+      send("接下来", "codex", "m2");
+      send("/skill 只处理这一条", "codex", "m2");
+      send("最后", "codex", "m2");
+      assert.equal(calls.length, 1);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(calls.map(latest), [
+        "占用主对话", "前文", "材料甲", "材料乙", "后文", "模型二",
+        "另一个执行器", "查看 demo", "接下来", "/skill 只处理这一条", "最后",
+      ]);
+      assert.deepEqual(calls.filter(c => c.prompt.includes("fixture-Alpha")).map(latest), ["材料甲"]);
+      assert.deepEqual(calls.filter(c => c.prompt.includes("fixture-Beta")).map(latest), ["材料乙"]);
+      assert.deepEqual(calls.filter(c => c.cwd === repo).map(latest), ["查看 demo"]);
+      assert.deepEqual(calls.slice(4, 7).map(c => [c.executorId, c.model]), [["pi", "m1"], ["pi", "m2"], ["codex", "m2"]]);
+    } finally {
+      await runner.shutdown();
+      service.close();
+    }
+  });
+});
+
+test("a crash during batched text replays the original request separately from later follow-ups", async () => {
+  await withTempDir(async home => {
+    const config = defaultConfig({}, home);
+    const snapshot = join(home, "snapshot.sqlite");
+    const { service, db } = TaskService.open(config);
+    const executors = new ExecutorRegistry();
+    const calls: string[] = [];
+    const runner = new MainChatRunner({
+      home, service, chatStore: new ChatStore(db), chatBus: new ChatStreamBus(), executors, eventInbox: new EventInboxStore(db),
+    });
+    executors.register({
+      ...echoAdapter({}).adapter,
+      async spawn(req) {
+        calls.push(req.prompt.split("## 用户最新消息\n").at(-1)!);
+        if (calls.length === 2) {
+          runner.send({ text: "新一轮" });
+          db.prepare("VACUUM INTO ?").run(snapshot);
+        }
+        return { runId: req.runId, externalId: null, status: "succeeded", exitCode: 0, output: "已完成" };
+      },
+    });
+    await executors.probeAll();
+    try {
+      runner.send({ text: "准备" });
+      runner.send({ text: "补充 A" });
+      runner.send({ text: "补充 B" });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(calls.length, 3);
+      assert.match(calls[1]!, /补充 A[\s\S]*补充 B/);
+    } finally {
+      await runner.shutdown();
+      service.close();
+    }
+    const restored = TaskService.open({ ...config, databasePath: snapshot });
+    const eventInbox = new EventInboxStore(restored.db);
+    const recovered = new MainChatRunner({
+      home, service: restored.service, chatStore: new ChatStore(restored.db), chatBus: new ChatStreamBus(), executors, eventInbox,
+    });
+    try {
+      assert.equal(recovered.recoverPendingTurns(), 2);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(calls.slice(3), [calls[1], "新一轮"]);
+      assert.equal(eventInbox.listPendingByTypes(["chat_user_message"]).length, 0);
+    } finally {
+      await recovered.shutdown();
+      restored.service.close();
     }
   });
 });

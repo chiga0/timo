@@ -14,6 +14,7 @@ export function SkillsTab(props: {
   saving: boolean;
   setSaving: (v: boolean) => void;
   onPersist: (next: TimoUserSettings, msg?: string) => Promise<boolean>;
+  onUseSkill: (skill: SkillRecord) => string | undefined;
   onRefreshSkills: () => Promise<void>;
   onSaveSkill: (input: { id?: string; name: string; description: string; content: string; scope?: string }) => Promise<void>;
   onUpdateSkill: (id: string, patch: { enabled?: boolean; scope?: string }) => Promise<void>;
@@ -39,22 +40,44 @@ export function SkillsTab(props: {
   const [importingSkillSource, setImportingSkillSource] = useState<string | null>(null);
   const [resyncing, setResyncing] = useState(false);
   const [resyncPreview, setResyncPreview] = useState<ResyncReport | null>(null);
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLowerCase().replace(/^\//, "");
+  const matches = (skill: Pick<SkillRecord, "id" | "name" | "description">) =>
+    [skill.id, skill.name, skill.description].some((field) => field.toLowerCase().includes(term));
+  const visibleSkills = skills.filter(matches);
+  const sources = externalSkillSources.map((src) => ({ ...src, skills: src.skills.filter(matches) }))
+    .filter((src) => src.skills.length > 0);
+  const managedIds = new Set(skills.filter((skill) => skill.source === "managed").map((skill) => skill.id));
+
+  async function importSkills(sourceDir: string, skillId?: string) {
+    setImportingSkillSource(sourceDir);
+    props.onNotice(null);
+    props.onError(null);
+    try {
+      const result = await props.onImportSkills({ sourceDir, skillIds: skillId ? [skillId] : undefined });
+      setResyncPreview(null);
+      props.onNotice(result.imported.length || result.skipped.length
+        ? `已导入 ${result.imported.length} 个 Skill，跳过 ${result.skipped.length} 个同名项`
+        : "没有找到可导入的 Skill，请检查目录中是否有 SKILL.md");
+    } catch (err) {
+      props.onError(props.formatError(err));
+    } finally {
+      setImportingSkillSource(null);
+    }
+  }
 
   return (
     <>
       <div className="settings-head">
-        <h2>Timo 统一 Skills 管理</h2>
-        <p className="muted">
-          跨执行器共享的个人工作方法与流程（存放在{" "}
-          <span className="mono">{props.skillsPayload?.managedDir ?? "~/.timo/skills"}</span>
-          ，兼容标准 <span className="mono">SKILL.md</span> 格式）。启用后自动装配到主对话与后台任务，支持{" "}
-          <span className="mono">/skill-name</span> 显式调用，换任何执行器（Qwen / Pi / Codex / OpenCode）均生效。
-        </p>
+        <h2>技能库</h2>
+        <p className="muted">搜索、导入或编写自己的工作方法。点「试用」会填入主对话，补充目标后再发送。技能不会授予工具、账号或文件权限。</p>
+        <input className="input" type="search" aria-label="搜索 Skill" placeholder="搜索已管理和可导入的 Skill 名称、标识或用途"
+          value={query} onChange={(event) => setQuery(event.target.value)} />
       </div>
 
       <section className="card">
         <header className="card-head">
-          <span>已管理 Skill（{skills.length}）</span>
+          <span title={props.skillsPayload?.managedDir ?? undefined}>已管理 Skill（{skills.filter((s) => s.enabled).length} / {skills.length} 已启用）</span>
           <div className="row" style={{ gap: 6 }}>
             {skills.some((s) => s.source === "managed") && (
               <button
@@ -189,7 +212,7 @@ export function SkillsTab(props: {
                 <select className="input" value={skillScope} onChange={(e) => setSkillScope(e.target.value)}>
                   <option value="global">全局（主对话 + 后台任务）</option>
                   <option value="chat">仅主对话</option>
-                  <option value="task">仅后台交付任务</option>
+                  <option value="task">仅后台任务</option>
                   {folders.map((f) => (
                     <option key={f.id} value={`repo:${f.name}`}>
                       仅仓库：{f.name}
@@ -199,7 +222,7 @@ export function SkillsTab(props: {
               </label>
             </div>
             <label className="field">
-              <span className="field-label">一句话用途说明（用于 Progressive Disclosure 目录索引）</span>
+              <span className="field-label">一句话说明什么时候使用这个技能</span>
               <input
                 className="input"
                 placeholder="例如：审查本次代码改动是否存在并发风险、回归或安全隐患"
@@ -249,12 +272,13 @@ export function SkillsTab(props: {
         {skills.length === 0 ? (
           <div className="card-body">
             <div className="empty-box">
-              还没有 Timo 统一托管的 Skill。点击右上角「+ 新建 Skill」，或在下方从本机 Agent 目录一键导入。
+              还没有 Timo 统一托管的 Skill。点击右上角「+ 新建 Skill」，或在下方从本机 Agent 目录导入。
             </div>
           </div>
         ) : (
           <div>
-            {skills.map((skill) => (
+            {visibleSkills.length === 0 && <div className="card-body muted">没有匹配的已管理 Skill。</div>}
+            {visibleSkills.map((skill) => (
               <div key={skill.id} className={skill.enabled ? "skill-row" : "skill-row is-disabled"}>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                   <span className={skill.enabled ? "dot dot-success" : "dot"} />
@@ -271,7 +295,12 @@ export function SkillsTab(props: {
                       提示 ({skill.warnings.length})
                     </span>
                   )}
-                  <div className="row" style={{ marginLeft: "auto", gap: 6 }}>
+                  <div className="row" style={{ marginLeft: "auto", gap: 6, flexWrap: "wrap" }}>
+                    {skill.enabled && (
+                      <button type="button" className="btn btn-sm" disabled={saving || showSkillEditor}
+                        title="带入主对话，确认后再发送"
+                        onClick={() => props.onError(props.onUseSkill(skill) ?? null)}>试用</button>
+                    )}
                     <select
                       aria-label={`${skill.name} 范围`}
                       className="chip-select"
@@ -306,6 +335,8 @@ export function SkillsTab(props: {
                         <button
                           type="button"
                           className="btn-link"
+                          disabled={skill.previewTruncated}
+                          title={skill.previewTruncated ? "正文较长，请直接编辑下方路径中的完整文件，避免预览覆盖全文" : undefined}
                           onClick={() => {
                             setEditingSkillId(skill.id);
                             setSkillName(skill.name);
@@ -315,7 +346,7 @@ export function SkillsTab(props: {
                             setShowSkillEditor(true);
                           }}
                         >
-                          编辑
+                          {skill.previewTruncated ? "请编辑完整文件" : "编辑"}
                         </button>
                         <button
                           type="button"
@@ -352,50 +383,47 @@ export function SkillsTab(props: {
 
       <section className="card">
         <header className="card-head">
-          <span>从本机 Agent 目录一键导入</span>
-          <span className="muted small">导入后归 Timo 统一托管，跨执行器共享</span>
+          <span>从本机 Agent 目录导入</span>
+          <span className="muted small">只导入可信来源，已有同名项会跳过</span>
         </header>
         <div className="card-body stack small">
           {externalSkillSources.length === 0 ? (
-            <div className="muted">未在 ~/.qwen/skills、~/.codex/skills、~/.claude/skills 等常见位置探测到现有 Skill。</div>
+            <div className="muted">未在 ~/.qwen/skills、~/.codex/skills、~/.claude/skills、~/.config/opencode/skills 等常见位置探测到现有 Skill。</div>
+          ) : sources.length === 0 ? (
+            <div className="muted">没有匹配的本机 Skill。</div>
           ) : (
-            externalSkillSources.map((src) => (
-              <div key={src.id} className="card-box row" style={{ justifyContent: "space-between", gap: 10 }}>
-                <div className="stack" style={{ gap: 2, minWidth: 0 }}>
-                  <span style={{ fontWeight: 600 }}>{src.label}</span>
-                  <span className="muted mono" style={{ fontSize: 11 }}>
-                    {src.path} · 共 {src.skillCount} 个 Skill
-                  </span>
+            sources.map((src) => (
+              <details key={src.id} className="card-box" open={term ? true : undefined}>
+                <summary style={{ cursor: "pointer" }}>{src.label} · {src.skills.length} 个 Skill</summary>
+                <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                  <span className="muted mono" style={{ overflowWrap: "anywhere" }}>{src.path}</span>
+                  {!term && (
+                    <button type="button" className="btn btn-sm"
+                      disabled={!!importingSkillSource || resyncing || src.skills.every((s) => managedIds.has(s.id))}
+                      onClick={() => void importSkills(src.path)}>
+                      {importingSkillSource === src.path ? "导入中…" : "全部导入"}
+                    </button>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={importingSkillSource === src.id}
-                  onClick={async () => {
-                    setImportingSkillSource(src.id);
-                    props.onNotice(null);
-                    props.onError(null);
-                    try {
-                      const res = await props.onImportSkills({ sourceDir: src.path });
-                      props.onNotice(
-                        `已从 ${src.label} 导入 ${res.imported.length} 个 Skill` +
-                          (res.skipped.length > 0 ? `（跳过 ${res.skipped.length} 个同名项）` : ""),
-                      );
-                    } catch (err) {
-                      props.onError(props.formatError(err));
-                    } finally {
-                      setImportingSkillSource(null);
-                    }
-                  }}
-                >
-                  {importingSkillSource === src.id ? "导入中…" : "全部导入"}
-                </button>
-              </div>
+                {src.skills.map((skill) => (
+                  <div className="row" key={skill.filePath} style={{ gap: 8, marginTop: 8 }}>
+                    <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                      <strong>{skill.name}</strong> <span className="mono">/{skill.id}</span>
+                      <div className="muted">{skill.description}</div>
+                    </div>
+                    <button type="button" className="btn btn-sm" aria-label={`导入 /${skill.id}`}
+                      disabled={!!importingSkillSource || resyncing || managedIds.has(skill.id)}
+                      onClick={() => void importSkills(src.path, skill.id)}>
+                      {managedIds.has(skill.id) ? "已托管" : "导入"}
+                    </button>
+                  </div>
+                ))}
+              </details>
             ))
           )}
 
           <div className="stack" style={{ gap: 6, marginTop: 6, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-            <span className="field-label">或挂载只读外部 Skill 目录（例如团队仓库的 skills/ 目录）</span>
+            <span className="field-label">指定可信的本机目录（单个 Skill 或合集）。导入会复制，挂载则只读引用。</span>
             {(draft.skillDirs ?? []).length > 0 && (
               <div className="stack" style={{ gap: 4 }}>
                 {(draft.skillDirs ?? []).map((dir) => (
@@ -425,6 +453,8 @@ export function SkillsTab(props: {
                 value={customSkillDir}
                 onChange={(e) => setCustomSkillDir(e.target.value)}
               />
+              <button type="button" className="btn btn-sm" disabled={!customSkillDir.trim() || !!importingSkillSource || resyncing}
+                onClick={() => void importSkills(customSkillDir.trim())}>导入目录</button>
               <button
                 type="button"
                 className="btn btn-sm"

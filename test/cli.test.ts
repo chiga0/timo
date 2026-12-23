@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TaskService } from "../src/service/task-service.js";
 import { TaskRunner } from "../src/service/runner.js";
+import { TimerStore } from "../src/always-on/timers.js";
 import { TaskStore } from "../src/store/tasks.js";
 import { ArtifactStore } from "../src/store/artifacts.js";
 import { defaultConfig } from "../src/config.js";
@@ -133,6 +134,7 @@ async function boot(
   const router = new Router();
   registerApi(router, {
     service,
+    timerStore: new TimerStore(db),
     ledger: writer.ledger,
     bus,
     startedAt: new Date().toISOString(),
@@ -179,6 +181,23 @@ async function boot(
       }),
   };
 }
+
+test("CLI timers expose verbatim reminders and general assistant schedules", async () => {
+  const booted = await boot();
+  try {
+    const base = ["timers", "add", "--name", "测试", "--prompt", "任意内容"];
+    const reminder = await booted.run([...base, "--action", "reminder", "--delay-min", "30"]);
+    assert.equal(reminder.status, 0, reminder.stderr);
+    assert.equal(JSON.parse(reminder.stdout).timer.action, "reminder");
+    const schedule = await booted.run([...base, "--kind", "schedule", "--cron", "7 10 * * *"]);
+    assert.equal(schedule.status, 0, schedule.stderr);
+    assert.equal(JSON.parse(schedule.stdout).timer.action, "assistant");
+    const invalid = await booted.run([...base, "--action", "unknown"]);
+    assert.equal(invalid.status, 2);
+  } finally {
+    await booted.close();
+  }
+});
 
 test("CLI create and get round-trip through the socket", async () => {
   const booted = await boot();

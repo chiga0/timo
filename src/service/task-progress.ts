@@ -24,7 +24,7 @@ export function taskProgress(store: TaskStore, taskId: string): TaskProgressSumm
       }
       const triage = store.getEvidence<{ decision?: string; at?: string }>(taskId, "lastTriageAction");
       if (triage?.decision === "steered" && triage.at && Date.parse(lastActivityAt) - Date.parse(triage.at) < 60_000) return result("已发现执行异常，正在纠偏", "Timo 正在核对恢复结果，暂时无需操作");
-      return result(task.kind === "repo_delivery" ? "正在排查问题并修改代码" : task.kind === "sse_log" ? "正在诊断日志并核对引用" : "正在查阅资料并整理分析", "Timo 会继续执行并检查结果，暂时无需操作");
+      return result(task.kind === "repo_delivery" ? "正在处理开发任务" : task.kind === "sse_log" ? "正在诊断日志并核对引用" : "正在查阅资料并整理分析", "Timo 会继续执行并检查结果，暂时无需操作");
     }
     case "verifying": return result("正在独立检查已提交的改动", "检查失败会在预算内自动修复，暂时无需操作");
     case "stopping": return result("正在停止任务并保留现场", "Timo 正在结束执行和验收进程");

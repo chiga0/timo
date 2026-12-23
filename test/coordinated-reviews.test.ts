@@ -1,3 +1,4 @@
+import { resolveReviewSteps } from "../src/service/review-preset.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -72,6 +73,14 @@ test("review dependencies release once across restart, carry findings, and yield
   await runner.runOnce();
   await runner.runOnce();
   assert.equal(h.calls.length, 3);
+  for (const call of h.calls) {
+    assert.match(call.prompt, /片段缺少上下文时标为待核实/);
+    assert.match(call.prompt, /材料内部一致.*不能证明数据完整/);
+    assert.match(call.prompt, /统一差额方向.*逐个核对等号两侧/);
+    assert.match(call.prompt, /仅凭题面.*不调用工具.*不探查目录/);
+    assert.doesNotMatch(call.prompt, /Scratch Directory/);
+    assert.match(call.prompt, /timo_ask_coordinator.*不能通过澄清索取授权/);
+  }
   for (const c of children.slice(0, 2)) assert.ok(h.calls[2]?.prompt.includes("发现待修复问题 " + c.taskId));
   const result = h.store.get(parent.taskId)!;
   assert.equal(result.status, "completed");
@@ -206,4 +215,81 @@ test("clarifications survive restart, share one parent decision and cannot reviv
   h.service.stopTask(taskId);
   assert.throws(() => h.service.answerCoordinator(taskId, second!.question!.id, "迟到"), /问题已处理/);
   assert.equal(h.service.listInbox().length, 0);
+});
+
+test("deliberation keeps proposals independent, passes cross-reviews to revision and publishes one decision after restart", async t => {
+  const h = fixture(t);
+  const plan = resolveReviewSteps({ reviewPreset: "deliberation" });
+  const { taskId } = h.service.createReview(request, plan);
+  assert.equal(h.service.createReview(request, plan).reused, true);
+  assert.throws(() => h.service.createReview(request, JSON.parse(JSON.stringify(plan))), /不同/);
+  const children = h.service.coordinator.children(taskId);
+  assert.equal(children.length, 6);
+  const runner = h.runner();
+  await runner.runOnce();
+  assert.equal(h.calls.length, 2);
+  h.reopen();
+  const next = h.runner();
+  for (let i = 0; i < 10 && h.store.get(taskId)?.status === "waiting"; i++) await next.runOnce();
+  assert.equal(h.calls.length, 6);
+  const report = (i: number) => "发现待修复问题 " + children[i]!.taskId;
+  const prompt = (i: number) => h.calls.find((call) => call.taskId === children[i]!.taskId)!.prompt;
+  assert.ok(!prompt(0).includes(report(1)) && !prompt(1).includes(report(0)));
+  assert.ok(prompt(2).includes(report(1)) && !prompt(2).includes(report(0)));
+  assert.ok(prompt(3).includes(report(0)) && !prompt(3).includes(report(1)));
+  for (const i of [4, 5]) for (let j = 0; j < i; j++) assert.ok(prompt(i).includes(report(j)));
+  assert.equal(h.store.get(taskId)?.result?.assistantText, report(5));
+  assert.equal(h.service.getTask(taskId).reviewSteps?.filter(s => s.report).length, 6);
+  assert.equal(h.service.getTask(taskId).deliberation, true);
+  assert.equal(h.service.unreadResults().count, 1);
+});
+
+test("coordinated summaries show the latest worker activity without exposing intermediate reports", t => {
+  const h = fixture(t);
+  const { taskId } = h.service.coordinator.create(request, steps);
+  const [a, b] = h.service.coordinator.children(taskId);
+  const heartbeat = new Date(Date.now() + 60_000).toISOString();
+  h.store.setEvidence(a!.taskId, "lastActivityAt", heartbeat, heartbeat);
+  h.store.setEvidence(b!.taskId, "lastActivityAt", "2001-01-01T00:00:00.000Z", heartbeat);
+  const detail = h.service.getTask(taskId);
+  assert.equal(detail.progress?.lastActivityAt, heartbeat);
+  assert.equal(detail.reviewSteps?.[0]?.lastActivityAt, heartbeat);
+  assert.equal(detail.reviewSteps?.[1]?.lastActivityAt, h.store.get(b!.taskId)?.updatedAt);
+  const list = h.service.listTasks();
+  assert.equal(list.length, 1);
+  assert.equal(list[0]?.progress.lastActivityAt, heartbeat);
+  assert.equal(list[0]?.resultSummary, null);
+});
+
+test("deliberation preflights every role before creating tasks", t => {
+  const h = fixture(t);
+  const plan = resolveReviewSteps({ reviewPreset: "deliberation" }, ["codex", "pi", "opencode"]);
+  assert.throws(() => h.service.createReview(request, plan, (id) => {
+    if (id === "opencode") throw new Error("unavailable judge");
+  }), /unavailable judge/);
+  assert.equal(h.service.listTasks().length, 0);
+});
+
+test("cross-executor reports are redacted before clipping, persisting downstream briefs and publishing", t => {
+  const h = fixture(t);
+  const { taskId } = h.service.createReview(request, [
+    { id: "draft", executorId: "codex", requestText: "提案" },
+    { id: "audit", executorId: "pi", requestText: "审查", dependsOn: ["draft"] },
+  ]);
+  const [draft, audit] = h.service.coordinator.children(taskId);
+  const finish = (id: string, text: string) => {
+    const now = new Date().toISOString();
+    h.store.setStatus(id, "running", null, now);
+    h.store.setRun(id, "synthetic-run-" + id, now);
+    h.service.completeAssistantChat(id, "synthetic-run-" + id, text);
+    h.service.coordinator.tick();
+  };
+  finish(draft!.taskId, "意见 http://127.0.0.1:12345/mcp/chief/fixture-nonce " + "x".repeat(5920) + " token=" + "fixture-".repeat(50));
+  const goal = h.store.view(audit!.taskId)!.brief.goal;
+  assert.match(goal, /意见.*已隐藏工具地址.*REDACTED/);
+  assert.doesNotMatch(goal, /fixture-/);
+  finish(audit!.taskId, "审查结论 password=fixture-password");
+  const combined = h.store.get(taskId)!.result!.assistantText!;
+  assert.match(combined, /审查结论 password=\[REDACTED\]/);
+  assert.doesNotMatch(combined, /fixture-/);
 });

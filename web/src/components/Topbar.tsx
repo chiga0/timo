@@ -3,8 +3,10 @@ import { TimoLogo } from "./TimoLogo.js";
 export function Topbar(props: {
   leftOpen: boolean;
   view: "chat" | "task" | "settings";
-  /** Title of the active Main Chat session (null/empty shows "新会话"). */
-  chatTitle?: string | null;
+  canClear: boolean;
+  canRestore: boolean;
+  onClear: () => void;
+  onRestore: () => void;
   onToggleLeft: () => void;
   onGoHome: () => void;
   onBackFromSettings: () => void;
@@ -27,7 +29,7 @@ export function Topbar(props: {
             type="button"
             className={props.leftOpen ? "icon-btn active" : "icon-btn"}
             title="展开/收起左侧栏 ([)"
-            aria-label="切换会话与任务侧栏"
+            aria-label="切换任务侧栏"
             aria-expanded={props.leftOpen}
             aria-controls="workbench-sidebar"
             onClick={props.onToggleLeft}
@@ -50,21 +52,37 @@ export function Topbar(props: {
 
       <div className="top-center">
         {props.view !== "settings" && (
+          <button type="button" className="cmd-trigger" onClick={props.onPalette} aria-label="搜索任务">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <circle cx="10.5" cy="10.5" r="7" />
+              <path d="M16 16l5 5" />
+            </svg>
+            <span>搜索任务…</span>
+            <span className="kbd mono">⌘K</span>
+          </button>
+        )}
+      </div>
+
+      <div className="top-right">
+        {props.view === "chat" && (
           <>
-            {props.view === "chat" && (
-              <span className="chat-title" title={props.chatTitle || "当前会话"}>
-                {props.chatTitle?.trim() || "新会话"}
-              </span>
+            {props.canRestore && (
+              <button type="button" className="btn btn-sm" onClick={props.onRestore}>
+                恢复显示
+              </button>
             )}
-            <button type="button" className="cmd-trigger" onClick={props.onPalette}>
-              <span>搜索任务…</span>
-              <span className="kbd mono">⌘K</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              title="只隐藏当前消息，保留上下文和任务，可恢复显示。"
+              disabled={!props.canClear}
+              onClick={props.onClear}
+            >
+              清屏
             </button>
           </>
         )}
       </div>
-
-      <div className="top-right" />
     </>
   );
 }

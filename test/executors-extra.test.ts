@@ -88,3 +88,58 @@ test("OpenCodeAdapter streams JSON events, extracts patch files, and strips secr
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("native review runs opt into read-only CLI policies without changing delivery permissions", async (t) => {
+  const { PiAdapter } = await import("../src/adapters/pi.js");
+  const { QwenCodeAdapter } = await import("../src/adapters/qwen-code.js");
+  const cwd = mkdtempSync(join(tmpdir(), "timo-review-options-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const command = fakeCli(cwd, "inspect-cli", [
+    'printf "%s\\n" "$@" > args.txt',
+    'printf "%s" "$OPENCODE_PERMISSION" > permission.txt',
+    'if [ "$1" = "--input-format" ]; then read -r first; fi',
+    'echo \'{"type":"result","subtype":"success","session_id":"session","result":"ok","is_error":false}\'',
+  ].join("\n"));
+  for (const adapter of [new CodexAdapter({ command }), new QwenCodeAdapter({ command }), new OpenCodeAdapter({ command, autoApprove: true }), new PiAdapter({ command })]) {
+    const request = { cwd, taskId: "fixture", runId: "review", prompt: "synthetic analysis" };
+    const source = join(cwd, "test data");
+    await adapter.spawn({ ...request, review: { sourceDirs: [source] } }, () => {});
+    const review = readFileSync(join(cwd, "args.txt"), "utf8");
+    const permission = readFileSync(join(cwd, "permission.txt"), "utf8");
+    await adapter.spawn({ ...request, runId: "delivery" }, () => {});
+    const delivery = readFileSync(join(cwd, "args.txt"), "utf8");
+    switch (adapter.id) {
+      case "codex":
+        assert.match(review, /--sandbox\nread-only/);
+        assert.doesNotMatch(review, /--add-dir/);
+        assert.match(delivery, /--sandbox\nworkspace-write/);
+        break;
+      case "qwen-code":
+        assert.match(review, /--approval-mode\nplan/);
+        assert.ok(review.includes("--include-directories\n" + source));
+        assert.match(review, /--exclude-tools\nrun_shell_command/);
+        // Direct stream-json has no interactive permission dispatcher for these tools.
+        for (const tool of ["read_mcp_resource", "ask_user_question"]) {
+          assert.ok(review.split("\n").includes(tool));
+          assert.ok(!delivery.split("\n").includes(tool));
+        }
+        assert.doesNotMatch(review, /^read_file$/m);
+        assert.match(delivery, /--approval-mode\nyolo/);
+        break;
+      case "pi":
+        assert.match(review, /--tools\nread,grep,find,ls/);
+        assert.match(review, /--no-mcp/);
+        assert.doesNotMatch(delivery, /--tools/);
+        break;
+      case "opencode":
+        assert.match(review, /--agent\nplan/);
+        assert.doesNotMatch(review, /--auto/);
+        assert.match(delivery, /--auto/);
+        const rules = JSON.parse(permission);
+        assert.equal(rules["*"], "deny");
+        assert.equal(rules.read["*"], "allow");
+        assert.equal(rules.external_directory[source + "/*"], "allow");
+        break;
+    }
+  }
+});

@@ -3,9 +3,6 @@ import type {
   AlwaysOnEvalReport,
   Api,
   ChannelTestResult,
-  MemoryEntryMeta,
-  NotificationDeliveryRecord,
-  OutboxMessageRecord,
   TimerRecord,
   TimoUserSettings,
   WebhookFormat,
@@ -19,6 +16,48 @@ const DEFAULT_NOTIFICATIONS = {
   digestIntervalMinutes: 60,
 };
 
+// Each section can finish or retry independently. Ignore superseded responses
+// when a mutation triggers another read or the user leaves this settings page.
+function useSection<T>(api: Api, label: string, read: (api: Api) => Promise<T>) {
+  const [revision, setRevision] = useState(0);
+  const [data, setData] = useState<T>();
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const refresh = () => {
+    setStatus("loading");
+    setRevision(value => value + 1);
+  };
+  useEffect(() => {
+    let active = true;
+    read(api).then(result => {
+      if (!active) return;
+      setData(result);
+      setStatus("ready");
+    }).catch(() => {
+      if (active) setStatus("error");
+    });
+    return () => { active = false; };
+  }, [api, read, revision]);
+  const feedback = status === "loading" ? (
+    <div className="muted small" role="status">正在加载{label}…</div>
+  ) : status === "error" ? (
+    <div className="row" role="alert" style={{ gap: 8 }}>
+      <span>{label}加载失败。</span>
+      <button type="button" className="btn btn-sm" onClick={refresh} aria-label={`重试加载${label}`}>重试</button>
+    </div>
+  ) : null;
+  return { data, feedback, refresh };
+}
+
+async function readPreferences(api: Api) {
+  const { entries } = await api.listMemory();
+  const instructions = entries.some(entry => entry.memoryKey === "instructions")
+    ? (await api.readMemory("instructions")).content : "";
+  return { entries, instructions };
+}
+const readTimers = (api: Api) => api.listTimers(true);
+const readOutbox = (api: Api) => api.listOutbox();
+const readDeliveries = (api: Api) => api.listNotificationDeliveries(20);
+
 export function AlwaysOnTab(props: {
   api: Api;
   draft: TimoUserSettings;
@@ -30,16 +69,21 @@ export function AlwaysOnTab(props: {
   formatError: (err: unknown) => string;
 }): React.JSX.Element {
   const { api, draft, setDraft, saving } = props;
-  const [memoryEntries, setMemoryEntries] = useState<MemoryEntryMeta[]>([]);
-  const [instructionsText, setInstructionsText] = useState("");
-  const [timers, setTimers] = useState<TimerRecord[]>([]);
-  const [outboxMsgs, setOutboxMsgs] = useState<OutboxMessageRecord[]>([]);
+  const preferences = useSection(api, "偏好", readPreferences);
+  const schedules = useSection(api, "自动跟进列表", readTimers);
+  const outbox = useSection(api, "待发消息", readOutbox);
+  const receipts = useSection(api, "外发回执", readDeliveries);
+  const [editedInstructions, setEditedInstructions] = useState<string | null>(null);
+  const instructionsText = editedInstructions ?? preferences.data?.instructions ?? "";
+  const memoryEntries = preferences.data?.entries ?? [];
+  const timers = schedules.data?.timers ?? [];
+  const deliveries = receipts.data?.deliveries ?? [];
   const [evalReport, setEvalReport] = useState<AlwaysOnEvalReport | null>(null);
   const [channelTestResults, setChannelTestResults] = useState<ChannelTestResult[] | null>(null);
-  const [deliveries, setDeliveries] = useState<NotificationDeliveryRecord[]>([]);
   const [newTimerKind, setNewTimerKind] = useState<"followup" | "schedule">("schedule");
   const [missedStrategy, setMissedStrategy] = useState<TimerRecord["missedRunPolicy"]["strategy"]>("always");
   const [graceMinutes, setGraceMinutes] = useState("180");
+  const [action, setAction] = useState<"reminder" | "assistant">("reminder");
   const [newTimerName, setNewTimerName] = useState("");
   const [newTimerPrompt, setNewTimerPrompt] = useState("");
   const [newTimerSpec, setNewTimerSpec] = useState("0 9 * * 1-5");
@@ -59,27 +103,6 @@ export function AlwaysOnTab(props: {
     }));
   };
 
-  const refreshAlwaysOn = async () => {
-    try {
-      const [memRes, tmrRes, outRes, delRes] = await Promise.all([
-        api.listMemory(),
-        api.listTimers(true),
-        api.listOutbox(),
-        api.listNotificationDeliveries(20).catch(() => ({ deliveries: [] })),
-      ]);
-      setMemoryEntries(memRes.entries);
-      setTimers(tmrRes.timers);
-      setOutboxMsgs(outRes.messages);
-      setDeliveries(delRes.deliveries);
-      if (memRes.entries.some((e) => e.memoryKey === "instructions")) {
-        const inst = await api.readMemory("instructions");
-        setInstructionsText(inst.content);
-      }
-    } catch (err) {
-      props.onError(props.formatError(err));
-    }
-  };
-
   const runAlwaysOnAction = async (fn: () => Promise<void>) => {
     setAlwaysOnBusy(true);
     props.onError(null);
@@ -91,10 +114,6 @@ export function AlwaysOnTab(props: {
       setAlwaysOnBusy(false);
     }
   };
-
-  useEffect(() => {
-    void refreshAlwaysOn();
-  }, []);
 
   return (
     <>
@@ -117,7 +136,7 @@ export function AlwaysOnTab(props: {
                 void runAlwaysOnAction(async () => {
                   const report = await api.runMemoryDream();
                   props.onNotice(report.summary);
-                  await refreshAlwaysOn();
+                  preferences.refresh();
                 })
               }
             >
@@ -126,7 +145,7 @@ export function AlwaysOnTab(props: {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={alwaysOnBusy}
+              disabled={alwaysOnBusy || !preferences.data}
               onClick={() =>
                 void runAlwaysOnAction(async () => {
                   await api.saveMemory("instructions", {
@@ -135,7 +154,7 @@ export function AlwaysOnTab(props: {
                     content: instructionsText,
                   });
                   props.onNotice("行为准则记忆已保存。");
-                  await refreshAlwaysOn();
+                  preferences.refresh();
                 })
               }
             >
@@ -147,12 +166,13 @@ export function AlwaysOnTab(props: {
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>
             保存的偏好会用于后续对话和自动跟进。工作任务不能通过受管工具修改这些偏好。
           </p>
+          {preferences.feedback}
           <textarea
             className="textarea"
             rows={4}
             placeholder="例如：汇报代码变更时不要贴大段 Diff，直接给结论与检查结果..."
             value={instructionsText}
-            onChange={(e) => setInstructionsText(e.target.value)}
+            onChange={(e) => setEditedInstructions(e.target.value)}
           />
           {memoryEntries.length > 0 && (
             <div className="stack" style={{ gap: 6 }}>
@@ -177,7 +197,7 @@ export function AlwaysOnTab(props: {
                       onClick={() =>
                         void runAlwaysOnAction(async () => {
                           await api.deleteMemory(entry.memoryKey);
-                          await refreshAlwaysOn();
+                          preferences.refresh();
                         })
                       }
                     >
@@ -195,10 +215,20 @@ export function AlwaysOnTab(props: {
         <header className="card-head">自动跟进</header>
         <div className="card-body stack">
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-            选择什么时候跟进，以及希望 Timo 检查什么。时间按运行服务的电脑时区计算。
+            时间按运行服务的电脑时区计算，结果发送到主对话。也可以直接告诉 Timo 何时提醒你或需要定时完成什么。
           </p>
+          {draft.notifications?.proactiveEnabled === false && (
+            <p role="status">后台主动唤醒已关闭。请在下方启用并保存，否则定时跟进不会执行。</p>
+          )}
           <div className="form-grid2">
-            <div className="stack" style={{ gap: 4 }}>
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="field-label">到时做什么</span>
+              <select className="input" value={action} onChange={e => setAction(e.target.value === "assistant" ? "assistant" : "reminder")}>
+                <option value="reminder">文字提醒（不调用模型）</option>
+                <option value="assistant">定时交办（调用助理）</option>
+              </select>
+            </label>
+            <label className="stack" style={{ gap: 4 }}>
               <span className="field-label">类型</span>
               <select
                 className="input"
@@ -212,12 +242,12 @@ export function AlwaysOnTab(props: {
                 <option value="schedule">定期跟进</option>
                 <option value="followup">稍后跟进一次</option>
               </select>
-            </div>
+            </label>
             <div className="stack" style={{ gap: 4 }}>
               <span className="field-label">跟进事项</span>
               <input
                 className="input"
-                placeholder="如：每日 CI 晨报"
+                placeholder="可选，留空取内容前 30 字"
                 value={newTimerName}
                 onChange={(e) => setNewTimerName(e.target.value)}
               />
@@ -266,15 +296,16 @@ export function AlwaysOnTab(props: {
                 </>
               )}
             </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <span className="field-label">希望 Timo 做什么</span>
-              <input
-                className="input"
-                placeholder="例如：检查这个仓库的 CI，有失败再告诉我"
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="field-label">{action === "reminder" ? "提醒内容" : "交办内容"}</span>
+              <textarea
+                className="textarea"
+                rows={3}
+                placeholder={action === "reminder" ? "填写到时直接发送的文字" : "写明希望助理完成的工作、可用资料和汇报条件"}
                 value={newTimerPrompt}
                 onChange={(e) => setNewTimerPrompt(e.target.value)}
               />
-            </div>
+            </label>
             <label className="stack" style={{ gap: 4 }}>
               <span className="field-label">电脑休眠或服务离线时错过跟进</span>
               <select className="input" value={missedStrategy} onChange={(e) => setMissedStrategy(e.target.value as typeof missedStrategy)}>
@@ -304,10 +335,12 @@ export function AlwaysOnTab(props: {
               disabled={alwaysOnBusy}
               onClick={() =>
                 void runAlwaysOnAction(async () => {
-                  if (!newTimerName.trim() || !newTimerPrompt.trim()) {
-                    props.onError("请填写定时器名称与执行指令。");
+                  const prompt = newTimerPrompt.trim();
+                  if (!prompt) {
+                    props.onError(action === "reminder" ? "请填写提醒内容。" : "请填写交办内容。");
                     return;
                   }
+                  const name = newTimerName.trim() || Array.from(prompt).slice(0, 30).join("");
                   const grace = Number(graceMinutes);
                   if (missedStrategy === "latest" && (!Number.isInteger(grace) || grace < 1 || grace > 525600)) {
                     props.onError("最大延迟应为 1 至 525600 之间的整数分钟。");
@@ -326,8 +359,7 @@ export function AlwaysOnTab(props: {
                     await api.createTimer({
                       missedRunPolicy,
                       kind: "schedule",
-                      name: newTimerName.trim(),
-                      prompt: newTimerPrompt.trim(),
+                      action, name, prompt,
                       cronExpr:
                         schedulePreset === "advanced"
                           ? newTimerSpec.trim()
@@ -342,15 +374,14 @@ export function AlwaysOnTab(props: {
                     await api.createTimer({
                       missedRunPolicy,
                       kind: "followup",
-                      name: newTimerName.trim(),
-                      prompt: newTimerPrompt.trim(),
+                      action, name, prompt,
                       delayMs: Math.round(mins * 60_000),
                     });
                   }
                   setNewTimerName("");
                   setNewTimerPrompt("");
                   props.onNotice("自动跟进已安排。");
-                  await refreshAlwaysOn();
+                  schedules.refresh();
                 })
               }
             >
@@ -358,7 +389,7 @@ export function AlwaysOnTab(props: {
             </button>
           </div>
 
-          {timers.length === 0 ? (
+          {schedules.feedback ?? (timers.length === 0 ? (
             <div className="muted" style={{ fontSize: 12 }}>
               尚未安排自动跟进。
             </div>
@@ -375,6 +406,10 @@ export function AlwaysOnTab(props: {
                     </div>
                     <div className="muted" style={{ fontSize: 12 }}>
                       {t.prompt}
+                    </div>
+                    <div className="muted small">
+                      {t.legacyPaused ? "旧版专属计划已停用。请按原时间和内容重新创建文字提醒或定时交办。" :
+                        t.action === "reminder" ? "文字提醒" : "定时交办"}
                     </div>
                     {t.status === "active" && t.enabled && (
                       <div className="muted small">下次跟进：{new Date(t.nextRunAt).toLocaleString()}</div>
@@ -398,11 +433,11 @@ export function AlwaysOnTab(props: {
                         <button
                           type="button"
                           className="btn"
-                          disabled={alwaysOnBusy}
+                          disabled={alwaysOnBusy || t.legacyPaused}
                           onClick={() =>
                             void runAlwaysOnAction(async () => {
                               await api.updateTimer(t.timerId, { enabled: !t.enabled });
-                              await refreshAlwaysOn();
+                              schedules.refresh();
                             })
                           }
                         >
@@ -411,12 +446,14 @@ export function AlwaysOnTab(props: {
                         <button
                           type="button"
                           className="btn"
-                          disabled={alwaysOnBusy}
+                          disabled={alwaysOnBusy || t.legacyPaused}
                           onClick={() =>
                             void runAlwaysOnAction(async () => {
                               await api.triggerTimer(t.timerId);
                               props.onNotice(`已手动触发 ${t.name}`);
-                              await refreshAlwaysOn();
+                              outbox.refresh();
+                              receipts.refresh();
+                              schedules.refresh();
                             })
                           }
                         >
@@ -429,7 +466,7 @@ export function AlwaysOnTab(props: {
                           onClick={() =>
                             void runAlwaysOnAction(async () => {
                               await api.cancelTimer(t.timerId);
-                              await refreshAlwaysOn();
+                              schedules.refresh();
                             })
                           }
                         >
@@ -444,7 +481,7 @@ export function AlwaysOnTab(props: {
                       onClick={() =>
                         void runAlwaysOnAction(async () => {
                           await api.deleteTimer(t.timerId);
-                          await refreshAlwaysOn();
+                          schedules.refresh();
                         })
                       }
                     >
@@ -454,7 +491,7 @@ export function AlwaysOnTab(props: {
                 </div>
               ))}
             </div>
-          )}
+          ))}
         </div>
       </section>
 
@@ -463,6 +500,7 @@ export function AlwaysOnTab(props: {
           <span>通知与免打扰</span>
           <details>
             <summary className="small muted">高级诊断</summary>
+            {outbox.feedback}
             <div className="row" style={{ gap: 8 }}>
               <button
                 type="button"
@@ -485,11 +523,12 @@ export function AlwaysOnTab(props: {
                   void runAlwaysOnAction(async () => {
                     const res = await api.flushOutbox();
                     props.onNotice(`已投递 ${res.delivered} 条 Outbox 消息（合并摘要 ${res.coalescedDigests} 组）。`);
-                    await refreshAlwaysOn();
+                    outbox.refresh();
+                    receipts.refresh();
                   })
                 }
               >
-                立即投递 ({outboxMsgs.filter((m) => m.status === "pending" || m.status === "deferred_quiet").length})
+                立即投递{outbox.data && ` (${outbox.data.messages.filter(m => m.status === "pending" || m.status === "deferred_quiet").length})`}
               </button>
             </div>
           </details>
@@ -641,7 +680,7 @@ export function AlwaysOnTab(props: {
           )}
           <details className="small">
             <summary className="muted" style={{ cursor: "pointer" }}>
-              最近外部通知回执（{deliveries.length}）
+              最近外部通知回执{receipts.data && `（${deliveries.length}）`}
             </summary>
             <div className="stack" style={{ gap: 6, marginTop: 8 }}>
               {deliveries.some((d) => d.status === "failed") && (
@@ -654,7 +693,7 @@ export function AlwaysOnTab(props: {
                       void runAlwaysOnAction(async () => {
                         const res = await api.retryNotificationDeliveries();
                         props.onNotice(`已重试 ${res.retried} 条失败通知（成功 ${res.succeeded}，失败 ${res.failed}）。`);
-                        await refreshAlwaysOn();
+                        receipts.refresh();
                       })
                     }
                   >
@@ -662,7 +701,7 @@ export function AlwaysOnTab(props: {
                   </button>
                 </div>
               )}
-              {deliveries.length === 0 ? (
+              {receipts.feedback ?? (deliveries.length === 0 ? (
                 <div className="muted">暂无外发回执记录。</div>
               ) : (
                 deliveries.map((d) => (
@@ -679,7 +718,7 @@ export function AlwaysOnTab(props: {
                     </span>
                   </div>
                 ))
-              )}
+              ))}
             </div>
           </details>
         </div>

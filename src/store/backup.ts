@@ -1,13 +1,14 @@
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { acquireServiceLock } from "../ipc.js";
 import { sha256Hex } from "../util.js";
@@ -29,6 +30,18 @@ export interface BackupManifest {
 }
 
 const BACKUP_CONFIG_FILES = ["settings.json", "policy.json"] as const;
+
+/**
+ * A stale symlink left in the output dir would make `copyFileSync` /
+ * `writeFileSync` follow the link and clobber a file outside the backup, so
+ * every destination is inspected with `lstatSync` (never follows links, same
+ * behaviour on every platform) before anything is written or replaced.
+ */
+function assertNotSymlink(path: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error(`拒绝备份：目标文件是符号链接：${path}`);
+  }
+}
 
 function sha256File(filePath: string): { sizeBytes: number; sha256: string } {
   const bytes = readFileSync(filePath);
@@ -52,8 +65,26 @@ export function backupTimoHome(
   if (!existsSync(dbPath)) {
     throw new Error(`未找到数据库文件：${dbPath}`);
   }
-  mkdirSync(outputDir, { recursive: true, mode: 0o700 });
   const targetDb = join(outputDir, "timo.sqlite");
+  const targetDir = dirname(targetDb);
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+
+  // stat follows directory aliases. Compare the actual parents before removing a stale snapshot.
+  const source = statSync(dirname(dbPath), { bigint: true });
+  const target = statSync(targetDir, { bigint: true });
+  if (source.dev === target.dev && source.ino === target.ino) {
+    throw new Error("拒绝备份：输出目录与数据库源目录是同一目录，请选择其他目录。");
+  }
+  const candidates: string[] = [...BACKUP_CONFIG_FILES];
+  if (options.includeCredentials === true) {
+    candidates.push("credentials.json");
+  }
+
+  // Reject the whole run before replacing any part of an existing backup, so a
+  // refused run leaves both the source and the previous snapshot untouched.
+  for (const name of ["timo.sqlite", ...candidates, "manifest.json"]) {
+    assertNotSymlink(join(outputDir, name));
+  }
   if (existsSync(targetDb)) rmSync(targetDb, { force: true });
 
   const db = new DatabaseSync(dbPath);
@@ -65,11 +96,6 @@ export function backupTimoHome(
   }
 
   const files: BackupFileEntry[] = [{ name: "timo.sqlite", ...sha256File(targetDb) }];
-
-  const candidates: string[] = [...BACKUP_CONFIG_FILES];
-  if (options.includeCredentials === true) {
-    candidates.push("credentials.json");
-  }
 
   for (const name of candidates) {
     const src = join(home, name);
