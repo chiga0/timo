@@ -52,6 +52,7 @@ test("initial workbench renders pending data without false empty lists, task sta
     const task = { updatedAt: new Date(1000).toISOString(), progress: { current: "正在核对进度" }, liveSummary: raw };
     const snapshot = { ...task, activity: "reading", liveAt: 2000 };
     const stream = { at: 3000, activity: "editing", summary: raw };
+    assert.match(card("running", { ...task, progress: { current: "正在按要求精简报告" } }, { ...stream, activity: "working" }), /正在按要求精简报告/);
     assert.match(card("running", snapshot, stream), /正在编辑文件/);
     assert.match(card("running", snapshot, { ...stream, at: 1500 }), /正在查阅文件或搜索资料/);
     assert.match(card("running", task, { ...stream, at: 500 }), /正在核对进度/);

@@ -59,6 +59,10 @@ export function buildReviewSummary(
     progress.needsUser = reviewSteps.some((s) => s.question);
     progress.current = progress.needsUser ? "需要你补充信息" : `${label} · ${progress.completed}`;
     progress.next = progress.needsUser ? "在协作分工中回答问题后继续" : delivery ? "合并各项改动后，独立验收组合结果" : deliberation ? "交叉评审和修订完成后，由裁决者汇总" : "各项分析完成后，将在这里汇总报告";
+    if (!progress.needsUser && steps.some(s => s.waitingReason === "waiting_local_host")) {
+      progress.current = `等待本机上线 · ${progress.completed}`;
+      progress.next = "本机上线后自动继续未完成的分工，仍受协作时限约束";
+    }
   }
   return { coordinated: true, progress, ...(details ? { reviewSteps, deliberation } : {}) };
 }

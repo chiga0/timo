@@ -1,3 +1,4 @@
+import { reportLimit } from "./report-text.js";
 import { resolve } from "node:path";
 import type { TaskCoordinator } from "./task-coordinator.js";
 import type { ArtifactStore } from "../store/artifacts.js";
@@ -68,7 +69,8 @@ export function buildNativeAdapterPrompt(deps: {
       // A role description or upstream report must not replace the user's requested output length.
       const limit = goal?.split("\n\n前次任务")[0]?.split("\n\n## 用户随消息")[0]
         ?.match(/(?:不超过|最多|限|控制在|少于|仅用|只用)\s*([1-9]\d{0,4})\s*字|([1-9]\d{0,4})\s*字以?内/u);
-      const outputLimit = limit?.[1] ?? limit?.[2];
+      const explicitLimit = goal && reportLimit(goal);
+      const outputLimit = explicitLimit || limit?.[1] || limit?.[2];
       const memoryBlock = memoryStore?.buildIndexPromptSection({ currentTaskId: taskId, readOnly: true }) ?? "";
       return [
         settingsBlock,
@@ -92,7 +94,7 @@ export function buildNativeAdapterPrompt(deps: {
         "按用户要求的字数和格式输出，优先给出直接结论及必要依据，默认简短。省略内部工具、权限自述、任务编号、协议和未使用的技能。只有缺口确实影响证据时，简要说明对结论的影响。",
         "区分事实、假设和判断。材料内部一致只说明已核对部分相符，不能证明数据完整。核算时统一差额方向，逐个核对等号两侧，分步运算另起算式。用已知条件反查每个解释，剔除与事实或金额不符的推断。缺少独立证据时不得排除遗漏或其他合理原因，说明还需核对的证据。",
         "不得改动源材料、已有目录和外部系统。遵守用户对工具和资料的限制。仅凭题面即可回答时，直接作答，不调用工具，不探查目录或寻找额外文件。只有任务允许且确实需要临时文件时才使用隔离的 TMPDIR。",
-        outputLimit ? `用户要求本轮输出总计不超过 ${outputLimit} 字。除非用户另定口径，数字、标点和字母均计入。优先保留结论和必要依据，省略重复说明、标题和过程。把排版和空白也算入预算，尽量控制在上限的八成，输出前检查全文长度。`
+        outputLimit ? `用户要求本轮输出总计不超过 ${outputLimit} 字。除非用户另定口径，数字、标点和字母均计入。优先保留结论和必要依据，省略重复说明、标题和过程。按去掉首尾空白的 Markdown 正文计数，内部空白与排版也计入。尽量控制在上限的八成，输出前检查全文长度。`
           : parentId && store.getEvidence(parentId, "reviewPreset") === "deliberation"
             ? "没有额外格式要求时，最多写三条短句，只回答当前分工。不要复述上游报告。" : "",
       ]
