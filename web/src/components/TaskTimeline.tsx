@@ -417,7 +417,7 @@ function buildGroupLabel(stepCount: number, durationSec: number, isActive: boole
   return parts.join(" · ");
 }
 
-function formatDuration(sec: number): string {
+export function formatDuration(sec: number): string {
   if (sec < 60) return `${sec}s`;
   const m = Math.floor(sec / 60);
   const s = sec % 60;

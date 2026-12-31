@@ -66,11 +66,12 @@ export function buildNativeAdapterPrompt(deps: {
     : invoked ? "指定 Skill 在当前任务中不可用。请说明限制，不能绕过作用域或假称已使用。" : "";
   if (view.task.kind === "assistant_chat" || view.task.kind === "review") {
     if (view.task.kind === "review") {
-      // A role description or upstream report must not replace the user's requested output length.
-      const limit = goal?.split("\n\n前次任务")[0]?.split("\n\n## 用户随消息")[0]
-        ?.match(/(?:不超过|最多|限|控制在|少于|仅用|只用)\s*([1-9]\d{0,4})\s*字|([1-9]\d{0,4})\s*字以?内/u);
-      const explicitLimit = goal && reportLimit(goal);
-      const outputLimit = explicitLimit || limit?.[1] || limit?.[2];
+      // Only the final answer is subject to the overall cap. A per-step cap can apply separately.
+      const deliberation = parentId && store.getEvidence(parentId, "reviewPreset") === "deliberation";
+      const finalAnswer = !parentId || (deliberation && step?.id === "decision");
+      const overall = finalAnswer && goal ? reportLimit(goal) : undefined;
+      const perStep = parentId && goal ? reportLimit(goal, "step") : undefined;
+      const outputLimit = overall && perStep ? Math.min(overall, perStep) : overall ?? perStep;
       const memoryBlock = memoryStore?.buildIndexPromptSection({ currentTaskId: taskId, readOnly: true }) ?? "";
       return [
         settingsBlock,
@@ -94,9 +95,9 @@ export function buildNativeAdapterPrompt(deps: {
         "按用户要求的字数和格式输出，优先给出直接结论及必要依据，默认简短。省略内部工具、权限自述、任务编号、协议和未使用的技能。只有缺口确实影响证据时，简要说明对结论的影响。",
         "区分事实、假设和判断。材料内部一致只说明已核对部分相符，不能证明数据完整。核算时统一差额方向，逐个核对等号两侧，分步运算另起算式。用已知条件反查每个解释，剔除与事实或金额不符的推断。缺少独立证据时不得排除遗漏或其他合理原因，说明还需核对的证据。",
         "不得改动源材料、已有目录和外部系统。遵守用户对工具和资料的限制。仅凭题面即可回答时，直接作答，不调用工具，不探查目录或寻找额外文件。只有任务允许且确实需要临时文件时才使用隔离的 TMPDIR。",
-        outputLimit ? `用户要求本轮输出总计不超过 ${outputLimit} 字。除非用户另定口径，数字、标点和字母均计入。优先保留结论和必要依据，省略重复说明、标题和过程。按去掉首尾空白的 Markdown 正文计数，内部空白与排版也计入。尽量控制在上限的八成，输出前检查全文长度。`
-          : parentId && store.getEvidence(parentId, "reviewPreset") === "deliberation"
-            ? "没有额外格式要求时，最多写三条短句，只回答当前分工。不要复述上游报告。" : "",
+        outputLimit ? `用户要求本轮输出总计不超过 ${outputLimit} 字。数字、标点和字母均计入，Markdown 标记、换行和内部空白也计入。先按约 ${Math.max(1, Math.floor(outputLimit * 0.65))} 字组织首稿，给必要依据留余量。除非用户指定格式，直接用短句，不用标题、加粗或表格。避免重复列出同一组数字，保留关键证据和缺口，不添加猜测。`
+          : deliberation && !finalAnswer
+            ? "当前只做中间分工，最终答复的字数约束留给裁决者。除非用户另有要求，只写三条以内的关键发现和依据，不复述上游报告。" : "",
       ]
         .filter(Boolean)
         .join("\n\n");

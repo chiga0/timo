@@ -417,3 +417,60 @@ test("integer checks respect direction, skip ambiguous units and ignore quoted e
   assert.equal(inconsistentDifference("差值：3元-1美元=2"), false);
   assert.equal(inconsistentDifference("> 差额：2-1=-1。\n~~~\n合计：1+1=3\n~~~"), false);
 });
+
+test("review prompts never promote title, historical or quoted lengths to a whole report cap", async t => {
+  const h = fixture(t);
+  for (const goal of ["标题最多 5 字，正文不限。", "上次用了 25 字以内，评价这个结果。", "审查以下示例。\n```\n报告最多 5 字。\n```", "报告最多 5 字，报告最多 20 字。"]) {
+    assert.equal(reportLimit(goal), undefined);
+    h.service.createTask({ ...request, requestId: "case-" + h.calls.length, requestText: goal });
+    await h.runner().runOnce();
+    assert.doesNotMatch(h.calls.at(-1)!.prompt, /本轮输出总计不超过/);
+  }
+  assert.equal(reportLimit("评估。报告控制在 350 字以内。"), 350);
+  assert.equal(reportLimit("评估。全文 350 字以内。"), 350);
+});
+
+test("only the decision inherits a final answer cap and the card identifies the active phase", async t => {
+  const h = fixture(t);
+  const { taskId } = h.service.createReview({ ...request, requestText: "标题最多 6 字。最终结论限 300 字。" },
+    resolveReviewSteps({ reviewPreset: "deliberation" }));
+  const phases = ["独立提案", "交叉评审", "修订", "裁决"];
+  const runner = h.runner();
+  for (const phase of phases) {
+    h.service.coordinator.tick();
+    assert.ok(h.service.getTask(taskId).progress?.current.includes(phase), phase);
+    assert.ok(h.service.listTasks()[0]!.progress.current.includes(phase));
+    assert.ok(h.service.getTask(taskId).reviewSteps!.filter(s => s.status !== "completed").every(s => s.durationMs === undefined));
+    await runner.runOnce();
+  }
+  assert.equal(h.calls.length, 6);
+  for (const call of h.calls.slice(0, 5)) assert.doesNotMatch(call.prompt, /本轮输出总计不超过/);
+  assert.match(h.calls[5]!.prompt, /本轮输出总计不超过 300 字/);
+  h.service.coordinator.tick();
+  const durations = h.service.getTask(taskId).reviewSteps!.map(s => s.durationMs);
+  assert.ok(durations.every(ms => ms !== undefined && ms >= 0));
+  h.reopen();
+  assert.deepEqual(h.service.getTask(taskId).reviewSteps!.map(s => s.durationMs), durations);
+  assert.equal(h.service.getTask(taskId).status, "completed");
+});
+
+test("step and final constraints stay separate and exclude Markdown examples", () => {
+  const goal = "每步最多 180 字。最终结论限 150 字。\n> 报告最多 9 字。\n~~~\n每步最多 12 字。\n~~~";
+  assert.equal(reportLimit(goal, "step"), 180);
+  assert.equal(reportLimit(goal), 150);
+  assert.equal(reportLimit("每步 80 字内。"), undefined);
+  assert.equal(reportLimit("每一步 80 字以内。", "step"), 80);
+  assert.equal(reportLimit("最终结论限 150 字。", "step"), undefined);
+});
+
+test("overlapping phases are both visible and no elapsed time is invented without dispatch evidence", t => {
+  const h = fixture(t);
+  const { taskId } = h.service.createReview(request, resolveReviewSteps({ reviewPreset: "deliberation" }));
+  const [first] = h.service.coordinator.children(taskId);
+  h.service.completeAssistantChat(first!.taskId, "fixture", "首份提案");
+  h.service.coordinator.tick();
+  const task = h.service.getTask(taskId);
+  assert.match(task.progress!.current, /独立提案、交叉评审/);
+  assert.equal(task.reviewSteps![0]!.status, "completed");
+  assert.equal(task.reviewSteps![0]!.durationMs, undefined);
+});

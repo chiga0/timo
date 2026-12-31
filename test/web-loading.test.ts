@@ -68,6 +68,20 @@ test("initial workbench renders pending data without false empty lists, task sta
     }
   });
 
+  await t.test("deliberation keeps elapsed times visible and folds role instructions with the report", async () => {
+    const { TaskDetailView } = await vite.ssrLoadModule("/src/components/TaskDetailView.tsx");
+    const render = (deliberation: boolean) => renderToStaticMarkup(createElement(TaskDetailView, {
+      events: [], executors: [], inbox: [], runIds: [], runEvents: [], proposals: [],
+      detail: { taskId: "review", kind: "review", status: "completed", deliberation, inputDigest: "fixture",
+        createdAt: "2026-01-01T10:00:00Z", updatedAt: "2026-01-01T10:03:00Z",
+        reviewSteps: [{ id: "revision", taskId: "step", executorId: "pi", dependsOn: [],
+          requestText: "核对每项意见", report: "修订完成", status: "completed",
+          lastActivityAt: "2026-01-01T10:03:00Z", durationMs: 123000 }] },
+    }));
+    assert.match(render(true), /用时 2m 3s.*<details><summary>查看报告与分工<.*核对每项意见.*<\/details>/s);
+    assert.match(render(false), /核对每项意见.*<details><summary>查看分析报告/s);
+  });
+
   const timers = renderToStaticMarkup(createElement(AlwaysOnTab, { api: {}, draft: {} }));
   assert.match(timers, /正在加载自动跟进列表/);
   assert.doesNotMatch(timers, /尚未安排自动跟进/);

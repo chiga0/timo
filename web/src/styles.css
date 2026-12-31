@@ -3243,3 +3243,17 @@ button:focus-visible, [role="option"]:focus-visible { outline: 2px solid var(--i
   .result-strip-text span { display: none; }
   .result-strip > button { white-space: nowrap; min-height: 34px; }
 }
+
+@media (max-width: 760px) {
+  .task-page-bar:has(.task-page-bar-left) {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .task-page-bar-left { display: contents; }
+  .task-page-bar-left > .vsep, .task-page-bar-left > .dot { display: none; }
+  .task-page-bar-left > .row { grid-column: 2 / -1; }
+  .task-page-bar-left .msg-agent-tag { white-space: nowrap; }
+  .task-page-bar-actions { flex-wrap: wrap; justify-content: flex-end; }
+}

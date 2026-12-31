@@ -214,7 +214,7 @@ export interface TaskSummary {
 
 export interface TaskDetail extends TaskSummary {
   deliberation?: boolean;
-  reviewSteps?: Array<{ id: string; taskId: string; lastActivityAt?: string; executorId: string; requestText: string; dependsOn: string[];
+  reviewSteps?: Array<{ id: string; taskId: string; lastActivityAt?: string; durationMs?: number; executorId: string; requestText: string; dependsOn: string[];
     status: string; waitingReason: string | null; report?: string; question?: { id: string; text: string } }>;
   executionObservation?: { state: string; observedAt: string };
   requestText?: string;

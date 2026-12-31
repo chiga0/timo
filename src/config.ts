@@ -74,7 +74,7 @@ export interface RepoDeliveryState {
 
 export interface GetTaskResponse {
   deliberation?: boolean;
-  reviewSteps?: Array<{ taskId: string; id: string; status: string; lastActivityAt?: string; report?: string; question?: { id: string; text: string } }>;
+  reviewSteps?: Array<{ taskId: string; id: string; status: string; lastActivityAt?: string; durationMs?: number; report?: string; question?: { id: string; text: string } }>;
   executionObservation?: { state: string; observedAt: string };
   progress?: TaskProgressSummary;
   taskId: string;
