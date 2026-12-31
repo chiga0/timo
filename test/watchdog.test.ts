@@ -1,5 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defaultConfig } from "../src/config.js";
+import { TaskService } from "../src/service/task-service.js";
+import { TaskStore } from "../src/store/tasks.js";
 import { WatchdogMonitor, DEFAULT_THRESHOLDS, type WatchdogObservation } from "../src/watchdog/monitor.js";
 
 const T0 = Date.parse("2026-11-26T00:00:00.000Z");
@@ -133,4 +139,60 @@ test("defaults are conservative and non-disruptive for monorepos", () => {
   const manyFiles = Array.from({ length: 60 }, (_, i) => `packages/pkg-${i}/index.ts`);
   const report = monitor.scan([observation({ changedFiles: manyFiles })], at(5));
   assert.equal(report.signals.length, 0);
+});
+
+test("resolveAuthorization and retryTask reset Watchdog timers and clear stale watchdog inbox cards", () => {
+  const root = mkdtempSync(join(tmpdir(), "timo-watchdog-reset-"));
+  const home = join(root, "home");
+  let currentNow = new Date(T0);
+  const { service, db } = TaskService.open(defaultConfig({}, home), { now: () => currentNow });
+  const store = new TaskStore(db);
+
+  try {
+    const created = service.createTask({
+      requestId: "wd-approval-1",
+      kind: "review",
+      requestText: "read prod logs",
+      repos: [],
+    });
+    const startIso = currentNow.toISOString();
+    store.setStatus(created.taskId, "running", null, startIso);
+    store.setEvidence(created.taskId, "taskStartedAt", startIso, startIso);
+    store.setEvidence(created.taskId, "runStartedAt", startIso, startIso);
+    store.setEvidence(created.taskId, "lastActivityAt", startIso, startIso);
+
+    service.requestAuthorization(created.taskId, { action: "read_prod_logs", environment: "prod", resource: "diag" }, { forceTier2: true });
+
+    // Human approves 40 minutes later (> 30 min softDeadlineMs).
+    currentNow = at(40);
+    service.resolveAuthorization(created.taskId, { action: "read_prod_logs", approved: true });
+    assert.equal(store.getEvidence<string>(created.taskId, "taskStartedAt"), at(40).toISOString());
+    assert.equal(store.getEvidence<string | null>(created.taskId, "runStartedAt"), null);
+    assert.equal(store.getEvidence<string>(created.taskId, "lastActivityAt"), at(40).toISOString());
+
+    const monitor = new WatchdogMonitor();
+    const scanAfterResume = monitor.scan([
+      {
+        taskId: created.taskId,
+        status: "running",
+        waitingReason: null,
+        lastActivityAt: store.getEvidence<string>(created.taskId, "lastActivityAt")!,
+        runStartedAt: store.getEvidence<string>(created.taskId, "taskStartedAt")!,
+        hasProgress: false,
+        failureFingerprints: [],
+        changedFiles: [],
+      },
+    ], at(41));
+    assert.equal(scanAfterResume.signals.length, 0);
+
+    // Simulate a watchdog escalation card and verify retryTask clears both timer and card.
+    service.requestAuthorization(created.taskId, { action: "resolve_watchdog_block", environment: "prod", resource: created.taskId }, { forceTier2: true });
+    assert.equal(service.listInbox().some((i) => i.taskId === created.taskId && i.action === "resolve_watchdog_block"), true);
+    currentNow = at(45);
+    service.retryTask(created.taskId, {});
+    assert.equal(store.getEvidence<string | null>(created.taskId, "taskStartedAt"), null);
+    assert.equal(service.listInbox().some((i) => i.taskId === created.taskId && i.decisionKey === "decision_required"), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

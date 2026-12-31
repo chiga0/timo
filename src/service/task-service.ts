@@ -1286,10 +1286,14 @@ export class TaskService {
         this.store.setFailure(taskId, null, now);
         this.store.setStatus(taskId, "accepted", null, now);
         this.store.setOperationStatus(`${taskId}:dispatch`, "pending", { retriedGeneration: nextGen }, now);
+        this.store.setEvidence(taskId, "taskStartedAt", null, now);
         this.store.setEvidence(taskId, "runStartedAt", null, now);
         this.store.setEvidence(taskId, "recentFailures", [], now);
         this.store.setEvidence(taskId, "changedFiles", [], now);
         this.store.setEvidence(taskId, "lastActivityAt", now, now);
+        if (status === "waiting" && view.task.waitingReason === "needs_human_decision") {
+          this.inboxStore.resolve(taskId, "decision_required", now);
+        }
         this.inboxStore.resolve(taskId, "task_blocked_final", now);
         this.inboxStore.resolve(taskId, "delivery_verified", now);
       },
@@ -1551,6 +1555,10 @@ export class TaskService {
             now,
           );
           // Approval resumes in place; the task keeps its worktree and progress.
+          // Reset Watchdog run timers so time spent waiting for human approval does not count toward soft_deadline.
+          this.store.setEvidence(taskId, "taskStartedAt", now, now);
+          this.store.setEvidence(taskId, "runStartedAt", null, now);
+          this.store.setEvidence(taskId, "lastActivityAt", now, now);
           this.store.setStatus(taskId, "waiting", "retrying", now);
         } else {
           this.store.setStatus(taskId, "failed", null, now);
