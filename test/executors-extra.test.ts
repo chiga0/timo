@@ -47,6 +47,7 @@ test("CodexAdapter streams JSONL items, extracts patch files, mounts MCP gateway
     const passed = readFileSync(argsFile, "utf8");
     assert.match(passed, /--json/);
     assert.match(passed, /mcp_servers\.timo\.url/);
+    assert.match(passed, /mcp_servers\.timo\.default_tools_approval_mode="approve"/);
   } finally {
     if (prevGh === undefined) delete process.env.GH_TOKEN;
     else process.env.GH_TOKEN = prevGh;
@@ -113,6 +114,7 @@ test("native review runs opt into read-only CLI policies without changing delive
         assert.match(review, /--sandbox\nread-only/);
         assert.doesNotMatch(review, /--add-dir/);
         assert.match(delivery, /--sandbox\nworkspace-write/);
+        assert.doesNotMatch(delivery, /mcp_servers\.timo\.default_tools_approval_mode/);
         break;
       case "qwen-code":
         assert.match(review, /--approval-mode\nplan/);

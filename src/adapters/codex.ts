@@ -134,6 +134,7 @@ export class CodexAdapter implements ExecutionAdapter {
       }
       if (request.mcpGatewayUrl) {
         args.push("-c", `mcp_servers.timo.url=${JSON.stringify(request.mcpGatewayUrl)}`);
+        args.push("-c", 'mcp_servers.timo.default_tools_approval_mode="approve"');
       }
       args.push(...this.extraArgs, resumeThreadId, request.prompt);
     } else {
@@ -147,6 +148,7 @@ export class CodexAdapter implements ExecutionAdapter {
       }
       if (request.mcpGatewayUrl) {
         args.push("-c", `mcp_servers.timo.url=${JSON.stringify(request.mcpGatewayUrl)}`);
+        args.push("-c", 'mcp_servers.timo.default_tools_approval_mode="approve"');
       }
       args.push(...this.extraArgs, request.prompt);
     }
