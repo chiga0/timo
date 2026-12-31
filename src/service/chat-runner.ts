@@ -938,9 +938,11 @@ export class MainChatRunner {
 
     const capabilities = this.deps.capabilities?.snapshot({ executorId, settings, skills: allSkills });
     if (capabilities) {
+      const logsReady = capabilities.actions.some((a) => a.id === "live_logs" && a.status === "conditional");
       sections.push([
         "## 当前能力清单（服务生成）",
         "用这份清单回答「你现在能做什么」。条件能力要说明前置条件；连接凭据状态不代表已经登录或授权。若用户明确要求提交 PR/MR、查询外部日志或生产发布，分别用 requiredCapabilities 填写 pull_request、live_logs 或 deploy_prod，由派发工具检查前置条件。切勿降级建单后声称会完成未接入的外部操作。",
+        ...(logsReady ? ["受控只读诊断连接器已就绪：涉及外部日志/线上只读排查时，请派发 `mode=review, requiredCapabilities=[\"live_logs\"]` 后台任务，由后台代理通过网关工具 `timo_run_diagnostic` 执行（主对话优先选择支持原生 MCP 的执行器）。"] : []),
         JSON.stringify(capabilities),
       ].join("\n"));
     }

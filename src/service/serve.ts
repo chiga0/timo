@@ -28,6 +28,7 @@ import { registerChiefTools } from "../gateway/chief-tools.js";
 import {
   createPlatformMrVerifier,
   reconcileMrOperation,
+  registerDiagnosticTools,
   registerMemoryWorkerTools,
   registerPlatformTools,
   registerWorkspaceTools,
@@ -223,6 +224,7 @@ export async function serve(): Promise<void> {
     onError: (error) => log(`mcp gateway: ${String(error)}`),
   });
   registerPlatformTools(mcpGateway, { store, service, platform });
+  registerDiagnosticTools(mcpGateway, { settingsStore, deferredCalls });
   registerWorkspaceTools(mcpGateway, { settingsStore, workspaces });
   registerMemoryWorkerTools(mcpGateway, { memoryStore });
   const mcpBound = await mcpGateway.start();

@@ -82,7 +82,7 @@ export interface AssistantSettings {
   defaultMaxRepairRounds: number;
 }
 
-export type ConnectionKind = "github" | "enterprise_git" | "gitlab" | "log_service" | "service_registry";
+export type ConnectionKind = "github" | "enterprise_git" | "gitlab" | "log_service" | "service_registry" | "diagnostic_cli";
 
 export interface ProjectRepoConfig {
   id: string;
@@ -117,6 +117,14 @@ export interface PlatformConnectionConfig {
   /** Logical key in credentials store or env, e.g. `ENTERPRISE_GIT_TOKEN`. */
   credentialKey: string;
   notes?: string;
+  /** Read-only diagnostic CLI command (only for `kind: "diagnostic_cli"`). */
+  command?: string;
+  /** Whitelisted read-only subcommand prefixes (only for `kind: "diagnostic_cli"`). */
+  allowedSubcommands?: string[];
+  /** Target environment scope for policy & Tier 2 red-line checks. */
+  environment?: "dev" | "staging" | "prod";
+  /** Execution timeout in seconds (1..120, default 30). */
+  timeoutSec?: number;
 }
 
 /** Unified local folder entry (auto-detected as Git repo or docs/knowledge folder). */
@@ -240,6 +248,7 @@ const VALID_CONNECTION_KINDS = new Set<ConnectionKind>([
   "gitlab",
   "log_service",
   "service_registry",
+  "diagnostic_cli",
 ]);
 
 export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
@@ -315,10 +324,44 @@ export function sanitizeUserSettings(raw: unknown): TimoUserSettings {
   const connections: PlatformConnectionConfig[] = [];
   connectionsRaw.forEach((item, index) => {
     const rec = asRecord(item);
-    const baseUrl = cleanString(rec.baseUrl).replace(/\/+$/, "");
-    if (!baseUrl) return;
     const kindRaw = cleanString(rec.kind) as ConnectionKind;
     const kind: ConnectionKind = VALID_CONNECTION_KINDS.has(kindRaw) ? kindRaw : "enterprise_git";
+    if (kind === "diagnostic_cli") {
+      const command = cleanString(rec.command);
+      if (!command || !/^[a-zA-Z0-9._/@:+-]+$/.test(command)) return;
+      const allowedSubcommands = Array.isArray(rec.allowedSubcommands)
+        ? rec.allowedSubcommands.map((s) => cleanString(s)).filter(Boolean)
+        : [];
+      if (allowedSubcommands.length === 0) return;
+      const baseUrl = cleanString(rec.baseUrl).replace(/\/+$/, "") || `cli://${command}`;
+      const name = cleanString(rec.name) || command;
+      let id = slugId(cleanString(rec.id) || name, "diag", index);
+      while (seenConnections.has(id)) id = `${id}-${index + 1}`;
+      seenConnections.add(id);
+      const envRaw = cleanString(rec.environment);
+      const environment: "dev" | "staging" | "prod" =
+        envRaw === "dev" || envRaw === "staging" || envRaw === "prod" ? envRaw : "staging";
+      const timeoutRaw = Number(rec.timeoutSec);
+      const timeoutSec =
+        Number.isFinite(timeoutRaw) && timeoutRaw >= 1 && timeoutRaw <= 120 ? Math.round(timeoutRaw) : undefined;
+      const entry: PlatformConnectionConfig = {
+        id,
+        name,
+        kind,
+        baseUrl,
+        credentialKey: cleanString(rec.credentialKey),
+        command,
+        allowedSubcommands,
+        environment,
+        ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+      };
+      const notes = cleanString(rec.notes);
+      if (notes) entry.notes = notes;
+      connections.push(entry);
+      return;
+    }
+    const baseUrl = cleanString(rec.baseUrl).replace(/\/+$/, "");
+    if (!baseUrl) return;
     const name = cleanString(rec.name) || baseUrl;
     let id = slugId(cleanString(rec.id) || name, "conn", index);
     while (seenConnections.has(id)) id = `${id}-${index + 1}`;

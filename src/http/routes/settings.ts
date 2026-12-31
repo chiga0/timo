@@ -1,6 +1,7 @@
 import type { Router } from "../../http/server.js";
 import { RouteError } from "../../http/server.js";
 import { EnterpriseGitPlatformAdapter } from "../../platform/adapter.js";
+import { resolveDiagnosticBinary } from "../../gateway/diagnostic-cli.js";
 import { inspectLocalFolder, pickNativeFolder, probeLocalPlatformAuth, scanWorkspaceRoot } from "../../workspace/inspect.js";
 import { WorkspaceError } from "../../workspace/manager.js";
 import { asRecord, optionalString, optionalStringArray, requireString, withMappedErrors, type ApiDeps } from "./shared.js";
@@ -238,6 +239,19 @@ export function registerSettingsRoutes(router: Router, deps: ApiDeps): void {
       throw new RouteError(404, "not_found", `connection ${context.params.id} not found`);
     }
     const credentials = deps.settingsStore.resolveGatewayCredentials();
+    if (conn.kind === "diagnostic_cli") {
+      const cmd = conn.command ?? "";
+      const binary = cmd ? resolveDiagnosticBinary(cmd) : null;
+      return {
+        body: {
+          connectionId: conn.id,
+          ok: Boolean(binary),
+          message: binary
+            ? `本机命令可用：${binary}（环境 ${conn.environment ?? "staging"}，允许子命令 ${conn.allowedSubcommands?.length ?? 0} 项）`
+            : `未在 PATH 中找到可执行命令：${cmd || "未填写"}`,
+        },
+      };
+    }
     if (conn.kind === "enterprise_git" || conn.kind === "gitlab") {
       const adapter = new EnterpriseGitPlatformAdapter({
         baseUrl: conn.baseUrl,

@@ -73,10 +73,24 @@ export function buildNativeAdapterPrompt(deps: {
       const perStep = parentId && goal ? reportLimit(goal, "step") : undefined;
       const outputLimit = overall && perStep ? Math.min(overall, perStep) : overall ?? perStep;
       const memoryBlock = memoryStore?.buildIndexPromptSection({ currentTaskId: taskId, readOnly: true }) ?? "";
+      const diagConnectors = (settings?.connections ?? []).filter(
+        (c) => c.kind === "diagnostic_cli" && c.command && c.allowedSubcommands?.length,
+      );
+      const diagBlock = diagConnectors.length > 0
+        ? [
+            "## 可用的受控只读诊断工具（通过 MCP 工具 timo_run_diagnostic 调用）",
+            "不要在沙箱内直接联网执行外部 CLI；请调用 `timo_run_diagnostic(connectorId, args, environment?)` 由宿主网关代理执行。",
+            "如果 `timo_run_diagnostic` 返回 `paused: true`，说明正在等待用户在「待我处理」批准生产环境读取授权，请立即简明说明等待批准的查询意图并结束本轮，不要猜测线上结果。",
+            ...diagConnectors.map((c) =>
+              `- connectorId=${c.id} (${c.name}): command=${c.command}, environment=${c.environment ?? "staging"}, allowedSubcommands=${JSON.stringify(c.allowedSubcommands)}`,
+            ),
+          ].join("\n")
+        : "";
       return [
         settingsBlock,
         skillBlock,
         memoryBlock,
+        diagBlock,
         store.getEvidence(taskId, "coordinatedReview") ? [
           "先核对本轮目标、材料和上游意见的原始依据。片段缺少上下文时标为待核实，多人引用同一片段不能证明未展示的逻辑不存在。",
           "仅在需要补充共享简报或先前答复时使用可用的 timo_ask_coordinator。它不提供文件读取。必须由用户选择时才传 needsDecision:true 并在等待时停止，不能通过澄清索取授权。",

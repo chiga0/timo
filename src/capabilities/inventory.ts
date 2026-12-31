@@ -77,6 +77,8 @@ export class CapabilityInventory {
           };
         case "service_registry":
           return { id, name, kind, state: "context_only" };
+        case "diagnostic_cli":
+          return { id, name, kind, state: "native_auth" };
         case "log_service":
           return { id, name, kind, state: "unsupported" };
       }
@@ -97,8 +99,9 @@ export class CapabilityInventory {
       };
     });
 
-    const prTool = this.hasExternalTool("pull_request");
-    const logsTool = this.hasExternalTool("live_logs");
+    const prTool = this.hasExternalTool("pull_request", settings);
+    const logsTool = this.hasExternalTool("live_logs", settings);
+    const diagConnectors = settings.connections.filter((c) => c.kind === "diagnostic_cli" && c.command && c.allowedSubcommands?.length);
     const delivery = actions.find((action) => action.id === "repo_delivery")!;
     actions.push(
       {
@@ -112,8 +115,11 @@ export class CapabilityInventory {
       {
         id: "live_logs", label: "查询外部日志", status: logsTool ? "conditional" : "unavailable",
         detail: logsTool
-          ? "按日志目标、环境和当前任务授权核实。"
-          : "当前服务没有可用的日志连接器。可以提交已脱敏的 SSE 日志做本地诊断。",
+          ? diagConnectors.length > 0
+            ? `已接入受控只读诊断连接器（${diagConnectors.map((c) => `${c.name}[${c.environment ?? "staging"}]`).join("、")}），可通过后台分析任务按授权查询。`
+            : "按日志目标、环境和当前任务授权核实。"
+          : "当前服务没有可用的日志连接器。可以在设置中配置受控只读诊断 CLI，或提交已脱敏的 SSE 日志做本地诊断。",
+        settingsSection: "connections",
       },
       { id: "deploy_prod", label: "生产发布", status: "unavailable", detail: "当前服务没有生产发布连接器。" },
     );
@@ -147,7 +153,7 @@ export class CapabilityInventory {
     settings: TimoUserSettings,
   ): DispatchIssue | null {
     for (const id of requirements) {
-      if (!this.hasExternalTool(id)) {
+      if (!this.hasExternalTool(id, settings)) {
         return { code: "capability_unavailable", message: `当前服务未接入能力 ${id}。` };
       }
       if (id !== "pull_request") continue;
@@ -169,10 +175,14 @@ export class CapabilityInventory {
     return null;
   }
 
-  private hasExternalTool(id: ExternalCapabilityId): boolean {
+  private hasExternalTool(id: ExternalCapabilityId, settings?: TimoUserSettings): boolean {
     // Production deployment remains reserved until a real connector exists.
     if (id === "deploy_prod") return false;
-    return this.deps.gateway.hasWorkerTool(id === "pull_request" ? "timo_create_or_update_mr" : "timo_read_logs");
+    if (id === "pull_request") return this.deps.gateway.hasWorkerTool("timo_create_or_update_mr");
+    if (this.deps.gateway.hasWorkerTool("timo_read_logs")) return true;
+    const activeSettings = settings ?? this.deps.settingsStore.load();
+    return this.deps.gateway.hasWorkerTool("timo_run_diagnostic") &&
+      activeSettings.connections.some((c) => c.kind === "diagnostic_cli" && Boolean(c.command) && Boolean(c.allowedSubcommands?.length));
   }
 }
 

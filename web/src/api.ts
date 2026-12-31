@@ -317,7 +317,7 @@ export interface AssistantSettings {
   defaultMaxRepairRounds: number;
 }
 
-export type ConnectionKind = "github" | "enterprise_git" | "gitlab" | "log_service" | "service_registry";
+export type ConnectionKind = "github" | "enterprise_git" | "gitlab" | "log_service" | "service_registry" | "diagnostic_cli";
 
 export interface ProjectRepoConfig {
   id: string;
@@ -348,6 +348,10 @@ export interface PlatformConnectionConfig {
   authHeader?: string;
   credentialKey: string;
   notes?: string;
+  command?: string;
+  allowedSubcommands?: string[];
+  environment?: "dev" | "staging" | "prod";
+  timeoutSec?: number;
 }
 
 export interface WorkspaceFolderConfig {

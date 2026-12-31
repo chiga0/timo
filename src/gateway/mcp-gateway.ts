@@ -75,6 +75,7 @@ const REVIEW_TOOLS = new Set([
   "timo_workspace_list",
   "timo_worktree_list",
   "timo_read_logs",
+  "timo_run_diagnostic",
   "timo_memory_list",
   "timo_memory_read",
   "timo_update_task_progress",
@@ -604,7 +605,7 @@ export class CapabilityMcpGateway {
         if (verdict.decision === "escalate_tier2") {
           const targetEnv = verdict.targetEnvironment ?? "prod";
           const action =
-            name === "timo_read_logs" && targetEnv === "prod"
+            (name === "timo_read_logs" || name === "timo_run_diagnostic") && targetEnv === "prod"
               ? "read_prod_logs"
               : tool.requiredAction ?? name;
           const resource = typeof args.repo === "string" ? args.repo : typeof args.resource === "string" ? args.resource : null;

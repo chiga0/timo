@@ -85,6 +85,7 @@ export interface PlatformAdapter {
 const SECRET_REDACT_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/ghp_[A-Za-z0-9]{12,}/g, "[REDACTED_GH_TOKEN]"],
   [/github_pat_[A-Za-z0-9_]{12,}/g, "[REDACTED_GH_PAT]"],
+  [/LTAI[A-Za-z0-9]{12,}/g, "[REDACTED_ACCESS_KEY]"],
   [/sk-[A-Za-z0-9_-]{12,}/g, "[REDACTED_API_KEY]"],
   [/Bearer\s+[A-Za-z0-9._-]{8,}/gi, "Bearer [REDACTED]"],
   [/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)[^\s,;]+/gi, "$1[REDACTED]"],

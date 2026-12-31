@@ -11,6 +11,12 @@ import {
 import type { StepOutcome, VerificationContext, VerificationStep } from "../verify/pipeline.js";
 import { toIso } from "../util.js";
 import type { SettingsStore, WorkspaceFolderConfig } from "../settings.js";
+import type { DeferredCallStore } from "../auth/deferred.js";
+import {
+  executeDiagnosticCommand,
+  inferEffectiveEnvironment,
+  validateDiagnosticArgs,
+} from "./diagnostic-cli.js";
 import type { WorkspaceManager } from "../workspace/manager.js";
 import { inspectLocalFolder } from "../workspace/inspect.js";
 import type { MemoryCategory, MemoryStore } from "../memory/store.js";
@@ -701,6 +707,129 @@ export function registerMemoryWorkerTools(gateway: CapabilityMcpGateway, deps: {
       const summary = typeof args.summary === "string" ? args.summary.trim() : undefined;
       const meta = deps.memoryStore.writeTaskProgress(ctx.taskId, content, summary, "worker");
       return { data: { meta } };
+    },
+  });
+}
+
+export interface DiagnosticToolsDeps {
+  settingsStore: SettingsStore;
+  deferredCalls?: DeferredCallStore;
+  maxOutputBytes?: number;
+}
+
+/**
+ * Registers `timo_run_diagnostic`, a host-side read-only diagnostic CLI tool
+ * guarded by per-connector subcommand whitelists, destructive-verb blocking,
+ * secret redaction, output size caps, and Tier 2 approval for `prod`.
+ */
+export function registerDiagnosticTools(gateway: CapabilityMcpGateway, deps: DiagnosticToolsDeps): void {
+  gateway.registerTool({
+    name: "timo_run_diagnostic",
+    description:
+      "Run a configured read-only diagnostic CLI on the host (e.g., querying logs or runtime status). Only whitelisted read-only subcommands are permitted; production queries require human approval.",
+    requiredAction: "read_logs",
+    requiredEnvironment: "staging",
+    inputSchema: {
+      type: "object",
+      properties: {
+        connectorId: { type: "string", description: "Configured diagnostic_cli connector id" },
+        args: {
+          type: "array",
+          items: { type: "string" },
+          description: "CLI arguments array passed without a shell (e.g. ['sls', 'GetLogs', ...])",
+        },
+        environment: { type: "string", enum: ["dev", "staging", "prod"], description: "Optional target environment" },
+      },
+      required: ["connectorId", "args"],
+    },
+    handler: async (args, ctx) => {
+      const connectorId = typeof args.connectorId === "string" ? args.connectorId.trim() : "";
+      if (!connectorId) {
+        return { isError: true, data: { code: "INVALID_INPUT", message: "connectorId is required" } };
+      }
+      const settings = deps.settingsStore.load();
+      const conn = settings.connections.find((c) => c.id === connectorId && c.kind === "diagnostic_cli");
+      if (!conn || !conn.command || !conn.allowedSubcommands?.length) {
+        return {
+          isError: true,
+          data: { code: "CONNECTOR_NOT_FOUND", message: `diagnostic_cli connector '${connectorId}' is not configured` },
+        };
+      }
+      const checked = validateDiagnosticArgs(args.args, conn.allowedSubcommands);
+      if (!checked.ok) {
+        return { isError: true, data: { code: "INVALID_ARGS", message: checked.message } };
+      }
+      const requestedEnv = typeof args.environment === "string" ? args.environment.trim() : undefined;
+      const effectiveEnv = inferEffectiveEnvironment(conn.environment, requestedEnv, checked.args);
+
+      if (effectiveEnv === "prod") {
+        const view = ctx.service.getTaskView(ctx.taskId);
+        const nowMs = Date.now();
+        const hasUserGrant =
+          view?.grants.some((g) => {
+            if (g.identity !== "user" || g.action !== "read_prod_logs") return false;
+            if (g.expiresAt && Date.parse(g.expiresAt) <= nowMs) return false;
+            if (g.environment && g.environment !== "prod") return false;
+            return true;
+          }) === true;
+        const hasApprovedDeferred =
+          deps.deferredCalls?.hasApprovedOrResumedCall(ctx.taskId, "timo_run_diagnostic", args) === true;
+
+        if (!hasUserGrant && !hasApprovedDeferred) {
+          const reason = `只读诊断连接器「${conn.name}」请求查询生产环境（${conn.command} ${checked.matchedPrefix}）`;
+          const outcome = ctx.service.requestAuthorization(
+            ctx.taskId,
+            { action: "read_prod_logs", environment: "prod", resource: conn.id },
+            { forceTier2: true, reason },
+          );
+          const deferred =
+            outcome.decision === "needs_human"
+              ? deps.deferredCalls?.create({
+                  taskId: ctx.taskId,
+                  generation: ctx.generation,
+                  toolName: "timo_run_diagnostic",
+                  action: "read_prod_logs",
+                  environment: "prod",
+                  resource: conn.id,
+                  args,
+                  callerRunId: view?.task.runId ?? null,
+                  callerThreadId: view?.task.threadId ?? null,
+                })
+              : undefined;
+          return {
+            isError: outcome.decision === "deny",
+            data: {
+              ...outcome,
+              paused: outcome.decision === "needs_human",
+              deferredCallId: deferred?.callId ?? null,
+              connectorId: conn.id,
+              environment: effectiveEnv,
+              message:
+                outcome.decision === "needs_human"
+                  ? "查询生产日志需要用户在「待我处理」批准 read_prod_logs 授权；任务已暂停等待确认。"
+                  : "生产环境诊断授权被拒绝。",
+            },
+          };
+        }
+      }
+
+      const timeoutMs = (conn.timeoutSec ?? 30) * 1000;
+      const execResult = await executeDiagnosticCommand({
+        command: conn.command,
+        args: checked.args,
+        timeoutMs,
+        maxOutputBytes: deps.maxOutputBytes,
+      });
+      return {
+        isError: !execResult.ok,
+        data: {
+          connectorId: conn.id,
+          command: conn.command,
+          matchedSubcommand: checked.matchedPrefix,
+          environment: effectiveEnv,
+          ...execResult,
+        },
+      };
     },
   });
 }

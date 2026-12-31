@@ -13,6 +13,7 @@ const CONNECTION_KIND_LABEL: Record<ConnectionKind, string> = {
   gitlab: "GitLab",
   log_service: "日志查询服务",
   service_registry: "业务服务 / 环境入口",
+  diagnostic_cli: "受控只读诊断 CLI",
 };
 
 export function ConnectionsTab(props: {
@@ -33,6 +34,9 @@ export function ConnectionsTab(props: {
   const [newConnAuthHeader, setNewConnAuthHeader] = useState("PRIVATE-TOKEN");
   const [newConnCredKey, setNewConnCredKey] = useState("ENTERPRISE_GIT_TOKEN");
   const [newConnNotes, setNewConnNotes] = useState("");
+  const [newDiagCommand, setNewDiagCommand] = useState("");
+  const [newDiagSubcommands, setNewDiagSubcommands] = useState("");
+  const [newDiagEnv, setNewDiagEnv] = useState<"dev" | "staging" | "prod">("staging");
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [credInputs, setCredInputs] = useState<Record<string, string>>({});
   const [customCredKey, setCustomCredKey] = useState("");
@@ -93,20 +97,27 @@ export function ConnectionsTab(props: {
             {draft.connections.map((conn) => {
               const cred = credentials.find((c) => c.key === conn.credentialKey);
               const probe = testResults[conn.id];
+              const isDiag = conn.kind === "diagnostic_cli";
               return (
                 <div key={conn.id} className="card-box stack" style={{ gap: 6 }}>
                   <div className="row" style={{ flexWrap: "wrap" }}>
-                    <span className={cred?.configured ? "dot dot-success" : "dot dot-warning"} />
+                    <span className={isDiag ? "dot dot-success" : cred?.configured ? "dot dot-success" : "dot dot-warning"} />
                     <strong>{conn.name}</strong>
                     <span className="badge-pill">{CONNECTION_KIND_LABEL[conn.kind] ?? conn.kind}</span>
-                    <span className="muted small" style={{ marginLeft: "auto" }}>
-                      凭证 {conn.credentialKey}：{cred?.configured ? `已配置 (${cred.source})` : "未配置"}
-                    </span>
+                    {isDiag ? (
+                      <span className="muted small" style={{ marginLeft: "auto" }}>
+                        环境 {conn.environment ?? "staging"} · 复用本机认证
+                      </span>
+                    ) : (
+                      <span className="muted small" style={{ marginLeft: "auto" }}>
+                        凭证 {conn.credentialKey}：{cred?.configured ? `已配置 (${cred.source})` : "未配置"}
+                      </span>
+                    )}
                   </div>
                   <div className="mono small">
-                    {conn.baseUrl}
-                    {conn.apiPath ? ` · API ${conn.apiPath}` : ""}
-                    {conn.authHeader ? ` · Header ${conn.authHeader}` : ""}
+                    {isDiag
+                      ? `${conn.command ?? ""} · 允许子命令：${(conn.allowedSubcommands ?? []).join(", ")}`
+                      : `${conn.baseUrl}${conn.apiPath ? ` · API ${conn.apiPath}` : ""}${conn.authHeader ? ` · Header ${conn.authHeader}` : ""}`}
                   </div>
                   {conn.notes && <div className="small muted">{conn.notes}</div>}
                   {probe && (
@@ -179,41 +190,103 @@ export function ConnectionsTab(props: {
                     <option value="enterprise_git">企业内部 Git 平台（REST API）</option>
                     <option value="gitlab">GitLab</option>
                     <option value="github">GitHub</option>
+                    <option value="diagnostic_cli">受控只读诊断 CLI（如 aliyun）</option>
                     <option value="log_service">日志查询服务</option>
                     <option value="service_registry">业务服务 / 环境入口</option>
                   </select>
                 </label>
-                <label className="field" style={{ gridColumn: "1 / -1" }}>
-                  <span className="field-label">平台地址（Base URL）</span>
-                  <input className="input mono" placeholder="https://code.example.com" value={newConnUrl} onChange={(e) => setNewConnUrl(e.target.value)} />
-                </label>
-                {(newConnKind === "enterprise_git" || newConnKind === "gitlab") && (
+                {newConnKind === "diagnostic_cli" ? (
                   <>
                     <label className="field">
-                      <span className="field-label">REST API 前缀</span>
-                      <input className="input mono" placeholder="/api/v4 或 /api/v3" value={newConnApiPath} onChange={(e) => setNewConnApiPath(e.target.value)} />
+                      <span className="field-label">CLI 命令</span>
+                      <input className="input mono" placeholder="例如：aliyun" value={newDiagCommand} onChange={(e) => setNewDiagCommand(e.target.value)} />
                     </label>
                     <label className="field">
-                      <span className="field-label">认证请求头</span>
-                      <input className="input mono" placeholder="PRIVATE-TOKEN 或 Authorization" value={newConnAuthHeader} onChange={(e) => setNewConnAuthHeader(e.target.value)} />
+                      <span className="field-label">默认环境级别</span>
+                      <select className="input" value={newDiagEnv} onChange={(e) => setNewDiagEnv(e.target.value as "dev" | "staging" | "prod")}>
+                        <option value="staging">staging（预发，默认放行）</option>
+                        <option value="prod">prod（生产，每次任务需在待我处理批准）</option>
+                        <option value="dev">dev（开发）</option>
+                      </select>
+                    </label>
+                    <label className="field" style={{ gridColumn: "1 / -1" }}>
+                      <span className="field-label">允许的只读子命令白名单（逗号或换行分隔）</span>
+                      <textarea
+                        className="input mono"
+                        rows={2}
+                        placeholder="configure list, sts GetCallerIdentity, sls GetLogs"
+                        value={newDiagSubcommands}
+                        onChange={(e) => setNewDiagSubcommands(e.target.value)}
+                      />
+                    </label>
+                  </>
+                ) : (
+                  <>
+                    <label className="field" style={{ gridColumn: "1 / -1" }}>
+                      <span className="field-label">平台地址（Base URL）</span>
+                      <input className="input mono" placeholder="https://code.example.com" value={newConnUrl} onChange={(e) => setNewConnUrl(e.target.value)} />
+                    </label>
+                    {(newConnKind === "enterprise_git" || newConnKind === "gitlab") && (
+                      <>
+                        <label className="field">
+                          <span className="field-label">REST API 前缀</span>
+                          <input className="input mono" placeholder="/api/v4 或 /api/v3" value={newConnApiPath} onChange={(e) => setNewConnApiPath(e.target.value)} />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">认证请求头</span>
+                          <input className="input mono" placeholder="PRIVATE-TOKEN 或 Authorization" value={newConnAuthHeader} onChange={(e) => setNewConnAuthHeader(e.target.value)} />
+                        </label>
+                      </>
+                    )}
+                    <label className="field">
+                      <span className="field-label">凭证键名</span>
+                      <input className="input mono" placeholder="ENTERPRISE_GIT_TOKEN" value={newConnCredKey} onChange={(e) => setNewConnCredKey(e.target.value)} />
                     </label>
                   </>
                 )}
-                <label className="field">
-                  <span className="field-label">凭证键名</span>
-                  <input className="input mono" placeholder="ENTERPRISE_GIT_TOKEN" value={newConnCredKey} onChange={(e) => setNewConnCredKey(e.target.value)} />
-                </label>
-                <label className="field">
+                <label className="field" style={newConnKind === "diagnostic_cli" ? { gridColumn: "1 / -1" } : undefined}>
                   <span className="field-label">备注（可选）</span>
-                  <input className="input" placeholder="例如：仅内网可达" value={newConnNotes} onChange={(e) => setNewConnNotes(e.target.value)} />
+                  <input className="input" placeholder="例如：仅只读排查线上日志" value={newConnNotes} onChange={(e) => setNewConnNotes(e.target.value)} />
                 </label>
               </div>
               <div className="row">
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={saving || !newConnUrl.trim()}
+                  disabled={
+                    saving ||
+                    (newConnKind === "diagnostic_cli"
+                      ? !newDiagCommand.trim() || !newDiagSubcommands.trim()
+                      : !newConnUrl.trim())
+                  }
                   onClick={() => {
+                    if (newConnKind === "diagnostic_cli") {
+                      const command = newDiagCommand.trim();
+                      const allowedSubcommands = newDiagSubcommands
+                        .split(/[,\n]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const name = newConnName.trim() || `${command} 只读诊断`;
+                      const item: PlatformConnectionConfig = {
+                        id: name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || `diag-${Date.now()}`,
+                        name,
+                        kind: "diagnostic_cli",
+                        baseUrl: `cli://${command}`,
+                        credentialKey: "",
+                        command,
+                        allowedSubcommands,
+                        environment: newDiagEnv,
+                        ...(newConnNotes.trim() ? { notes: newConnNotes.trim() } : {}),
+                      };
+                      void props.onPersist({ ...draft, connections: [...draft.connections, item] }, `已添加诊断连接器 ${name}`).then((ok) => {
+                        if (!ok) return;
+                        setNewConnName("");
+                        setNewDiagCommand("");
+                        setNewDiagSubcommands("");
+                        setNewConnNotes("");
+                      });
+                      return;
+                    }
                     const baseUrl = newConnUrl.trim().replace(/\/+$/, "");
                     const name = newConnName.trim() || baseUrl;
                     const item: PlatformConnectionConfig = {
